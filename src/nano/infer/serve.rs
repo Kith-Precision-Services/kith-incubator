@@ -1070,10 +1070,14 @@ fn send_json_opts(
     // so BSD/macOS close() does not emit TCP RST that clobbers early 400/413 responses.
     let _ = stream.shutdown(std::net::Shutdown::Write);
     if linger {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+        let drain_deadline = Instant::now() + Duration::from_millis(25);
         let mut drain = [0u8; 1024];
         let mut drained = 0usize;
         while drained < 64 * 1024 {
+            let Some(rem) = remaining_until(drain_deadline) else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(rem));
             match stream.read(&mut drain) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => drained += n,
