@@ -500,11 +500,12 @@ fn accept_loop(
             Ok((mut stream, _peer)) => {
                 if !stats.try_acquire_thread() {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
-                    let _ = send_json(
+                    let _ = send_json_opts(
                         &mut stream,
                         503,
                         &json!({"error": "busy", "max_threads": stats.max_threads}),
                         &[("Retry-After", "1")],
+                        false,
                     );
                     continue;
                 }
@@ -1037,6 +1038,16 @@ fn send_json(
     body: &Value,
     extra_headers: &[(&str, &str)],
 ) -> std::io::Result<()> {
+    send_json_opts(stream, code, body, extra_headers, true)
+}
+
+fn send_json_opts(
+    stream: &mut TcpStream,
+    code: u16,
+    body: &Value,
+    extra_headers: &[(&str, &str)],
+    linger: bool,
+) -> std::io::Result<()> {
     let raw = serde_json::to_vec(body)
         .unwrap_or_else(|_| b"{\"error\":\"json encode failed\"}".to_vec());
     let mut head = format!(
@@ -1054,7 +1065,22 @@ fn send_json(
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     stream.write_all(&raw)?;
-    stream.flush()
+    stream.flush()?;
+    // RFC 7230 graceful half-close: send FIN and briefly drain unread request bytes
+    // so BSD/macOS close() does not emit TCP RST that clobbers early 400/413 responses.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    if linger {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+        let mut drain = [0u8; 1024];
+        let mut drained = 0usize;
+        while drained < 64 * 1024 {
+            match stream.read(&mut drain) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1323,6 +1349,22 @@ mod tests {
         // Invalid HTTP version -> 400
         let (code, _) = http_raw(addr, "GET /health HTTP/1.999\r\nHost: localhost\r\n\r\n");
         assert_eq!(code, 400);
+
+        // Early 400/413 with trailing unread body + delayed client read must NOT hit BSD TCP RST
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(
+                b"POST /v1/advise HTTP/1.1\r\nHost: localhost\r\nContent-Length: +2\r\n\r\n{}",
+            )
+            .unwrap();
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            thread::sleep(Duration::from_millis(40));
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            let txt = String::from_utf8(resp).unwrap();
+            assert!(txt.starts_with("HTTP/1.1 400 "), "expected 400, got: {txt:?}");
+        }
 
         // 10) Clean shutdown
         handle.shutdown().unwrap();
