@@ -87,7 +87,20 @@ cargo test --lib
   --device vk
 ```
 
-### 4. Apple Silicon Metal Build (macOS)
+### 4. Serve a Nano v2 Safetensors Bundle (Zero PyTorch — Metal / Vulkan / CPU)
+
+```sh
+./target/release/incubator serve-nano \
+  --bundle ./nano-v2-bundle \
+  --host 127.0.0.1 \
+  --port 8095 \
+  --device auto
+
+# Check health & advise over HTTP
+curl -s http://127.0.0.1:8095/health
+```
+
+### 5. Apple Silicon Metal Build (macOS)
 
 ```sh
 cargo test --lib

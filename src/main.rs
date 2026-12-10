@@ -34,6 +34,8 @@ enum Verb {
     },
     /// Composable Nano head sit (`urgency-read`, `urgency-ns`, `score-trim`, `score-pairm`, `noul-flips`, `noul-well`, `which-tool`)
     NanoSit(NanoSitCli),
+    /// Standalone pure-Rust HTTP/1.1 server for a Nano v2 safetensors bundle (Metal / Vulkan / CPU, zero PyTorch)
+    ServeNano(ServeNanoCli),
     /// Nano route_attr head/LoRA sit over exported features (CPU or Vulkan)
     NanoAttrSit(NanoAttrSitCli),
     /// Extract frozen Nano body features on Vulkan/CPU into an existing export directory
@@ -1115,11 +1117,113 @@ fn recut_sit(a: RecutSitCli) -> u8 {
     }
 }
 
+#[derive(Args)]
+struct ServeNanoCli {
+    /// Path to a Nano v2 safetensors bundle directory (config.json, model.safetensors, tokenizers/)
+    #[arg(long)]
+    bundle: PathBuf,
+    /// Bind host address
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Bind TCP port
+    #[arg(long, default_value_t = 8095)]
+    port: u16,
+    /// Compute device backend: auto | vk | metal | cpu
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Explicit Vulkan physical device index (optional; overrides INCUBATOR_VK_DEVICE)
+    #[arg(long)]
+    vk_device: Option<usize>,
+    /// Optional custom route_profile.json overriding the bundle profile
+    #[arg(long)]
+    route_profile: Option<PathBuf>,
+    /// Optional houses.<variant> selector inside route_profile.json
+    #[arg(long)]
+    route_profile_variant: Option<String>,
+    /// Route dispatch mode: profile | direct
+    #[arg(long, default_value = "profile")]
+    route_path: String,
+    /// Disable route profile substitutes
+    #[arg(long)]
+    no_route_substitutes: bool,
+    /// Optional custom triggers.json overriding the bundle triggers
+    #[arg(long)]
+    triggers: Option<PathBuf>,
+    /// Skip loading the optional DeBERTa NLI encoder (ns_enc) and urgency/read heads
+    #[arg(long)]
+    no_ns_organ: bool,
+    /// Maximum accepted HTTP request body size in bytes
+    #[arg(long, default_value_t = 1_048_576)]
+    max_body_bytes: usize,
+    /// Maximum bounded inference queue depth before returning HTTP 503
+    #[arg(long, default_value_t = 64)]
+    max_queue: usize,
+    /// Per-request socket and inference timeout in milliseconds
+    #[arg(long, default_value_t = 30_000)]
+    timeout_ms: u64,
+}
+
+fn serve_nano(a: ServeNanoCli) -> u8 {
+    use incubator::nano::infer::engine::EngineOptions;
+    use incubator::nano::infer::serve::{run_serve_nano, DeviceChoice, ServeConfig};
+
+    let run = || -> anyhow::Result<()> {
+        let device = DeviceChoice::parse(&a.device)?;
+        if a.route_path != "profile" && a.route_path != "direct" {
+            anyhow::bail!("--route-path must be 'profile' or 'direct', got {:?}", a.route_path);
+        }
+        let route_profile_override = match &a.route_profile {
+            Some(p) => {
+                let txt = std::fs::read_to_string(p)
+                    .map_err(|e| anyhow::anyhow!("read --route-profile {}: {e}", p.display()))?;
+                Some(serde_json::from_str(&txt)
+                    .map_err(|e| anyhow::anyhow!("parse --route-profile {}: {e}", p.display()))?)
+            }
+            None => None,
+        };
+        let triggers_override = match &a.triggers {
+            Some(p) => {
+                let txt = std::fs::read_to_string(p)
+                    .map_err(|e| anyhow::anyhow!("read --triggers {}: {e}", p.display()))?;
+                Some(serde_json::from_str(&txt)
+                    .map_err(|e| anyhow::anyhow!("parse --triggers {}: {e}", p.display()))?)
+            }
+            None => None,
+        };
+        let mut opts = EngineOptions::default();
+        opts.load_ns_organ = !a.no_ns_organ;
+        opts.route_profile_override = route_profile_override;
+        opts.triggers_override = triggers_override;
+        opts.route_path = a.route_path;
+        opts.route_profile_variant = a.route_profile_variant;
+        if a.no_route_substitutes {
+            opts.route_substitutes = Some("off".to_string());
+        }
+        let cfg = ServeConfig {
+            host: a.host,
+            port: a.port,
+            device_label: String::new(),
+            max_body_bytes: a.max_body_bytes,
+            max_queue: a.max_queue,
+            timeout_ms: a.timeout_ms,
+        };
+        run_serve_nano(&a.bundle, device, a.vk_device, opts, cfg)
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("serve-nano: FAILED: {e}");
+            1
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.verb {
         Verb::Probe { margin_gib, dry_run, local_shape } => probe_cmd(margin_gib, dry_run, local_shape),
         Verb::NanoSit(a) => nano_sit(a),
+        Verb::ServeNano(a) => serve_nano(a),
         Verb::NanoAttrSit(a) => nano_attr_sit(a),
         Verb::NanoFeats(a) => nano_feats(a),
         Verb::GptOssCache(a) => gpt_oss_cache(a),

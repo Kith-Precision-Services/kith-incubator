@@ -613,11 +613,21 @@ impl VkDevice {
         Self::open_with(persist_bytes, step_bytes, lifts)
     }
 
+    /// Open a specific Vulkan physical device index (or default auto-pick when `None`).
+    pub fn open_on(explicit: Option<usize>, persist_bytes: u64, step_bytes: u64) -> std::result::Result<VkDevice, String> {
+        let lifts = DeviceLifts::from_process()?;
+        Self::open_with_gpu(Gpu::open_index(explicit)?, persist_bytes, step_bytes, lifts)
+    }
+
     /// `open` with the arc-2 lifts handed in rather than read from the process (a test names its own: red on regression).
     pub fn open_with(persist_bytes: u64, step_bytes: u64, lifts: DeviceLifts) -> std::result::Result<VkDevice, String> {
+        Self::open_with_gpu(Gpu::open()?, persist_bytes, step_bytes, lifts)
+    }
+
+    fn open_with_gpu(gpu_owned: Gpu, persist_bytes: u64, step_bytes: u64, lifts: DeviceLifts) -> std::result::Result<VkDevice, String> {
         // the Gpu is this device's own, released last (GpuOwner below): a local declared first is dropped last, so a refusal
         // after it frees what was made before it, then the Gpu
-        let owner = GpuOwner(Box::into_raw(Box::new(Gpu::open()?)));
+        let owner = GpuOwner(Box::into_raw(Box::new(gpu_owned)));
         let gpu: &'static Gpu = unsafe { &*owner.0 };
         let mut persist = DeviceArena::new(gpu, "devtape-params", persist_bytes.max(1 << 16))?;
         let step = DeviceArena::new(gpu, "devtape-step", step_bytes.max(1 << 16))?;

@@ -96,12 +96,20 @@ impl Instance {
             .collect()
     }
 
-    /// The device Incubator works on: INCUBATOR_VK_DEVICE (an index) if named, else the first integrated or discrete GPU,
-    /// else the first device listed.
+    /// The device Incubator works on: explicit index if given, else INCUBATOR_VK_DEVICE (an index) if named,
+    /// else the first integrated or discrete GPU, else the first device listed.
     pub fn pick(&self) -> VkRes<(usize, vk::PhysicalDevice)> {
+        self.pick_index(None)
+    }
+
+    /// Select a physical device by explicit index, env override, or GPU preference.
+    pub fn pick_index(&self, explicit: Option<usize>) -> VkRes<(usize, vk::PhysicalDevice)> {
         let pds = self.physical_devices()?;
         if pds.is_empty() {
             return Err("the loader lists no Vulkan device".into());
+        }
+        if let Some(i) = explicit {
+            return pds.get(i).map(|p| (i, *p)).ok_or(format!("vk-device={i}: only {} devices", pds.len()));
         }
         if let Ok(i) = std::env::var("INCUBATOR_VK_DEVICE") {
             let i: usize = i.parse().map_err(|_| format!("INCUBATOR_VK_DEVICE={i} is not an index"))?;
@@ -176,8 +184,12 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn open() -> VkRes<Self> {
+        Self::open_index(None)
+    }
+
+    pub fn open_index(explicit: Option<usize>) -> VkRes<Self> {
         let inst = Instance::new()?;
-        let (index, physical) = inst.pick()?;
+        let (index, physical) = inst.pick_index(explicit)?;
         let i = &inst.instance;
         let props = unsafe { i.get_physical_device_properties(physical) };
         let memory = unsafe { i.get_physical_device_memory_properties(physical) };

@@ -24,6 +24,7 @@ pub mod attr;
 pub mod attr_body;
 pub mod blocks;
 pub mod body;
+pub mod infer;
 pub mod legs;
 pub mod lora;
 pub mod losses;
