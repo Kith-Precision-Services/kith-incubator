@@ -1455,6 +1455,7 @@ mod tests {
         let mut eng = NanoEngine::open(CpuDevice::<f32>::new(), td.path(), EngineOptions::default()).unwrap();
         assert!(eng.room_neg_gate);
         assert_eq!(eng.health("cpu", 4)["ns_organ"], "on");
+        assert_eq!(eng.health("cpu", 4)["form"], "nano");
         assert_eq!(eng.health("cpu", 4)["model"], "nano-v2");
 
         // MEDIUM-3: invalid req.temps fails closed even when questions is empty

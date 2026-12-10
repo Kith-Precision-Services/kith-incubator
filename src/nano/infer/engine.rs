@@ -193,6 +193,7 @@ impl<D: Device> NanoEngine<D> {
             .unwrap_or("nano-v2");
         json!({
             "status": "ok",
+            "form": "nano",
             "model": model_name,
             "format": self.bundle.config.format,
             "device": device_name,
