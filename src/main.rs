@@ -621,7 +621,7 @@ struct GptOssCacheCli {
     /// Output directory for `row-XXXXXX.f32` prelude caches
     #[arg(long)]
     cache: PathBuf,
-    /// Optional Harmony `Reasoning:` effort override (`low`, `medium`, `high`) applied to each prompt before caching
+    /// Optional Harmony `Reasoning:` effort override (`low`, `medium`, `high`) — must match student rollout tier (never score `low` rollouts with a `high` teacher)
     #[arg(long)]
     force_effort: Option<String>,
     /// Device backend: `vk` or `cpu`
@@ -646,10 +646,10 @@ struct GptOssScoreTeacherCli {
     /// Prelude cut layer (loads layers `start..n_layers` + `lm_head`)
     #[arg(long)]
     start: usize,
-    /// Input rows JSONL (`prompt_ids`+`turn_ids` or `ids`+`lo`)
+    /// Input rows JSONL (`prompt_ids`+`turn_ids` or `ids`+`lo`, whole true turns)
     #[arg(long)]
     rows: PathBuf,
-    /// Teacher prelude cache directory (built with `gpt-oss-cache --force-effort high`)
+    /// Teacher prelude cache directory (built at matched tier: `high→high`, `medium→medium`, `low→low`)
     #[arg(long)]
     teacher_cache: PathBuf,
     /// Optional student prelude cache directory to measure exact `clamped_advantage(lp_T, lp_S)` diagnostics
