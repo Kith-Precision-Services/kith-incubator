@@ -1,5 +1,5 @@
 #version 450
-// Its short convolution, forward and backward (see src/loop_moe/sconv.rs for the math), f32. x, y, dy, dx [T, C] · w, dw [C, L] ·
+// Its short convolution, forward and backward (see src/inkling2/sconv.rs for the math), f32. x, y, dy, dx [T, C] · w, dw [C, L] ·
 // dyn, ddyn [T, heads, L] (dyn_on 0: no taps). Every output is a gather (no atomics, no carried state): workgroups tile
 // 16 positions x 16 channels, so position 15 and 16 sit in different tiles and the seam is read by every test.
 //   mode 0  y            one thread per (t, c)

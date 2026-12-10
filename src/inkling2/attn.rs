@@ -9,7 +9,7 @@
 //! The sink is one more logit per (head, query) whose value is zero: it takes its share of the softmax and adds nothing.
 //!
 //! Layouts (row-major): q, out [H, T, D] · k, v [KVH, T, D] (query head h reads KV head h / (H / KVH)) · table [H, T, E]
-//! · sinks [H, T]. R18: `blocked_forward` / `blocked_backward` run one block of query rows at a time against that block's
+//! · sinks [H, T]. `blocked_forward` / `blocked_backward` run one block of query rows at a time against that block's
 //! keys only (a sliding layer's window, a full layer's causal prefix) and the backward recomputes each block; nothing
 //! T x T is ever live. `eager_*` builds the whole T x T and is the reference only.
 
@@ -563,8 +563,8 @@ impl std::error::Error for SinkOverflow {}
 
 // ---- its relative bias, learned from its hidden states ----------------------------------------------------------------
 
-/// Its norm on the relative states, between its linear and its proj (modeling_loop_moe LoopMoeLoopScaledL2Clip on a
-/// sliding layer, LoopMoeLoopLogScaledL2Clip on a global one): y = r * scale (per head, per channel); each head's y
+/// Its norm on the relative states, between its linear and its proj (modeling_inkling2_loop Inkling2LoopScaledL2Clip on a
+/// sliding layer, Inkling2LoopLogScaledL2Clip on a global one): y = r * scale (per head, per channel); each head's y
 /// scaled down to an L2 norm of `threshold` when longer, y * min(1, threshold / (|y| + 1e-6)); then, on a global layer,
 /// times tau(pos) = 1 + alpha ln(max((pos + 1) / floor, 1)) (it::tau), positions 0..T.
 #[derive(Clone, Copy, Debug)]
@@ -577,7 +577,7 @@ pub struct RelNorm<'a> {
     pub log_scaling: Option<(f32, f32)>,
 }
 
-/// Its L2 clip's epsilon (LoopMoeLoopL2Clip: threshold / (norm + 1e-6)).
+/// Its L2 clip's epsilon (Inkling2LoopL2Clip: threshold / (norm + 1e-6)).
 pub const CLIP_EPS: f32 = 1e-6;
 
 impl RelNorm<'_> {

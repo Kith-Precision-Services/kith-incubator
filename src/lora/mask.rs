@@ -1,6 +1,6 @@
-//! TIE and mask, R4 and magnitude-mask, in the masked-delta form ruled (f): o_proj first, over base-claim.
+//! TIE and mask, magnitude-mask, in the masked-delta form: o_proj first, over base-claim.
 //!
-//! base-claim is folded into LoopMoe v1's body (wo_ud of 20-23, F32), so its claim is read from its own adapter
+//! base-claim is folded into the v1 fine-tune's body (wo_ud of 20-23, F32), so its claim is read from its own adapter
 //! (base-adapter-checkpoint, adapter_model.safetensors 00000000...): dW_gold = (alpha/r) B A = 16/8 B A, and its claim
 //! M = claim_mask(|dW_gold|, 0.5), the top-density coordinates (the Python reference). A new adapter's effective
 //! delta is dW = (1 − M) ⊙ (s B A), built dense in F32 at o_proj, and its gradient is grad ⊙ (1 − M): the earlier teaching
@@ -132,7 +132,7 @@ impl GoldenClaim {
     }
 
     /// A kept adapter read as base-claim is read: under its sha, at the default density, and refused unless it is the golden
-    /// shape (R5): o_proj (TML wo_ud) of layers 20-23 and nothing else, r8 a16.
+    /// shape: o_proj (TML wo_ud) of layers 20-23 and nothing else, r8 a16.
     pub fn golden_shaped(dir: &Path, expect_sha_prefix: Option<&str>) -> Result<Self> {
         let g = Self::from_peft(dir, expect_sha_prefix, CLAIM_DENSITY)?;
         let t = super::Targets::golden();
@@ -651,7 +651,7 @@ impl MaskedLora {
     }
 }
 
-/// R4's per-parameter gradient mask, grad ⊙ (1 − M): a frozen keep's claimed coordinates (M) get no update (after
+/// the per-parameter gradient mask, grad ⊙ (1 − M): a frozen keep's claimed coordinates (M) get no update (after
 /// backward, before the optimiser). A mask of another length is refused.
 pub fn mask_grad(grad: &mut [f32], claimed: &[bool]) -> Result<()> {
     if grad.len() != claimed.len() {

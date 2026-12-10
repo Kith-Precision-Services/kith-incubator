@@ -1,11 +1,10 @@
 //! Its model: config from config.json, the loop, sliding/full attention with sink and relative bias, sconv, attn_res blocks, message gates, router, fused experts, lm_head + softcap; loading its safetensors by TML names, sha-proven.
 //!
-//! Spec: architecture spec 0 and 4a (loop_moe) (design-docs).
 //!
-//! Loop-MoE Mini as LoopMoe v1 BF16 wears it (R6): its safetensors proven before load (opt-in), held as its door
+//! Inkling-2-Mini as its v1 fine-tune (BF16) wears it: its safetensors proven before load (opt-in), held as its door
 //! holds them (BF16, with the F32 islands and the base-claim fold at `model.llm.layers.20-23.attn.wo_ud` F32 end to
 //! end), and its walk on the CPU: the loop on layers 6-17 x3 over shared weights, static and dynamic sconv, the sigmoid
-//! router. The door it is read against: transformers 5.24.1 `loop_moe` as the Python reference and
+//! router. The door it is read against: transformers 5.24.1 `inkling2_loop` as the Python reference and
 //! the Python reference hold it (the Python reference).
 //!
 //! What this module is and is not:
@@ -16,7 +15,7 @@
 //! * attention LoRA at C1's sites (q, k, v and o; o_proj was worn first), from P7's LoRALinear by name or in its
 //!   TIE/mask masked-delta form over base-claim, failing closed on a name the one HF/TML table does not resolve; P5a's
 //!   shared-A expert LoRA built but off, on only by a witness read of it
-//! * I3 ("one base pass", the policy and its bare self sharing a walk) awaits design's ruling and is not built: a bare
+//! * I3 ("one base pass", the policy and its bare self sharing a walk) is not built: a bare
 //!   read is its own `Body::walk`
 //! * its backward on P3's tape (`grad`, `Body::adapter_grads`): from the first adapter visit to the loss as the fixed op
 //!   set, every attention site's LoRA gradients the tape's reverse (a looped site's summed over its passes; the masked

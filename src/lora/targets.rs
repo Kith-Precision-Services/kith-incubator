@@ -1,4 +1,4 @@
-//! Targets and layer filters, R5. The golden shape is the default (ruled (f), "o_proj first"): o_proj (TML attn.wo_ud) of
+//! Targets and layer filters. The golden shape is the default: o_proj (TML attn.wo_ud) of
 //! layers 20-23, r8 a16. C1 is q, k, v, o of all 24 layers, r64 a32.
 //! Python today: the Python reference / parse_layers; the Python reference / TML.
 
@@ -96,7 +96,7 @@ pub struct Targets {
     pub alpha: u32,
 }
 
-/// Its decoder depth (architecture spec §0)
+/// Its decoder depth
 pub const MINI_LAYERS: usize = 24;
 
 impl Default for Targets {

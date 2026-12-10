@@ -1,4 +1,4 @@
-//! The on-policy door, clamped at zero (R9; ruled (c), design note).
+//! The on-policy door, clamped at zero.
 //!
 //! It samples a turn; the teacher (the teacher model, over its API) scores those same tokens. Thinking Machines'
 //! sampled estimator reads the per-token reverse KL as a reward with discount zero:

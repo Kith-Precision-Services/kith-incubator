@@ -1,4 +1,4 @@
-//! The tape on the device (device tape spec, ruled by design note): `VkDevice` implements `core::Device`, so the
+//! The tape on the device: `VkDevice` implements `core::Device`, so the
 //! tape runs unchanged over Vulkan. Every op goes to a kernel through one map (`forward` / `backward` below); an op with no
 //! kernel, or a tensor the device does not hold (f32 only, today), is refused by name — never run on the host instead
 //! ("nothing falls back to the host silently").
@@ -13,7 +13,7 @@
 //!                  tiled GEMM) · grouped.comp (its dW, L7's MXFP4 read) · head.comp (LeanHead: never a [T, V]; its backward a [64, V] chunk at a time) · nano_ops.comp (LayerNorm, Gelu, Abs, Concat, MeanRows) · acc.comp (zero, +=)
 //!   a backward ... each wanted input's contribution into a step buffer of its own, then gin += it (acc.comp), as the CPU
 //!                  device adds a contribution into the grad
-//!   submits ...... one a dispatch (the first form; device tape spec rung 1 read 55 us a submit): the recorded form comes after the
+//!   submits ...... one a dispatch (the first form; read 55 us a submit): the recorded form comes after the
 //!                  ladder holds
 //!   the device ... opened once and held for the process's life (`&'static Gpu`): the tape asks its device to be 'static
 //! ```
@@ -182,7 +182,7 @@ pub mod fold_mode {
 }
 
 /// L5's fold's shape: K in, N out, the rank, the experts
-#[allow(dead_code)] // L5's door: reached by its test until a witness of its experts wires its expert LoRA's step (ruling f)
+#[allow(dead_code)] // L5's door: reached by its test until a witness of its experts wires its expert LoRA's step
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FoldDims {
     pub k: usize,
@@ -521,7 +521,7 @@ pub struct VkDevice {
     pub fused_head: bool,
     /// L5 (INCUBATOR_LIFT_EXPERT_FOLD, read once when the device opens): the expert LoRA folded into the grouped matmul
     /// (expert_fold.comp). Off, `expert_fold` refuses by name; a test device turns it on, the off path read by its own test.
-    /// Worn only on a witness of its experts (ruling f), whatever the flag says.
+    /// Worn only on a witness of its experts, whatever the flag says.
     pub expert_fold: bool,
     /// L7 (INCUBATOR_LIFT_MXFP4_EXPERTS, fixed when the device opens): its seat's MXFP4 experts read in the grouped matmul. Off,
     /// `grouped_mxfp4` refuses by name; worn only on design's word and a weight manifest (opt-in), whatever the flag says.
@@ -1345,9 +1345,9 @@ impl VkDevice {
     #[allow(dead_code)] // L7's door: enabled only with an explicit weight manifest (opt-in); its test reads it now
     pub(crate) fn grouped_mxfp4(&mut self, x: &Tensor, blocks: &[u8], ids: &[u32], e: usize, n: usize, k: usize, dx: bool) -> Result<Vec<f64>> {
         if !self.mxfp4_experts {
-            return Err(err(format!("grouped_mxfp4: L7 is off until {}=1 (architecture spec §3)", crate::lift::Lift::Mxfp4Experts.env())));
+            return Err(err(format!("grouped_mxfp4: L7 is off until {}=1", crate::lift::Lift::Mxfp4Experts.env())));
         }
-        if !k.is_multiple_of(32) || blocks.len() != e * n * k / 32 * crate::loop_moe::dequant::MXFP4_BLOCK_BYTES {
+        if !k.is_multiple_of(32) || blocks.len() != e * n * k / 32 * crate::inkling2::dequant::MXFP4_BLOCK_BYTES {
             return Err(err(format!("grouped_mxfp4: {} bytes for [{e}, {n}, {k}] (K a whole number of 32-blocks)", blocks.len())));
         }
         let r = ids.len();
@@ -1379,10 +1379,10 @@ impl VkDevice {
     /// y = x W_e^T + s (x A_l^T) B_l^T. With `g [R, N]` also dx, dA [L, r, K] and dB [L, N, r] (its experts frozen: no dW).
     /// Refused by name while L5 is off. Not on the tape: the expert LoRA's step is P14's, off until the witness.
     #[allow(clippy::too_many_arguments)]
-    #[allow(dead_code)] // as FoldDims: worn on a witness (ruling f), its test reads it now
+    #[allow(dead_code)] // as FoldDims: worn on a witness, its test reads it now
     pub(crate) fn expert_fold(&mut self, x: &[f64], w: &[f64], a: &[f64], b: &[f64], g: Option<&[f64]>, ids: &[u32], slot: &[Option<usize>], dims: FoldDims, s: f32) -> Result<FoldOut> {
         if !self.expert_fold {
-            return Err(err(format!("expert_fold: L5 is off until {}=1 (architecture spec §3)", crate::lift::Lift::ExpertFold.env())));
+            return Err(err(format!("expert_fold: L5 is off until {}=1", crate::lift::Lift::ExpertFold.env())));
         }
         let FoldDims { k, n, r: rk, e } = dims;
         let rows = ids.len();
@@ -1401,7 +1401,7 @@ impl VkDevice {
                 ls.windows(2).any(|w| w[0] == w[1])
             };
         if rk > 16 {
-            return Err(err(format!("expert_fold: rank {rk} past the fold's 16 (ruled r8)")));
+            return Err(err(format!("expert_fold: rank {rk} past the fold's 16")));
         }
         if bad {
             return Err(err(format!("expert_fold: shapes disagree (R {rows}, K {k}, N {n}, r {rk}, E {e}, {lit} lit)")));
@@ -1536,7 +1536,7 @@ impl VkDevice {
     }
 
     fn refuse(op: &Op) -> CoreError {
-        err(format!("{}: no device kernel for this op (device tape spec: Nano's ops first); the tape refuses it here rather than run it on the host", op.name()))
+        err(format!("{}: no device kernel for this op; the tape refuses it here rather than run it on the host", op.name()))
     }
 }
 
@@ -2026,7 +2026,7 @@ impl Device for VkDevice {
                 self.run4(Shader::Rows, Some(&bx), None, None, &bo, P { mode: mode::RMS, n: rows as u32, a: d as u32, s: *eps as f32, ..P::default() }, [rows as u32, 1, 1])
             }
             Op::LeanHead { .. } if !self.fused_head => Err(err(format!(
-                "{}: the device's lean head is L2's kernel, off until {}=1 (architecture spec §3)",
+                "{}: the device's lean head is L2's kernel, off until {}=1",
                 op.name(),
                 crate::lift::Lift::FusedHead.env()
             ))),

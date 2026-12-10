@@ -1,7 +1,7 @@
 //! Model weights proven before a byte of it is read (opt-in), its whole file set bound both ways:
 //!
 //! ```text
-//!   form -> SUMS .. every shard its weight manifest names (the Python reference, `loop_moe-v1-bf16`) is in
+//!   form -> SUMS .. every shard its weight manifest names (the Python reference, `mini-v1-bf16`) is in
 //!                   SHA256SUMS with the same sha
 //!   SUMS -> form .. every safetensors file SHA256SUMS names is a shard the weight manifest names (no tensor file rides in
 //!                   unnamed by the registry)

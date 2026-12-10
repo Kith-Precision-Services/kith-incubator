@@ -1,4 +1,4 @@
-//! Its fused experts slid (P13's slide, R17, I5): each layer's gate_up and down written to the slide's memory-mapped
+//! Its fused experts slid (P13's slide, I5): each layer's gate_up and down written to the slide's memory-mapped
 //! cache, proven equal to its loaded bytes, and brought to the device only for the call of the layer that reads them,
 //! the next layer's pages asked for while this one computes. The expert math is the walk's; only where the bytes live
 //! changes, so a slid walk is the held walk bit for bit.
@@ -65,7 +65,7 @@ impl SlidExperts {
         Self::build_from(body, stream_experts(proof, body.layers.len())?, dir)
     }
 
-    /// Its experts from its seat's GGUF (`bytes`, LoopMoe-v1.gguf's MXFP4, `load::stream_experts_gguf`, dequantized exact),
+    /// Its experts from its seat's GGUF (`bytes`, mini-v1.gguf's MXFP4, `load::stream_experts_gguf`, dequantized exact),
     /// written to (or proven against) the cache at `dir` a layer at a time: L7's arm, beside the BF16 arm's own cache.
     pub fn build_streamed_gguf(body: &Body, bytes: &[u8], dir: &Path) -> Result<SlidExperts, BodyError> {
         Self::build_from(body, stream_experts_gguf(bytes, body.layers.len())?, dir)

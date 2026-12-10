@@ -1,6 +1,6 @@
 //! The Vulkan device through ash: the loader, the instance, one physical device, a compute queue, and one-shot submits.
 //!
-//! Vulkan only (design note, RULED (e)). The device is the proof the work is on the accelerator (microbenchmark): the
+//! Vulkan only. The device is the proof the work is on the accelerator (microbenchmark): the
 //! probe names it by what the driver says, never by a flag.
 
 use ash::vk;

@@ -1,5 +1,5 @@
-//! Its config, read from config.json as transformers 5.24.1 reads `LoopMoeLoopTextConfig`: the text config nested
-//! under `text_config` (its `LoopMoeLoopConfig`) or at the top, the attribute aliases, `loop_config` over the loop
+//! Its config, read from config.json as transformers 5.24.1 reads `Inkling2LoopTextConfig`: the text config nested
+//! under `text_config` (its `Inkling2LoopConfig`) or at the top, the attribute aliases, `loop_config` over the loop
 //! fields, the defaults of the class, and its `validate_architecture` refusals.
 
 use serde_json::Value;

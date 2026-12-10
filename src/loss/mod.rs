@@ -1,27 +1,27 @@
-//! The losses (architecture spec R1, R7a, R9, R10; package P8).
+//! The losses.
 //!
 //! ```text
 //!   head ........ head_terms / head_backward: its lm_head and softcap read a chunk of positions at a time (512 by
 //!                 default), giving log p, the bare KL and its entropy. No [T, V] is ever kept: a chunk's logits live
-//!                 only while the chunk is read, and the backward recomputes them (R10).
-//!   turn ........ one turn it wrote: system + user + any help are CONTEXT, only its written tokens are in the loss (R1).
-//!   success_ce .. THE teach (R7a): cross-entropy on its own winning turns, each row weighted by graded success w in
+//!                 only while the chunk is read, and the backward recomputes them.
+//!   turn ........ one turn it wrote: system + user + any help are CONTEXT, only its written tokens are in the loss.
+//!   success_ce .. THE teach: cross-entropy on its own winning turns, each row weighted by graded success w in
 //!                 [0, 1]; w = 0 dropped; anything outside [0, 1] refused; one mean over the step's weighted tokens;
 //!                 + beta * KL to its bare self.
-//!   opd ......... the on-policy door (R9), CLAMPED AT ZERO (design note): adv_t =
+//!   opd ......... the on-policy door, CLAMPED AT ZERO: adv_t =
 //!                 max(log pT - log pS, 0), detached; it lifts its token only where the teacher believes it more than it
 //!                 does and never pushes one down. There is no option to unclamp it.
 //!   reference ... the whole-vocabulary f64 witnesses the tests read against (the Python door's hand references).
 //! ```
 //!
-//! NOT BUILT, on purpose (ruled (a), design note): the signed GRPO loss with its group advantage `(r - mean) / (std + 1e-4)` (its push-down of
+//! NOT BUILT, on purpose: the signed GRPO loss with its group advantage `(r - mean) / (std + 1e-4)` (its push-down of
 //! weaker draws is the shape we do not build, neither signed nor clipped), and `support_loss` (the exact reverse KL over the
 //! teacher's top-k: mode-seeking, an avoidance by construction; it does not fit the clamped door). Both stay read in
-//! reference spec as what today's Python does, never a gate this module reproduces.
+//! as what today's Python does, never a gate this module reproduces.
 //!
 //! The seam to the tape: every function here takes its hidden states at the positions that predict its tokens and
 //! hands back `dh`, the gradient of the step's loss on those hidden states. The trainer's backward takes `dh` as its seed,
-//! one segment at a time, and frees that segment's graph before the next (R10, "one backward per segment").
+//! one segment at a time, and frees that segment's graph before the next ("one backward per segment").
 
 pub mod head;
 pub mod opd;

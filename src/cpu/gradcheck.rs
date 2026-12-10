@@ -940,7 +940,7 @@ fn gpt_oss_ops_gradcheck() {
     check(Op::RopeTable, &[vec![4, 3, 6], vec![4, 6]], &[true, true], None);
     // GroupedMatmulMxfp4: finite-diff dX against packed MXFP4 blocks
     let (e, n, k) = (3usize, 4usize, 32usize);
-    let mut blocks = vec![0u8; e * n * (k / 32) * crate::loop_moe::dequant::MXFP4_BLOCK_BYTES];
+    let mut blocks = vec![0u8; e * n * (k / 32) * crate::inkling2::dequant::MXFP4_BLOCK_BYTES];
     for (i, b) in blocks.iter_mut().enumerate() {
         *b = if i % 17 == 0 { 126 } else { ((i * 37 + 11) & 0xff) as u8 };
     }

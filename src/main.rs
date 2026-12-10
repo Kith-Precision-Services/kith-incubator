@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The `incubator` CLI: Vulkan/Metal/CPU probe, Nano head-sit, GPT-OSS, and Loop-MoE recut tools.
+//! The `incubator` CLI: Vulkan/Metal/CPU probe, Nano head-sit, GPT-OSS, and Inkling recut tools.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -44,11 +44,11 @@ enum Verb {
     GptOssScoreTeacher(GptOssScoreTeacherCli),
     /// Run a GPT-OSS controllers-first loop sit with clamped-at-zero OPD and GGUF LoRA output
     GptOssLoopSit(GptOssLoopSitCli),
-    /// Layer-by-layer parity forward on a quantized Loop-MoE GGUF
+    /// Layer-by-layer parity forward on a quantized Inkling GGUF
     MoeRecutParity(RecutParityCli),
-    /// Build a Loop-MoE boundary hidden-state cache from GGUF
+    /// Build an Inkling boundary hidden-state cache from GGUF
     MoeRecutCache(RecutCacheCli),
-    /// Run a Loop-MoE tail LoRA sit over a boundary cache (Metal or CPU)
+    /// Run an Inkling tail LoRA sit over a boundary cache (Metal or CPU)
     MoeRecutSit(RecutSitCli),
 }
 
@@ -903,7 +903,7 @@ fn gpt_oss_loop_sit(a: GptOssLoopSitCli) -> u8 {
 
 #[derive(clap::Args)]
 struct RecutParityCli {
-    /// Path to ragged LoopMoe-2 GGUF (e.g. small2-recut-t2d-xxs2s-f14.gguf)
+    /// Path to ragged Inkling-2 GGUF (e.g. small2-recut-t2d-xxs2s-f14.gguf)
     #[arg(long)]
     gguf: PathBuf,
     /// Comma-separated token IDs to evaluate
@@ -923,7 +923,7 @@ struct RecutParityCli {
 
 fn recut_parity(a: RecutParityCli) -> u8 {
     use incubator::cpu::CpuDevice;
-    use incubator::loop_moe::recut;
+    use incubator::inkling2::recut;
     let res = match a.device.as_str() {
         "cpu" => recut::forward_layerwise_parity(&a.gguf, &a.ids, a.lora.as_deref(), a.lora_scale, a.top_k, || Ok(CpuDevice::<f32>::new())),
         #[cfg(target_os = "macos")]
@@ -946,7 +946,7 @@ fn recut_parity(a: RecutParityCli) -> u8 {
 
 #[derive(clap::Args)]
 struct RecutCacheCli {
-    /// Path to ragged LoopMoe-2 GGUF
+    /// Path to ragged Inkling-2 GGUF
     #[arg(long)]
     gguf: PathBuf,
     /// Rows JSONL (`prompt_ids`+`turn_ids` or `ids`+`lo`)
@@ -966,7 +966,7 @@ struct RecutCacheCli {
 fn recut_cache(a: RecutCacheCli) -> u8 {
     use incubator::cpu::CpuDevice;
     use incubator::gpt_oss::sit::load_rows_jsonl;
-    use incubator::loop_moe::recut;
+    use incubator::inkling2::recut;
     let run = || -> Result<usize, String> {
         let rows = load_rows_jsonl(&a.rows)?;
         match a.device.as_str() {
@@ -992,7 +992,7 @@ fn recut_cache(a: RecutCacheCli) -> u8 {
 
 #[derive(clap::Args)]
 struct RecutSitCli {
-    /// Path to ragged LoopMoe-2 GGUF
+    /// Path to ragged Inkling-2 GGUF
     #[arg(long)]
     gguf: PathBuf,
     /// Rows JSONL (`prompt_ids`+`turn_ids` or `ids`+`lo`)
@@ -1056,7 +1056,7 @@ fn recut_sit(a: RecutSitCli) -> u8 {
     use incubator::core::Tape;
     use incubator::cpu::CpuDevice;
     use incubator::gpt_oss::sit::load_rows_jsonl;
-    use incubator::loop_moe::recut::{self, LoraProj, RecutLora, RecutSitConfig, RecutTail};
+    use incubator::inkling2::recut::{self, LoraProj, RecutLora, RecutSitConfig, RecutTail};
 
     let run = || -> Result<(), String> {
         let all_rows = load_rows_jsonl(&a.rows)?;

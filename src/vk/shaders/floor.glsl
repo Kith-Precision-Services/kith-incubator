@@ -4,7 +4,7 @@
 // row's largest key score and its values' size both enter it) under SINK_LN_FLOOR = ln(f32 smallest normal / the flush
 // share 1e-3) is a row the device would flush where the CPU holds it: it is counted, never read as its output, and
 // vk::attn refuses the forward by name (SinkSubnormal). The library carries the same number and the same rule
-// (loop_moe::attn::SINK_LN_FLOOR, sink_refuses), held equal by a test. A row whose output is exactly zero passes.
+// (inkling2::attn::SINK_LN_FLOOR, sink_refuses), held equal by a test. A row whose output is exactly zero passes.
 // A row whose f32 sum (or output) is not finite, its log-magnitude past SINK_LN_CEIL = ln(f32's largest), is one whose
 // sum overflowed on its way (+3e38 + 3e38 is inf, and - 3e38 leaves it inf): counted apart, refused by name
 // (SinkOverflow), read before the floor on every side (the library's gated_forward, both device forwards).
@@ -32,7 +32,7 @@ bool sink_refuses(float ln_mag) {
 // Its sink joins a row once: out = acc / (l + e^r). With the sink above its keys (r > 0) the scale e^-r is taken as
 // e^(-r/2) twice around acc, so nothing on the way is a subnormal (e^-r alone is one past a gap of 87.34, and a device
 // that flushes writes 0 where the true value is normal); (acc w) w is normal whenever the true result is. The library's
-// loop_moe::attn::sink_join, the same form. Here the second w is applied as mantissa times ldexp of its exponent: a
+// inkling2::attn::sink_join, the same form. Here the second w is applied as mantissa times ldexp of its exponent: a
 // compiler free to reassociate (Metal's fast math under MoltenVK) folds (acc w) w into acc (w w), w w = e^-r, the very
 // subnormal this form refuses, and hoists it out of a row's loop; mw and ldexp leave it nothing below normal to fold.
 float sink_join(float acc, float l, float r) {

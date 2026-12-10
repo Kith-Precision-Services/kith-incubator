@@ -1,6 +1,6 @@
-//! The LoRA of Incubator (architecture spec §4a `lora`): LoRALinear (R3), targets and layer filters (R5), the TIE/mask claim
-//! and the masked delta over base-claim (R4, magnitude-mask, ruled (f)), the witness-gated expert LoRA (R5 C3, ruled (f)), PEFT
-//! safetensors IO (§4d) and the offline TIES/priority merge (port of the Python reference).
+//! The LoRA of Incubator: LoRALinear, targets and layer filters, the TIE/mask claim
+//! and the masked delta over base-claim (magnitude-mask), the witness-gated expert LoRA, PEFT
+//! safetensors IO and the offline TIES/priority merge (port of the Python reference).
 //!
 //! Everything here is the CPU F32 reference: the shape every Vulkan kernel is read against. `Mat` is a plain row-major F32
 //! matrix, defined once here for the module; trainer-core's device tensor replaces it at the kernel seam.
@@ -171,7 +171,7 @@ pub fn round_half_even(x: f64) -> i64 {
     x.round_ties_even() as i64
 }
 
-/// A deterministic generator for adapter init (splitmix64). Torch's generator is not reproduced: R3 pins the
+/// A deterministic generator for adapter init (splitmix64). Torch's generator is not reproduced: the init pins the
 /// distribution (kaiming-uniform, a = sqrt 5), not torch's draws.
 #[derive(Clone, Debug)]
 pub struct InitRng(u64);

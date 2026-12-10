@@ -289,9 +289,9 @@ impl MetalDevice {
         let max_working_set_bytes = unsafe { mtl_recommended_max_working_set(ctx) };
         let unified_memory = unsafe { mtl_has_unified_memory(ctx) != 0 };
         let dummy = unsafe { mtl_buf_alloc(ctx, 64) };
-        let iq2xxs_grid = unsafe { mtl_buf_alloc(ctx, crate::loop_moe::iq2::IQ2_XXS_GRID.len() * 8) };
-        let iq2s_grid = unsafe { mtl_buf_alloc(ctx, crate::loop_moe::iq2::IQ2_S_GRID.len() * 8) };
-        let iq2xs_signs = unsafe { mtl_buf_alloc(ctx, crate::loop_moe::iq2::IQ2_XS_SIGNS.len()) };
+        let iq2xxs_grid = unsafe { mtl_buf_alloc(ctx, crate::inkling2::iq2::IQ2_XXS_GRID.len() * 8) };
+        let iq2s_grid = unsafe { mtl_buf_alloc(ctx, crate::inkling2::iq2::IQ2_S_GRID.len() * 8) };
+        let iq2xs_signs = unsafe { mtl_buf_alloc(ctx, crate::inkling2::iq2::IQ2_XS_SIGNS.len()) };
         if dummy.is_null() || iq2xxs_grid.is_null() || iq2s_grid.is_null() || iq2xs_signs.is_null() {
             for p in [iq2xs_signs, iq2s_grid, iq2xxs_grid, dummy] {
                 if !p.is_null() {
@@ -303,11 +303,11 @@ impl MetalDevice {
         }
         unsafe {
             let p1 = mtl_buf_ptr(iq2xxs_grid) as *mut u64;
-            std::ptr::copy_nonoverlapping(crate::loop_moe::iq2::IQ2_XXS_GRID.as_ptr(), p1, crate::loop_moe::iq2::IQ2_XXS_GRID.len());
+            std::ptr::copy_nonoverlapping(crate::inkling2::iq2::IQ2_XXS_GRID.as_ptr(), p1, crate::inkling2::iq2::IQ2_XXS_GRID.len());
             let p2 = mtl_buf_ptr(iq2s_grid) as *mut u64;
-            std::ptr::copy_nonoverlapping(crate::loop_moe::iq2::IQ2_S_GRID.as_ptr(), p2, crate::loop_moe::iq2::IQ2_S_GRID.len());
+            std::ptr::copy_nonoverlapping(crate::inkling2::iq2::IQ2_S_GRID.as_ptr(), p2, crate::inkling2::iq2::IQ2_S_GRID.len());
             let p3 = mtl_buf_ptr(iq2xs_signs) as *mut u8;
-            std::ptr::copy_nonoverlapping(crate::loop_moe::iq2::IQ2_XS_SIGNS.as_ptr(), p3, crate::loop_moe::iq2::IQ2_XS_SIGNS.len());
+            std::ptr::copy_nonoverlapping(crate::inkling2::iq2::IQ2_XS_SIGNS.as_ptr(), p3, crate::inkling2::iq2::IQ2_XS_SIGNS.len());
         }
         Ok(MetalDevice {
             ctx,
@@ -1619,9 +1619,9 @@ mod tests {
         let gout = vals(r * n, 97);
 
         // Deterministic non-zero packed IQ2_XXS blocks (d = 0.01f16)
-        let mut xxs_blocks = vec![0u8; e * n * (k / 256) * crate::loop_moe::iq2::IQ2_XXS_BLOCK_BYTES];
+        let mut xxs_blocks = vec![0u8; e * n * (k / 256) * crate::inkling2::iq2::IQ2_XXS_BLOCK_BYTES];
         let d_bits = half::f16::from_f32(0.01).to_le_bytes();
-        for (bi, blk) in xxs_blocks.chunks_exact_mut(crate::loop_moe::iq2::IQ2_XXS_BLOCK_BYTES).enumerate() {
+        for (bi, blk) in xxs_blocks.chunks_exact_mut(crate::inkling2::iq2::IQ2_XXS_BLOCK_BYTES).enumerate() {
             blk[0] = d_bits[0];
             blk[1] = d_bits[1];
             for j in 2..blk.len() {
@@ -1629,8 +1629,8 @@ mod tests {
             }
         }
         // Deterministic non-zero packed IQ2_S blocks (d = 0.01f16)
-        let mut s_blocks = vec![0u8; e * n * (k / 256) * crate::loop_moe::iq2::IQ2_S_BLOCK_BYTES];
-        for (bi, blk) in s_blocks.chunks_exact_mut(crate::loop_moe::iq2::IQ2_S_BLOCK_BYTES).enumerate() {
+        let mut s_blocks = vec![0u8; e * n * (k / 256) * crate::inkling2::iq2::IQ2_S_BLOCK_BYTES];
+        for (bi, blk) in s_blocks.chunks_exact_mut(crate::inkling2::iq2::IQ2_S_BLOCK_BYTES).enumerate() {
             blk[0] = d_bits[0];
             blk[1] = d_bits[1];
             for j in 2..blk.len() {

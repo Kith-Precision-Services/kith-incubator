@@ -247,8 +247,8 @@ mod tests {
 
     #[test]
     #[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
-    fn mm_split_k_holds_the_cpu_reference_on_every_transpose_and_her_dx() {
-        let Some(vk) = test_device("mm_split_k_holds_the_cpu_reference_on_every_transpose_and_her_dx") else { return };
+    fn mm_split_k_holds_the_cpu_reference_on_every_transpose_and_its_dx() {
+        let Some(vk) = test_device("mm_split_k_holds_the_cpu_reference_on_every_transpose_and_its_dx") else { return };
         let mm = Mm::new(&vk.gpu).unwrap();
         let mut cases: Vec<(&str, Dims, u32)> = Vec::new();
         for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -341,8 +341,8 @@ mod tests {
     /// microbenchmark for item 4's tiles: its forward and dX at T 32..256 on the device's clock at each tile
     #[test]
     #[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
-    fn mm_tile_microbench_her_shapes() {
-        let Some(vk) = test_device("mm_tile_microbench_her_shapes") else { return };
+    fn mm_tile_microbench_its_shapes() {
+        let Some(vk) = test_device("mm_tile_microbench_its_shapes") else { return };
         let Ok(timer) = GpuTimer::new(&vk.gpu) else {
             println!("SKIPPED: no GPU timer");
             return;
@@ -378,8 +378,8 @@ mod tests {
     /// microbenchmark for E2: its backward dX at T 32..256 (and its forward beside it) on the device's clock, whole K against split-K
     #[test]
     #[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
-    fn mm_split_k_microbench_her_dx() {
-        let Some(vk) = test_device("mm_split_k_microbench_her_dx") else { return };
+    fn mm_split_k_microbench_its_dx() {
+        let Some(vk) = test_device("mm_split_k_microbench_its_dx") else { return };
         let timer = match GpuTimer::new(&vk.gpu) {
             Ok(t) => t,
             Err(e) => {

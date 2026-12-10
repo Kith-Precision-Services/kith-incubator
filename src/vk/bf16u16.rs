@@ -287,7 +287,7 @@ const fn shape(label: &'static str, rows: &'static str, m: u32, n: u32, k: u32) 
     Shape { label, rows, dims: Dims { m, n, k, batches: 1 } }
 }
 
-/// Its real shapes (reference spec "Its shape"; architecture spec M1), never small. o_proj (wo_ud) is
+/// Its real shapes, never small. o_proj (wo_ud) is
 /// [hidden 2304, 24 heads x 128 = 3072]; an expert's gate_up is [2304, 2304] and down [2304, 1152]. T = 512, 2k and 8k
 /// (M1's T). Top-8 of 128 routed: an expert sees 8T/128 rows on the mean, and at the routed-row cap it sees T (every
 /// token's top-8 holds it once). The cap is benched, not the mean alone (bench at the real size).
@@ -334,7 +334,7 @@ impl Plan {
 /// M1's experts: 128, top-8 routed. Its expert weights are [E, out, in]: gate_up [128, 2304, 2304], down [128, 2304, 1152].
 pub const M1_EXPERTS: u32 = 128;
 pub const M1_TOP_K: u32 = 8;
-/// M1's T (architecture spec M1).
+/// M1's T.
 pub const M1_T: [u32; 3] = [512, 2048, 8192];
 
 /// What M1 does not bench, said by name in every M1 read: the 3-D expert LoRA's dA and dB.

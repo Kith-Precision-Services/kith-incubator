@@ -1,5 +1,5 @@
-//! The on-policy door's loss (R9), clamped at zero (ruled (c)). The first five are the Python door's own tests, named for
-//! them (architecture spec §5), in their clamped variants; `clamped_opd_never_pushes_down` holds the ruling.
+//! The on-policy door's loss, clamped at zero. The first five are the Python door's own tests, named for
+//! them, in their clamped variants; `clamped_opd_never_pushes_down` holds the ruling.
 
 use super::fixtures::{head, widen, Rng, Seq};
 use super::head::{head_backward, head_terms, LmHead};
@@ -76,7 +76,7 @@ fn test_sampled_gradient_is_the_clamped_reverse_kl_policy_gradient() {
 }
 
 #[test]
-fn test_bare_kl_zero_on_her_bare_self_and_positive_off_it() {
+fn test_bare_kl_zero_on_its_bare_self_and_positive_off_it() {
     let hd = head(D, V, 3, Some(6.0));
     let s = Seq::new(&hd, 2, 6, 4);
     let (h, bare, ids) = comp(&s);

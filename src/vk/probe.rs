@@ -1,4 +1,4 @@
-//! M0's read (architecture spec §3, microbenchmark): what the device says it can do, before any claim.
+//! M0's read: what the device says it can do, before any claim.
 //!
 //! VK_KHR_cooperative_matrix (its types and sizes), VK_KHR_shader_bfloat16, shaderFloat16, maxStorageBufferRange and
 //! maxBufferSize, the subgroup size, the device's name and driver; and the box's memory beside the seat (gtt.rs).

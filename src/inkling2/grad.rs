@@ -16,8 +16,8 @@
 //!
 //! `Body::adapter_grads_checkpointed` walks each visit inside one of P3's checkpoint regions: its activations are freed
 //! and the backward replays the visit, one region at a time (`Tape::run_backward` drops a replay's nodes before the next),
-//! so at most one layer's recompute is live (architecture spec 4c). Its router chooses again in the replay, so the replay's
-//! top-k must be the forward's at every visit (architecture spec T2, F2): the CPU reference is deterministic, so it is, and
+//! so at most one layer's recompute is live. Its router chooses again in the replay, so the replay's
+//! top-k must be the forward's at every visit: the CPU reference is deterministic, so it is, and
 //! the `route` and `live` records (tests only, no cost in a build) are how the tests read it. With L1 on
 //! (INCUBATOR_LIFT_LOOP_RECOMPUTE, `Walk::Lifted`) the replay instead walks the route its forward kept (T2, the law that holds
 //! when a later lift changes a kernel under the recompute), and a later pass's message read is made inside its visit's
@@ -95,7 +95,7 @@ struct Owned {
 
 type Held2 = Rc<RefCell<HashMap<(usize, Vec<usize>), Tensor>>>;
 
-/// L6 (INCUBATOR_LIFT_KEEP_BASE, architecture spec T7): its base expert outputs (each visit's two grouped matmuls, gate_up then
+/// L6 (INCUBATOR_LIFT_KEEP_BASE): its base expert outputs (each visit's two grouped matmuls, gate_up then
 /// down) kept from its region's forward and read by the replay instead of recomputed (`Tape::op_kept`: the backward is the
 /// op's own), under a byte budget (the bytes it really holds: f64 values, KEEP_VALUE_BYTES each); past it the earliest visits are dropped first, since the replay
 /// walks back from the last. A replay with nothing kept for its visit computes as arc 1 does, and so does one whose route is
@@ -186,7 +186,7 @@ thread_local! {
 type Routes = Rc<RefCell<HashMap<usize, Vec<(usize, usize)>>>>;
 
 /// How its backward is walked: plain (every activation on the tape), checkpointed (each visit a region, arc 1), or
-/// checkpointed with L1 (INCUBATOR_LIFT_LOOP_RECOMPUTE, architecture spec T1 + T2): the loop's message read made inside the
+/// checkpointed with L1 (INCUBATOR_LIFT_LOOP_RECOMPUTE): the loop's message read made inside the
 /// visit's region from the previous pass's states (so its attention is recomputed, never held), and the replay walking the
 /// forward's kept route instead of choosing again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -936,7 +936,7 @@ impl Body {
 
     /// Every o_proj LoRA gradient of a loss the loss module reads off its hidden states (`loss::success_ce_step`,
     /// `loss::opd_sampled_step`): the same reverse of P3's tape, seeded with that module's `dh` (`[T, hidden]`, the loss's
-    /// gradient on the hidden states its head reads, exactly 0 on every context row: R10's seam) instead of a
+    /// gradient on the hidden states its head reads, exactly 0 on every context row: the seam) instead of a
     /// cross-entropy of targets. `Grads::loss` is 0 here: the loss is the loss module's own number.
     ///
     /// Not the step's path (that is `adapter_grads_checkpointed_seeded`): its caller is the parity group read
@@ -1046,12 +1046,12 @@ fn ids_u32(v: &[u32]) -> Rc<[u32]> {
     Rc::from(v.to_vec())
 }
 
-/// Its route, made observable (architecture spec T2, F2): each router choice the walk makes, the forward's and a checkpoint
+/// Its route, made observable: each router choice the walk makes, the forward's and a checkpoint
 /// region's replay's, recorded on this thread while a test holds `route::record` open. In a build the record and the
 /// bump are empty inline functions: no cost when off.
 pub(crate) mod route {
     use super::At;
-    use crate::loop_moe::body::Layer;
+    use crate::inkling2::body::Layer;
 
     /// One router choice: where (the visit, its layer and pass, the run), the token-major top-k ids, and the biased scores
     /// it chose them by (`[T, E]`, score + e_score_correction_bias).
@@ -1115,7 +1115,7 @@ pub(crate) mod route {
     pub(super) fn seen(_: At, _: &Layer, _: &[f64], _: &[(usize, usize)]) {}
 }
 
-/// Its activations, counted (architecture spec 4c, "one layer's recompute live"): the op outputs (`op#n`, the tape's own
+/// Its activations, counted: the op outputs (`op#n`, the tape's own
 /// activation names; their gradients, `grad:op#n`, are not activations) live in the arena when the backward is seeded, and before and after each checkpoint region's run
 /// (run 0 the forward, run 1 the backward's replay), recorded on this thread while a test holds `live::record` open. In a
 /// build every hook is an empty inline function and nothing is counted.

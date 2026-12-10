@@ -1,6 +1,6 @@
-//! The lean list (design note): log p, the bare
+//! The lean list: log p, the bare
 //! KL and its entropy read and back-propagate exactly as the full head reads them while no [T, V] is ever kept.
-//! Named after the Python reference, the Python door's lean suite (architecture spec §5).
+//! Named after the Python reference, the Python door's lean suite.
 
 use super::fixtures::{head, hidden, widen, Rng, Seq};
 use super::head::{head_backward, head_terms, LmHead};

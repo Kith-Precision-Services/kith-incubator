@@ -1,4 +1,4 @@
-//! Sliding experts (R17, I5): its experts held only while they are used.
+//! Sliding experts (I5): its experts held only while they are used.
 //!
 //! Its BF16 body is ~53 GB on gpu-host's 124 GiB pool and ~49 GB of it is its
 //! experts. The slide keeps them as its own loaded bytes in a cache of memory-mapped files, proven equal before they are
@@ -10,7 +10,7 @@
 //!   prefetch ... the next layer's pages are read from the map while this one computes (`prefetch`)
 //!   the plan ... every buffer sized before the step and a plan over its limit refused (`plan`); the step itself refuses a
 //!                plan that does not hold, a plan in another mode than the slide, a plan that counts fewer bytes than the
-//!                cache's modules need, and a segment under the 8 GiB floor (R19, §4c)
+//!                cache's modules need, and a segment under the 8 GiB floor
 //!   the index .. module `l` is the module whose name says `layers.l`, parsed, never the order the loader handed them in
 //!
 //! The expert math is the caller's; only where its bytes live changes, so every number is the same bits held or slid.
@@ -93,14 +93,14 @@ pub struct SlideStats {
     pub prefetch_overlap_s: f64,
 }
 
-/// A segment's mark (R19): where the step stood and what the box had free there, written before the floor is read.
+/// A segment's mark: where the step stood and what the box had free there, written before the floor is read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Mark {
     pub at: &'static str,
     pub free: Option<u64>,
 }
 
-/// What a step stands on (R19, §4c): the plan sized before it, and the box's free bytes, read fresh at every segment.
+/// What a step stands on: the plan sized before it, and the box's free bytes, read fresh at every segment.
 pub struct Step<'a> {
     pub plan: &'a Plan,
     pub free: &'a dyn Fn() -> Option<u64>,
@@ -254,7 +254,7 @@ impl<D: Device> Slide<D> {
 
     /// Every module's experts brought to the device for a block. A plan that does not fit is refused by the caller before
     /// this (`StepShape::choose_mode`); `free` is the box's free bytes where they can be read, and under the segment floor the
-    /// hold is refused (R19).
+    /// hold is refused.
     pub fn hold(&mut self, free: Option<u64>) -> Result<(), SlideError> {
         if self.held.is_some() {
             return Ok(());
@@ -352,7 +352,7 @@ impl<D: Device> Slide<D> {
         Ok(())
     }
 
-    /// a segment's mark written, then its floor read (R19)
+    /// a segment's mark written, then its floor read
     fn segment(&mut self, at: &'static str, free: &dyn Fn() -> Option<u64>) -> Result<(), SlideError> {
         let f = free();
         self.marks.push(Mark { at, free: f });
@@ -366,7 +366,7 @@ impl<D: Device> Slide<D> {
     /// its gradient.
     ///
     /// Refused before any bring: a body whose layer count is not the cache's module count, and every refusal of `admit`.
-    /// Each segment (the forward, the backward) writes its mark and is refused under the 8 GiB floor (R19).
+    /// Each segment (the forward, the backward) writes its mark and is refused under the 8 GiB floor.
     pub fn forward_backward<L: Layered<D::Buf>>(
         &mut self,
         body: &mut L,

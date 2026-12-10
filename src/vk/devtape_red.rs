@@ -1,4 +1,4 @@
-//! The red team behind the device tape's proof (device tape spec, design note).
+//! The red team behind the device tape's proof.
 //! Each test is an attack on devtape_tests.rs's proof: a place its shapes, data or counts could not tell a wrong map from the
 //! right one. A test here that reads red names a hole the executor's owner heals; it is never weakened to green.
 //!
@@ -428,7 +428,7 @@ fn seam_cases() -> Vec<(&'static str, Op, Vec<Vec<usize>>, f64)> {
     c.push(("l2_clip zero row eps 0", Op::L2Clip { thr: 1.0, eps: 0.0 }, vec![vec![3, 70]], 0.0));
     c.push(("l2_clip zero row eps live", Op::L2Clip { thr: 1.0, eps: 1e-6 }, vec![vec![3, 70]], 0.0));
     c.push(("l2_clip 130 rows", Op::L2Clip { thr: 4.0, eps: 1e-6 }, vec![vec![130, 66]], 1.0));
-    // LoopMoe's MoE ops (grouped.comp, rows.comp 12-14, elt.comp 13-14) at their seams: one row; one expert past two tiles with
+    // Inkling's MoE ops (grouped.comp, rows.comp 12-14, elt.comp 13-14) at their seams: one row; one expert past two tiles with
     // a 1-row tail and K = 1; N = 1 under a K past two slabs (both layouts); eight experts, one reached; a scatter onto one
     // target many times; a scatter of nothing; sum_norm's row of 1 and its long row; softcap's small end (tanh near 0)
     c.push(("grouped one row", Op::GroupedMatmul { ids: ids(&[1]), tw: false }, vec![vec![1, 70], vec![3, 70, 65]], 1.0));

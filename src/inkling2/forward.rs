@@ -1,4 +1,4 @@
-//! Its walk on the CPU, the reference: transformers 5.24.1 `LoopMoeLoopTextModel.forward` and its layers, read line
+//! Its walk on the CPU, the reference: transformers 5.24.1 `Inkling2LoopTextModel.forward` and its layers, read line
 //! by line, in f32 (the reference) or f64 (the math itself). Rows are tokens, row-major `[T, width]`.
 //!
 //! The walk is a list of visits: layers 0-5, the loop 6-17 three times over shared weights (each pass after the first
@@ -7,10 +7,10 @@
 //!
 //! The prefix (`prefix`): every visit before the first one an adapter acts at (`first_adapter_visit`) is walked with
 //! nothing worn, and its backward on P3's tape (`grad`) begins there. I3 ("one base pass": the policy and its bare self
-//! sharing a walk) awaits design's ruling and is not built here; a bare read is its own `walk`.
+//! sharing a walk) is not built here; a bare read is its own `walk`.
 //!
 //! Composed, not rebuilt: in f32 its attention core runs through P5b's `attn::blocked_forward` (query blocks, never
-//! T x T, R18) and its short convolutions through P5b's `sconv::forward`; its experts can be slid (P13, `walk_slid`);
+//! T x T) and its short convolutions through P5b's `sconv::forward`; its experts can be slid (P13, `walk_slid`);
 //! the expert LoRA is P5a's shared-A form. The f64 walk keeps its own loops: it is the reading of the math itself that
 //! the gradient checks difference.
 
@@ -304,7 +304,7 @@ fn softcap<R: Real>(x: R, cap: f64) -> R {
 }
 
 /// Scale each head vector by `scale[head]` (when given), clip its L2 norm to `thr`, and with `log` scale it by
-/// `1 + alpha * ln(max((pos + 1) / n_floor, 1))` (LoopMoeLoop{Scaled,LogScaled}L2Clip).
+/// `1 + alpha * ln(max((pos + 1) / n_floor, 1))` (Inkling2Loop{Scaled,LogScaled}L2Clip).
 fn head_norm<R: Real>(x: &mut [R], t: usize, heads: usize, d: usize, scale: Option<&Tensor>, thr: f64, log: Option<(f64, usize)>) {
     let thr = R::from_f64(thr);
     let eps = R::from_f64(1e-6);
@@ -337,7 +337,7 @@ fn head_norm<R: Real>(x: &mut [R], t: usize, heads: usize, d: usize, scale: Opti
     }
 }
 
-/// LoopMoeLoopShortConvolution: depthwise causal conv `[c, 1, k]`, then `(conv + x) / sqrt(k + 1)`.
+/// Inkling2LoopShortConvolution: depthwise causal conv `[c, 1, k]`, then `(conv + x) / sqrt(k + 1)`.
 fn static_conv<R: Real>(x: &[R], t: usize, c: usize, w: &Tensor, k: usize) -> Vec<R> {
     if is_f32::<R>() {
         // P5b's short conv, w [c, k] as its conv1d holds it: (x + sum_l w[c, l] x[t - (k - 1) + l]) / sqrt(k + 1)
@@ -361,7 +361,7 @@ fn static_conv<R: Real>(x: &[R], t: usize, c: usize, w: &Tensor, k: usize) -> Ve
     y
 }
 
-/// LoopMoeLoopDynamicShortConvolution: taps `static[lag][ch] + proj(input)[t][head * k + lag]`, lag 0 the current
+/// Inkling2LoopDynamicShortConvolution: taps `static[lag][ch] + proj(input)[t][head * k + lag]`, lag 0 the current
 /// token, then `(conv + x) / sqrt(2k + 1)`.
 #[allow(clippy::too_many_arguments)]
 fn dynamic_conv<R: Real>(x: &[R], dyn_in: &[R], t: usize, c: usize, heads: usize, sw: &Tensor, proj: &Tensor, k: usize, n: &Counter) -> Vec<R> {
@@ -394,7 +394,7 @@ fn dynamic_conv<R: Real>(x: &[R], dyn_in: &[R], t: usize, c: usize, heads: usize
     y
 }
 
-/// LoopMoeLoop{Block,Message}AttentionResidual: at each token, each query reads the normed sources (the block
+/// Inkling2Loop{Block,Message}AttentionResidual: at each token, each query reads the normed sources (the block
 /// states and the partial state) by softmax over `q . s / sqrt(hidden)`, values the normed sources.
 fn attn_res<R: Real>(blocks: &[Vec<R>], partial: &[R], t: usize, h: usize, queries: &Tensor, q_off: usize, nq: usize) -> Vec<Vec<R>> {
     let ns = blocks.len() + 1;
@@ -508,7 +508,7 @@ impl Body {
 type AttnDims = (usize, usize, usize, usize, usize, usize);
 
 /// Its attention core in f32 through P5b's reference: `softmax([q k^T s + bias + mask, sink])[:, :-1] @ v` in query
-/// blocks (R18). Rows here are tokens (`[T, H, D]`); P5b's are heads (`[H, T, D]`), so the call lays them out and back.
+/// blocks. Rows here are tokens (`[T, H, D]`); P5b's are heads (`[H, T, D]`), so the call lays them out and back.
 /// A shape P5b refuses (a window or a query block of zero) is the walk's fault, by name, never a silent read.
 /// Its relative bias is P5b's per-distance table: `table[h, i, dist] = rel[i, h] . rel_proj[:, dist]`.
 #[allow(clippy::too_many_arguments)]
@@ -555,7 +555,7 @@ fn p5b_core<R: Real>(q: &[R], k: &[R], v: &[R], rel: &[R], sinks: &[R], rel_proj
     Ok(o)
 }
 
-/// query rows per block in the f32 core (P5b's R18 walk)
+/// query rows per block in the f32 core (P5b's walk)
 const QBLOCK: usize = 16;
 
 /// Its attention core read by its own loops (the f64 math the gradient checks difference): the same formula.
@@ -691,7 +691,7 @@ impl Body {
         y
     }
 
-    /// One decoder layer: the four classes of transformers' LoopMoeLoop{Sliding,Full}{,Loop}DecoderLayer.
+    /// One decoder layer: the four classes of transformers' Inkling2Loop{Sliding,Full}{,Loop}DecoderLayer.
     #[allow(clippy::too_many_arguments)]
     fn layer<R: Real>(&self, l: &Layer, hs: &[R], blocks: &[Vec<R>], msgs: Option<&[Vec<R>]>, t: usize, pass: usize, ad: Option<&Adapter>, n: &Counter) -> Vec<R> {
         let c = &self.cfg;

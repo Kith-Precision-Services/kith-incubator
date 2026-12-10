@@ -1,4 +1,4 @@
-//! The step's update (architecture spec 4b "update"): grad-norm clip, then AdamW at lr_at(step), on the CPU in f32.
+//! The step's update: grad-norm clip, then AdamW at lr_at(step), on the CPU in f32.
 //!
 //! Today's Python: the Python reference (warm to the peak over `warmup` steps, then a cosine down to a tenth of it),
 //! `torch.nn.utils.clip_grad_norm_` and `torch.optim.AdamW(params, lr, weight_decay=0.0)` with torch's defaults

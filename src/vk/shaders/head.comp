@@ -1,7 +1,7 @@
 #version 450
 #include "denorm.glsl"
 #include "tanh.glsl"
-// Its lean head on the device (core::Op::LeanHead; L2, architecture spec T4): lp[t] = log_softmax(cap tanh(h[t] . W^T / cap))[tgt[t]]
+// Its lean head on the device (core::Op::LeanHead; L2): lp[t] = log_softmax(cap tanh(h[t] . W^T / cap))[tgt[t]]
 // without [T, V] ever written. f32 throughout; read against cpu::kernels' lean head (f64 accumulate) by vk::devtape's tests.
 //   z = cap * tanh(a / cap), a = h . W^T (cap 0: no softcap, z = a). With m a row's max and so = sum over v != t of exp(z_v - m),
 //   nll = lse - z_t = softplus(ln so + m - z_t): the target never adds e^0 to e^-margin, so a confident token keeps its digits in

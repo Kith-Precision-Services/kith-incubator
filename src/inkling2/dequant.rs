@@ -1,5 +1,5 @@
 //! Its routed experts as TML released them, dequantized as its door does on load (transformers 5.24.1
-//! `LoopMoeLoopDequantizeExperts`, then `Interleave(dim=1)` for gate_up), to bf16, the parameter dtype it is held in:
+//! `Inkling2LoopDequantizeExperts`, then `Interleave(dim=1)` for gate_up), to bf16, the parameter dtype it is held in:
 //!
 //! * NVFP4 (`amax` present): two E2M1 codes a byte (even element in the low nibble), one F8_E4M3 scale per 16 values,
 //!   and a per-expert factor `amax / outer_scale_denominator`: `(code * scale) * factor` in f32.
@@ -77,7 +77,7 @@ pub fn mxfp8(values: &[u8], scale: &[u8], experts: usize, rows: usize, cols: usi
         .collect())
 }
 
-/// reference's MXFP4 block (its seat's GGUF experts; L7, architecture spec T7): 17 bytes a block of 32 values, an E8M0 scale byte
+/// reference's MXFP4 block (its seat's GGUF experts; L7): 17 bytes a block of 32 values, an E8M0 scale byte
 /// `e`, then 16 bytes of E2M1 codes, element `j` the low nibble of byte `j` and element `j + 16` its high nibble.
 pub const MXFP4_BLOCK_BYTES: usize = 17;
 
@@ -92,7 +92,7 @@ pub fn e8m0_half(e: u8) -> f32 {
 
 /// MXFP4 blocks (`n / 32` of them, 17 bytes each) -> `n` f32 values, each `kvalue * e8m0_half(e)` in f32 (a scale past f32's
 /// range reads infinite, as reference's does). The CPU reference L7's device read is held to; GGUF v3 own dequant is its witness
-/// (tests/fixtures/loop_moe/mxfp4.json).
+/// (tests/fixtures/inkling2/mxfp4.json).
 pub fn mxfp4(blocks: &[u8], n: usize) -> Result<Vec<f32>, BodyError> {
     if !n.is_multiple_of(32) || blocks.len() != n / 32 * MXFP4_BLOCK_BYTES {
         return Err(BodyError::Load(format!("MXFP4: {} bytes for {n} values (want {} a block of 32)", blocks.len(), MXFP4_BLOCK_BYTES)));
@@ -129,7 +129,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn one_denominator_for_all_experts_is_her_real_shape() {
+    fn one_denominator_for_all_experts_is_its_real_shape() {
         // two experts, one row of 16: each expert's factor amax[e] / the one denominator, as per-expert [d, d] gives
         let codes = vec![0x21u8; 2 * 16 / 2];
         let scale = vec![0x38u8; 2 * 16 / 16]; // F8_E4M3 1.0

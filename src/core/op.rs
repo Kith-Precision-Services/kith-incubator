@@ -85,7 +85,7 @@ pub enum Op {
     Sigmoid,
     /// `[x [T,V]]`: `y[t] = x[t, ids[t]]` -> `[T]` (the target's log p out of a log-softmax).
     GatherTarget { ids: Rc<[u32]> },
-    /// `[h [T,D], w [V,D]]`: the lean head (R10). `lp[t] = log_softmax(softcap(h[t] . w^T))[targets[t]]` -> `[T]`,
+    /// `[h [T,D], w [V,D]]`: the lean head. `lp[t] = log_softmax(softcap(h[t] . w^T))[targets[t]]` -> `[T]`,
     /// walked `chunk` positions at a time; forward and backward each hold one `[chunk,V]` and never `[T,V]`,
     /// the backward recomputing its chunk's logits. `cap: None` is no softcap.
     LeanHead {
@@ -94,7 +94,7 @@ pub enum Op {
         cap: Option<f64>,
     },
     /// `[x]`: each last-dim vector scaled by `min(1, thr / (||x|| + eps))` (its q, k and relative heads' L2 clip,
-    /// LoopMoeLoop{Scaled,LogScaled}L2Clip).
+    /// Inkling2Loop{Scaled,LogScaled}L2Clip).
     L2Clip { thr: f64, eps: f64 },
     /// `[x]`: each last-dim row divided by its sum plus `eps` (its router's chosen weights, `s / (sum s + eps)`).
     SumNorm { eps: f64 },
@@ -482,7 +482,7 @@ impl Op {
                 if x.len() != 2 || x[1] != *k || ids.len() != x[0] || !k.is_multiple_of(32) || *e == 0 || *n == 0 {
                     return shape_err(self, format!("x {:?} ids {} for [{e}, {n}, {k}]", x, ids.len()));
                 }
-                let want_bytes = e * n * (k / 32) * crate::loop_moe::dequant::MXFP4_BLOCK_BYTES;
+                let want_bytes = e * n * (k / 32) * crate::inkling2::dequant::MXFP4_BLOCK_BYTES;
                 if b != [want_bytes] {
                     return shape_err(self, format!("blocks {:?}, want [{want_bytes}] for [{e}, {n}, {k}]", b));
                 }
@@ -496,7 +496,7 @@ impl Op {
                 if x.len() != 2 || x[1] != *k || ids.len() != x[0] || !k.is_multiple_of(256) || *e == 0 || *n == 0 {
                     return shape_err(self, format!("x {:?} ids {} for [{e}, {n}, {k}]", x, ids.len()));
                 }
-                let want_bytes = e * n * (k / 256) * crate::loop_moe::iq2::IQ2_XXS_BLOCK_BYTES;
+                let want_bytes = e * n * (k / 256) * crate::inkling2::iq2::IQ2_XXS_BLOCK_BYTES;
                 if b != [want_bytes] {
                     return shape_err(self, format!("blocks {:?}, want [{want_bytes}] for [{e}, {n}, {k}]", b));
                 }
@@ -510,7 +510,7 @@ impl Op {
                 if x.len() != 2 || x[1] != *k || ids.len() != x[0] || !k.is_multiple_of(256) || *e == 0 || *n == 0 {
                     return shape_err(self, format!("x {:?} ids {} for [{e}, {n}, {k}]", x, ids.len()));
                 }
-                let want_bytes = e * n * (k / 256) * crate::loop_moe::iq2::IQ2_S_BLOCK_BYTES;
+                let want_bytes = e * n * (k / 256) * crate::inkling2::iq2::IQ2_S_BLOCK_BYTES;
                 if b != [want_bytes] {
                     return shape_err(self, format!("blocks {:?}, want [{want_bytes}] for [{e}, {n}, {k}]", b));
                 }

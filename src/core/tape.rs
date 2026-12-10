@@ -211,7 +211,7 @@ impl<D: Device + 'static> Tape<D> {
 
     /// `op` recorded with its forward value handed in (`y`, the op's output kept from an earlier run of the same inputs)
     /// instead of computed; its backward is the op's own, a function of its inputs alone, so gradients flow as through
-    /// `op`. L6 (architecture spec T7): a checkpoint region's replay reads its base expert outputs kept from its forward.
+    /// `op`. L6: a checkpoint region's replay reads its base expert outputs kept from its forward.
     /// A `y` of another length than the op's output is refused by name.
     pub fn op_kept(&mut self, op: Op, ins: &[&Tensor], y: &[f64]) -> Result<Tensor> {
         let shapes: Vec<&[usize]> = ins.iter().map(|t| t.shape.as_slice()).collect();

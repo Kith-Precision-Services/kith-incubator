@@ -3,7 +3,7 @@
 //! Ported from the Python door (the Python reference): `gtt_free` reads the first
 //! `/sys/class/drm/card*/device` whose `mem_info_gtt_used` and `mem_info_gtt_total` both read; `GttPeak` samples that
 //! card's `mem_info_gtt_used` every 0.5 s over a block; `mem_guard` refuses a segment when free memory is under the floor
-//! (R19). On a UMA box (gpu-host, UMA APU) the GTT pool is the memory the trainer and the host share, so it is the number
+//! On a UMA box (gpu-host, UMA APU) the GTT pool is the memory the trainer and the host share, so it is the number
 //! that says whether a step fits beside the seat.
 
 use serde::Serialize;
@@ -141,7 +141,7 @@ pub fn check_margin(m: f64) -> Result<f64, String> {
 }
 
 /// What the box has beside the seat: the GTT pool and the host, and the limit a plan must fit under
-/// (architecture spec 4c: LIMIT = what is free beside the seat, less a margin). On a UMA box the GTT pool and the host's
+/// On a UMA box the GTT pool and the host's
 /// MemAvailable are the same memory read two ways, so LIMIT is the smaller of the two that read, less the margin.
 /// Read only.
 #[derive(Debug, Clone, Serialize)]

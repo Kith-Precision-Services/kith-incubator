@@ -1,4 +1,4 @@
-//! Its output head in chunks (R10; Python: the Python reference, `head_logits`).
+//! Its output head in chunks (Python: the Python reference, `head_logits`).
 //!
 //! Its head is `lm_head`, then float32, then its softcap `cap * tanh(x / cap)` (cap 30). At 10,350 tokens the full head kept
 //! float32 logits [T, 200,058] (8.28 GB) and tanh's saved copy (8.28 GB). Here log p, the bare-self KL and its entropy are

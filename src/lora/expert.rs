@@ -1,4 +1,4 @@
-//! The expert LoRA, R5 C3 and ruled (f): "o_proj first, experts by witness". A pair (A_e, B_e) on gate_up[e] and on
+//! The expert LoRA: "o_proj first, experts by witness". A pair (A_e, B_e) on gate_up[e] and on
 //! down[e] for each expert its own domains light, read from it and handed in as a witness JSON. It is built, and it wears
 //! only by witness: with no witness, an empty one, or one that does not say where it was read from, it refuses. It is OFF
 //! by default: each form's `wear` is its only door, and it opens only on a witness of its own domains lighting in the
@@ -6,7 +6,7 @@
 //! are built only from a `CheckedWitness`, which only that check makes, so no caller can skip it. No default, env door,
 //! sit-config field or target word wears it.
 //!
-//! RULING OWED §6.5 (architecture spec §6 item 5, "C3's FORM"): the form and the rank are design's to rule. Until then, two
+//! The form and the rank are not settled. Until then, two
 //! forms stand here, both witness-gated and neither deleted: `ExpertLoraSet` is a pair (A_e, B_e) per lit expert;
 //! `SharedAExpertLora` is the recommended form, one shared A per fused tensor and a B_e per lit expert, at the golden shape
 //! (r8, alpha 16). That pair is `EXPERT_R` / `EXPERT_ALPHA`, defined once below and fixed at construction (private, no
@@ -20,12 +20,12 @@
 //! the base output back untouched, bit for bit, so the model forward is the forward without it (`expert_off_is_unchanged`).
 //!
 //! Its fused experts per layer (the Python reference): gate_up [128, 2304, 2304] and down [128, 2304, 1152],
-//! read here as [E, out, in] (down maps its 1152-wide expert hidden back to 2304). Python has no C3 (reference spec:
+//! read here as [E, out, in] (down maps its 1152-wide expert hidden back to 2304). Python has no C3 (in its own words:
 //! "C3's fused-expert LoRA does not exist"), so the module names below are Incubator's own:
 //! model.llm.layers.<l>.mlp.experts.<e>.gate_up / .down.
 //!
 //! The witness (kind incubator.expert-witness.v1):
-//!   {"kind": "incubator.expert-witness.v1", "read_from": "<the read of its that lit them>", "body": "loop_moe-v1-bf16",
+//!   {"kind": "incubator.expert-witness.v1", "read_from": "<the read of its that lit them>", "body": "mini-v1-bf16",
 //!    "layers": {"20": [3, 17], "21": [5]}}
 
 use super::{io_err, LoraError, LoraLinear, Mat, Result};
@@ -57,7 +57,7 @@ pub struct ExpertShape {
 }
 
 impl ExpertShape {
-    /// Loop-MoE Mini: 24 layers, 128 routed experts, gate_up [2304, 2304], down [2304, 1152]
+    /// Inkling-2-Mini: 24 layers, 128 routed experts, gate_up [2304, 2304], down [2304, 1152]
     pub const MINI: ExpertShape = ExpertShape {
         n_layers: 24,
         n_experts: 128,
@@ -77,7 +77,7 @@ impl ExpertWitness {
     pub fn read(path: Option<&Path>) -> Result<Self> {
         let path = path.ok_or_else(|| {
             LoraError::Refused(
-                "expert LoRA without a witness (ruled (f): experts by witness)".into(),
+                "expert LoRA without a witness".into(),
             )
         })?;
         if !path.is_file() {
@@ -323,8 +323,8 @@ pub fn expert_name(layer: usize, e: usize, p: ExpertProj) -> String {
 
 impl ExpertLoraSet {
     /// Wear the expert LoRA by its witness, read against the worn weight manifest; with no witness, or one read on another
-    /// body, refuse. The rank and alpha are the one pair the shared-A form is built at (`EXPERT_R`, `EXPERT_ALPHA`, ruling
-    /// owed 6.5): a different `r` or `alpha` is refused, so the two forms never wear different adapters.
+    /// body, refuse. The rank and alpha are the one pair the shared-A form is built at (`EXPERT_R`, `EXPERT_ALPHA`):
+    /// a different `r` or `alpha` is refused, so the two forms never wear different adapters.
     pub fn wear(
         witness: Option<&Path>,
         forms_json: &Path,
@@ -410,9 +410,9 @@ impl ExpertLoraSet {
     }
 }
 
-// ---- the shared-A form (§6.5, the recommended form): one A per fused tensor, a B per lit expert --------------------------
+// ---- the shared-A form (the recommended form): one A per fused tensor, a B per lit expert --------------------------
 
-/// RULING OWED §6.5: the rank and alpha of the shared-A form, the golden shape (ruled (f)) o_proj wears: r8, alpha 16.
+/// The rank and alpha of the shared-A form, the golden shape o_proj wears: r8, alpha 16.
 /// design's to rule; this pair is the one place the code names them.
 pub const EXPERT_R: usize = 8;
 pub const EXPERT_ALPHA: f32 = 16.0;
@@ -1004,7 +1004,7 @@ impl SharedAExpertLora {
 mod tests {
     use super::*;
 
-    const BF16: &str = "loop_moe-v1-bf16";
+    const BF16: &str = "mini-v1-bf16";
     const TINY: ExpertShape = ExpertShape {
         n_layers: 24,
         n_experts: 8,
@@ -1019,14 +1019,14 @@ mod tests {
     }
 
     const GOOD: &str = r#"{"kind": "incubator.expert-witness.v1", "read_from": "fixture: routing read of it",
-        "body": "loop_moe-v1-bf16", "layers": {"20": [3, 1], "23": [5]}}"#;
+        "body": "mini-v1-bf16", "layers": {"20": [3, 1], "23": [5]}}"#;
 
 
 
 
 
     #[test]
-    fn mini_shape_is_her_fused_experts() {
+    fn mini_shape_is_its_fused_experts() {
         assert_eq!(ExpertShape::MINI.n_experts, 128);
         assert_eq!(ExpertShape::MINI.gate_up, (2304, 2304));
         assert_eq!(ExpertShape::MINI.down, (2304, 1152));

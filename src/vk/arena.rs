@@ -8,7 +8,7 @@
 //! device-local) is read as the overflow, never as where the arena lives. The Mac's unified memory is one device-local
 //! host-visible heap. A plan is sized against that heap's size. `free`
 //! destroys a buffer's handle and frees its name; the space comes back only at `reset`, which refuses while any buffer
-//! is live. A plan over a limit is refused when it is made, never discovered by an OOM (architecture spec 4c): past the
+//! is live. A plan over a limit is refused when it is made, never discovered by an OOM: past the
 //! heap, past the driver's largest allocation, or a buffer past maxStorageBufferRange (RADV's per-buffer ceiling, risk 3).
 
 use super::device::{vkerr, Gpu, VkRes};

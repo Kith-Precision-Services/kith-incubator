@@ -1,5 +1,5 @@
 //! Its safetensors read by TML names and held as its door holds them, each name converted exactly as transformers
-//! 5.24.1 converts it (the Python reference, `loop_moe_text`): the result is a registry keyed by the names
+//! 5.24.1 converts it (the Python reference, `inkling2_loop_text`): the result is a registry keyed by the names
 //! transformers gives its parameters (`model.layers.N.self_attn.o_proj.linear.weight`, `lm_head.weight`, ...), so
 //! every held tensor is read against the door's own by name.
 //!
@@ -181,7 +181,7 @@ pub(super) fn read_registry_keeping(proof: &Proof, golden_f32: &[String], unpadd
 /// Where its routed experts go when its registry is read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Experts {
-    /// dequantized and held bf16 in the registry (~49 GiB for LoopMoe v1): `walk` reads them
+    /// dequantized and held bf16 in the registry (~49 GiB for the v1 fine-tune): `walk` reads them
     Held,
     /// named in the registry by their shape alone, no value held (`Body::experts_held` is false): only `walk_slid`
     /// walks such a body, its experts read a layer at a time by `stream_experts` into the slide
@@ -246,7 +246,7 @@ pub fn stream_experts<'p>(proof: &'p Proof, layers: usize) -> Result<impl Iterat
     }))
 }
 
-/// Its experts read from its seat's GGUF (LoopMoe-v1.gguf: `blk.<l>.ffn_gate_up_exps.weight` and
+/// Its experts read from its seat's GGUF (mini-v1.gguf: `blk.<l>.ffn_gate_up_exps.weight` and
 /// `blk.<l>.ffn_down_exps.weight`, reference's MXFP4), a layer at a time in layer order, each dequantized by the one
 /// `dequant::mxfp4` and held bf16. Exact: every finite MXFP4 value is a 4-bit code times a power of two, which bf16 holds
 /// whole (the guard below stands so the claim is checked, not assumed); a non-finite value (an E8M0 scale past f32's range)
@@ -323,7 +323,7 @@ fn read_registry_as(proof: &Proof, golden_f32: &[String], unpadded_vocab: usize,
             if shape[0] < unpadded_vocab {
                 return Err(BodyError::Load(format!("{tml}: {} rows, fewer than the unpadded vocab {unpadded_vocab}", shape[0])));
             }
-            // LoopMoeUnpadVocab: the first unpadded_vocab rows, in the head's parameter dtype (bf16)
+            // Inkling2UnpadVocab: the first unpadded_vocab rows, in the head's parameter dtype (bf16)
             ("lm_head.weight".to_string(), Tensor::bf16_from(vec![unpadded_vocab, cols], &v[..unpadded_vocab * cols]))
         } else if rest == "embed.weight" {
             let hf = "model.embed_tokens.weight".to_string();
@@ -356,7 +356,7 @@ fn read_registry_as(proof: &Proof, golden_f32: &[String], unpadded_vocab: usize,
             if kv.shape() != shape.as_slice() || l2 % 2 != 0 {
                 return Err(BodyError::Load("middle_cycle_cross_pass queries: shapes disagree".into()));
             }
-            // LoopMoeLoopMergeMessageQueries: [query, mlp] and [key, value] of each loop layer -> [q, k, v, mlp]
+            // Inkling2LoopMergeMessageQueries: [query, mlp] and [key, value] of each loop layer -> [q, k, v, mlp]
             let mut m = Vec::with_capacity(q.len() * 2);
             for l in 0..l2 / 2 {
                 for (src, row) in [(&q, 2 * l), (&kvq, 2 * l), (&kvq, 2 * l + 1), (&q, 2 * l + 1)] {

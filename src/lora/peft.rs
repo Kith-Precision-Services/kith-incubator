@@ -1,8 +1,8 @@
-//! PEFT safetensors IO, §4d: the adapter in PEFT's layout on its TML names, exactly as the Python door writes it, so a Rust
+//! PEFT safetensors IO: the adapter in PEFT's layout on its TML names, exactly as the Python door writes it, so a Rust
 //! checkpoint loads in the Python door and the reverse. Keys: base_model.model.<name>.lora_A.weight [r, in] and
 //! .lora_B.weight [out, r], F32; adapter_config.json as json.dumps(indent=1) + "\n".
 //! Python today: the Python reference (the hf branch) and the Python reference (what
-//! the Mini branch calls: the same layout plus layers_to_transform). STATE.json and the optimiser are the keep's (§4d).
+//! the Mini branch calls: the same layout plus layers_to_transform). STATE.json and the optimiser are the keep's.
 //! A module written at a rank other than `r` is named in `rank_pattern` (PEFT's own per-module rank, by its full module
 //! name); none is written when it is empty. A step adapter's claimed module names its keep mask by sha in
 //! `incubator_masks` (`round::sit_c1::write_masked_peft`).

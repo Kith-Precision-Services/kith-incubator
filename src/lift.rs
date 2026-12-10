@@ -1,4 +1,4 @@
-//! Arc 2's lifts (architecture spec §3): each capability behind its own env flag, off by default, read exactly as a door
+//! Arc 2's lifts: each capability behind its own env flag, off by default, read exactly as a door
 //! reads (`door::state_in`): exactly `1` is on, unset is off, anything else a named refusal. One enum beside `Door`;
 //! `Lift::ALL` is composed into `incubator door --list`. Off is the arc-1 path, unchanged.
 //!
@@ -6,7 +6,7 @@
 //!   INCUBATOR_LIFT_LOOP_RECOMPUTE ... L1 (T1 + T2): the loop's message read recomputed in its visit's region; the forward's
 //!                                     route kept and replayed
 //!   INCUBATOR_LIFT_FUSED_HEAD ....... L2 (T4): lm_head, softcap, lse and the target in one pass, never [T, V]
-//!   INCUBATOR_LIFT_ATTN_TILES ....... L3 (T5): attention by tiles; Nano's form (causal, no sink, no bias) first, LoopMoe's
+//!   INCUBATOR_LIFT_ATTN_TILES ....... L3 (T5): attention by tiles; Nano's form (causal, no sink, no bias) first, Inkling's
 //!                                     (sink through the lse, bias as a table) owed
 //!   INCUBATOR_LIFT_F16_COOPMAT ...... L4: f16 coopmat on the bounded operands only
 //!   INCUBATOR_LIFT_EXPERT_FOLD ...... L5 (T6): the expert LoRA folded into the grouped matmul (witnessed experts only)
@@ -65,7 +65,7 @@ impl Lift {
         }
     }
 
-    /// The arc's own label (architecture spec §3).
+    /// The arc's own label.
     pub fn name(self) -> &'static str {
         match self {
             Lift::LoopRecompute => "L1",
@@ -82,7 +82,7 @@ impl Lift {
         match self {
             Lift::LoopRecompute => "the loop's message read recomputed in its visit's region; the forward's route replayed",
             Lift::FusedHead => "lm_head, softcap, lse and the target in one pass, never [T, V]",
-            Lift::AttnTiles => "attention by tiles: Nano's form first (causal, no sink, no bias: core::Op::Attention, never [H, T, T]); LoopMoe's sink through the lse, relative bias table and window skip owed",
+            Lift::AttnTiles => "attention by tiles: Nano's form first (causal, no sink, no bias: core::Op::Attention, never [H, T, T]); Inkling's sink through the lse, relative bias table and window skip owed",
             Lift::F16Coopmat => "f16 coopmat on the bounded operands only (never the F32 map, the residual or the head)",
             Lift::ExpertFold => "the expert LoRA folded into the grouped matmul, witnessed experts only",
             Lift::KeepBase => "base expert outputs kept from the no-grad pass for the replay, under a budget",
@@ -115,7 +115,7 @@ pub fn on_in(env: Env, lift: Lift) -> Result<bool, LiftError> {
     }
 }
 
-/// Whether `lift` is on in the process's environment, with a telem line on stderr for each read (§3: "a telem line per
+/// Whether `lift` is on in the process's environment, with a telem line on stderr for each read ("a telem line per
 /// read").
 pub fn on(lift: Lift) -> Result<bool, LiftError> {
     let r = on_in(&|k: &str| std::env::var_os(k), lift);

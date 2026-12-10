@@ -1,4 +1,4 @@
-//! The success-only teach (R7a, ruled (a) and (b), design note): cross-entropy on its own winning turns.
+//! The success-only teach: cross-entropy on its own winning turns.
 //!
 //! ```text
 //!   loss = sum_rows w * sum_tokens(-log p(y_t)) / (sum_rows w * tokens)  +  beta * KL(it || its bare self) per token
@@ -7,14 +7,14 @@
 //! * a row is one successful draw of the model's, weighted by its graded success `w` in [0, 1] (Runtime: a verified done 1.0, a
 //!   judge-only done 0.7, a turn kept without rewind 0.5; the Runner's partial credit). `w = 0` is dropped, never trained.
 //!   A `w` below 0, above 1 or not a number is REFUSED, never clamped into range: the whole step refuses and trains nothing.
-//! * its failed turns never reach this module (they feed the gap tracker, R26), so there is no negative weight to give them.
-//! * only the tokens it wrote are in the loss (R1): system, user, tool results and the help that got it there are context
-//!   (ruling (b): the help is part of the trained context, never part of the loss). See `Turn`.
+//! * its failed turns never reach this module (they feed the gap tracker), so there is no negative weight to give them.
+//! * only the tokens it wrote are in the loss: system, user, tool results and the help that got it there are context
+//!  . See `Turn`.
 //! * ONE mean over the step's weighted tokens: the denominator is `sum w * tokens` over every admitted whole turn of the
 //!   step, so a long row does not outvote a short one per token and a half-weight row teaches half as hard.
 //! * the KL anchor is a per-token mean over the same admitted tokens, unweighted, as the Python reference carries it
 //!   (`bare_sum / bare_n`): the restraint toward its bare self is the same on every token it wrote.
-//! * a turn that did not end whole (finish != stop) is masked whole, counted, never patched (R1; Python `mask_truncated`).
+//! * a turn that did not end whole (finish != stop) is masked whole, counted, never patched (Python `mask_truncated`).
 //! * all rows dropped is a STILL step: nothing trains, nothing backward, and the stats say so.
 
 use super::head::{head_backward, head_terms, LmHead};
@@ -98,7 +98,7 @@ pub struct SuccessStats {
 
 /// One step of the success-only teach. `sink(row, turn, dh)` receives each trained turn's gradient on its whole hidden
 /// states ([total, d], exactly 0 on every context row): the tape's backward takes it as its seed, one segment at a time,
-/// and frees that segment's graph before the next (R10). Nothing is sunk when the step is refused or still.
+/// and frees that segment's graph before the next. Nothing is sunk when the step is refused or still.
 pub fn success_ce_step(
     head: &LmHead,
     rows: &[SuccessRow],

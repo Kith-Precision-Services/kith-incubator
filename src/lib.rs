@@ -9,7 +9,7 @@ pub mod gpt_oss;
 pub mod keep;
 pub mod lift;
 pub mod loop_ctrl;
-pub mod loop_moe;
+pub mod inkling2;
 pub mod lora;
 pub mod loss;
 #[cfg(target_os = "macos")]

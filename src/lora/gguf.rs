@@ -3,7 +3,7 @@
 //! The layout is GGUF v3 (the writer convert_lora_to_gguf drives): magic, version 3, tensor count, kv count; each kv a
 //! string key, a u32 type and the value; each tensor a name, its dims in GGUF order (the fastest axis first, so a numpy
 //! `[rows, cols]` is `ne = [cols, rows]`), its type and an offset into the data; then the data, every tensor padded to
-//! the alignment. A file is written whole to a temp name, fsynced and renamed in (R15's way), never in place.
+//! the alignment. A file is written whole to a temp name, fsynced and renamed in, never in place.
 //!
 //! The crate's own (`pub(crate) mod gguf`): a GGUF is written only at a [`StepAdapterPath`], which only a `StepAdapters`
 //! mints, so no outside caller writes one anywhere.
@@ -316,9 +316,9 @@ impl Info {
             TYPE_F16 => Ok(raw.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect()),
             TYPE_BF16 => Ok(raw.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()),
             TYPE_Q8_0 => dequant_q8_0(raw, n),
-            TYPE_IQ2_XXS => crate::loop_moe::iq2::dequant_iq2_xxs(raw, n).map_err(LinkError::Gguf),
-            TYPE_IQ2_S => crate::loop_moe::iq2::dequant_iq2_s(raw, n).map_err(LinkError::Gguf),
-            TYPE_MXFP4 => crate::loop_moe::dequant::mxfp4(raw, n).map_err(|e| LinkError::Gguf(e.to_string())),
+            TYPE_IQ2_XXS => crate::inkling2::iq2::dequant_iq2_xxs(raw, n).map_err(LinkError::Gguf),
+            TYPE_IQ2_S => crate::inkling2::iq2::dequant_iq2_s(raw, n).map_err(LinkError::Gguf),
+            TYPE_MXFP4 => crate::inkling2::dequant::mxfp4(raw, n).map_err(|e| LinkError::Gguf(e.to_string())),
             d => Err(LinkError::Gguf(format!("tensor {name}: unsupported dtype {d} for f32 dequant"))),
         }
     }
@@ -354,19 +354,19 @@ fn tensor_nbytes(dtype: u32, ne: &[u64]) -> Result<usize> {
             if !n.is_multiple_of(32) {
                 return Err(LinkError::Gguf(format!("MXFP4 element count {n} not a multiple of 32")));
             }
-            Ok((n / 32) * crate::loop_moe::dequant::MXFP4_BLOCK_BYTES)
+            Ok((n / 32) * crate::inkling2::dequant::MXFP4_BLOCK_BYTES)
         }
         TYPE_IQ2_XXS => {
-            if !n.is_multiple_of(crate::loop_moe::iq2::IQ2_XXS_BLOCK_ELEMS) {
+            if !n.is_multiple_of(crate::inkling2::iq2::IQ2_XXS_BLOCK_ELEMS) {
                 return Err(LinkError::Gguf(format!("IQ2_XXS element count {n} not a multiple of 256")));
             }
-            Ok((n / crate::loop_moe::iq2::IQ2_XXS_BLOCK_ELEMS) * crate::loop_moe::iq2::IQ2_XXS_BLOCK_BYTES)
+            Ok((n / crate::inkling2::iq2::IQ2_XXS_BLOCK_ELEMS) * crate::inkling2::iq2::IQ2_XXS_BLOCK_BYTES)
         }
         TYPE_IQ2_S => {
-            if !n.is_multiple_of(crate::loop_moe::iq2::IQ2_S_BLOCK_ELEMS) {
+            if !n.is_multiple_of(crate::inkling2::iq2::IQ2_S_BLOCK_ELEMS) {
                 return Err(LinkError::Gguf(format!("IQ2_S element count {n} not a multiple of 256")));
             }
-            Ok((n / crate::loop_moe::iq2::IQ2_S_BLOCK_ELEMS) * crate::loop_moe::iq2::IQ2_S_BLOCK_BYTES)
+            Ok((n / crate::inkling2::iq2::IQ2_S_BLOCK_ELEMS) * crate::inkling2::iq2::IQ2_S_BLOCK_BYTES)
         }
         d => Err(LinkError::Gguf(format!("unsupported GGUF tensor dtype {d}"))),
     }

@@ -1,4 +1,4 @@
-//! The device tape held to the CPU tape (device tape spec rung 2): every op the map routes, forward and every input's grad, the
+//! The device tape held to the CPU tape: every op the map routes, forward and every input's grad, the
 //! same tape calls on CpuDevice<f32> and on VkDevice, at tile seams and at Nano's widths; and the refusals (an op with no
 //! kernel, a tensor the device does not hold) said by name, never run on the host. The red team's devtape_red.rs holds what
 //! this file could not see: each op's own dispatches (an alloc's zeroing dispatched too, so a count here proved nothing), no
@@ -66,7 +66,7 @@ pub fn cases() -> Vec<(&'static str, Op, Vec<Vec<usize>>, f64)> {
     c.push(("abs", Op::Abs, vec![vec![3, 70]], 1.0));
     c.push(("concat", Op::Concat, vec![vec![3, 5], vec![3, 9]], 1.0));
     c.push(("mean_rows", Op::MeanRows, vec![vec![2, 7, 65]], 1.0));
-    // LoopMoe's L2 clip (its q, k at 128 a head, its relative heads): rows that clip and rows that pass, at a seam (70) and its
+    // Inkling's L2 clip (its q, k at 128 a head, its relative heads): rows that clip and rows that pass, at a seam (70) and its
     // head width; a threshold over every row's norm (nothing clips, the grad is g); one under every row's (all clip)
     c.push(("l2_clip mixed", Op::L2Clip { thr: 4.6, eps: 1e-6 }, vec![vec![6, 70]], 1.0));
     c.push(("l2_clip its head", Op::L2Clip { thr: 8.0, eps: 1e-6 }, vec![vec![12, 128]], 1.5));
@@ -90,7 +90,7 @@ pub fn cases() -> Vec<(&'static str, Op, Vec<Vec<usize>>, f64)> {
     ] {
         c.push(("attention tiles", Op::Attention { scale: (d as f64).powf(-0.5) }, vec![vec![h, t, d]; 3], 3.0));
     }
-    // LoopMoe's MoE on the device: rows through their expert, an expert past one tile (16 rows), an expert no row reaches, K and
+    // Inkling's MoE on the device: rows through their expert, an expert past one tile (16 rows), an expert no row reaches, K and
     // N off a 64 seam, both weight layouts; then at a wider shape (K 576, N 288) as its experts' tiles see it
     let grouped_ids: Vec<u32> = (0..37u32).map(|r| if r % 2 == 0 { 2 } else { [0, 4, 1][(r as usize / 2) % 3] }).collect();
     c.push(("grouped", Op::GroupedMatmul { ids: ids(&grouped_ids), tw: false }, vec![vec![37, 70], vec![5, 70, 65]], 1.0));
@@ -723,7 +723,7 @@ fn devtape_lean_head_keeps_a_confident_token() {
 
 /// L7's device read (flag off; enabled only explicitly): its seat's MXFP4 experts dequantized in-register inside the grouped
 /// matmul, forward and the dX pass, against the CPU tape's GroupedMatmul over the CPU reference's dequant
-/// (loop_moe::dequant::mxfp4, itself bit for bit with gguf-py). Synthetic blocks: scales 2^-8 .. 2^3, every code, three
+/// (inkling2::dequant::mxfp4, itself bit for bit with gguf-py). Synthetic blocks: scales 2^-8 .. 2^3, every code, three
 /// experts at its layout [E, N, K] (K the quantized axis, 3 blocks), an expert past one tile and ids out of order.
 #[test]
 #[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
@@ -745,7 +745,7 @@ fn devtape_grouped_mxfp4_reads_as_the_cpu_dequant() {
             blocks.push((next() & 0xff) as u8);
         }
     }
-    let w: Vec<f64> = crate::loop_moe::dequant::mxfp4(&blocks, e * n * k).unwrap().into_iter().map(|v| v as f64).collect();
+    let w: Vec<f64> = crate::inkling2::dequant::mxfp4(&blocks, e * n * k).unwrap().into_iter().map(|v| v as f64).collect();
     let ids_v: Vec<u32> = (0..r as u32).map(|i| if i % 3 == 0 { 1 } else { (i * 7 % 5 % 3) as u32 }).collect();
     let xv: Vec<f64> = seeded(r * k, 5).iter().map(|v| *v as f64).collect();
     let gv: Vec<f64> = seeded(r * n, 6).iter().map(|v| *v as f64).collect();
@@ -775,7 +775,7 @@ fn devtape_grouped_mxfp4_reads_as_the_cpu_dequant() {
 }
 
 /// L5's fold against the separated path (P5a: lora::LoraLinear's own lora_out and backward, expert by expert on its routed rows,
-/// added to the base grouped matmul on the CPU tape), at the golden pair (r 8, alpha 16, ruling 5.6) on 3 of 6 experts, one expert
+/// added to the base grouped matmul on the CPU tape), at the golden pair (r 8, alpha 16) on 3 of 6 experts, one expert
 /// past a tile and one no row reaches: y and dx within 1e-5 (f32; bf16 rounding is the arc's bar, ~4e-3), dA and dB per lit
 /// expert within 1e-5 (the arc's bar). Off (L5 unset) the fold is refused by name, and the separated path is untouched (it is
 /// this file's own reference).
@@ -848,7 +848,7 @@ fn devtape_expert_fold_reads_as_the_separated_path() {
     assert!(why.contains("INCUBATOR_LIFT_EXPERT_FOLD"), "{why}");
 }
 
-/// microbenchmark for arc 2's device kernels at LoopMoe's real shapes (its head V 200,058 x D 2304 at its softcap; its routed experts'
+/// microbenchmark for arc 2's device kernels at Inkling's real shapes (its head V 200,058 x D 2304 at its softcap; its routed experts'
 /// gate_up, 128 x [2304, 2304], top-8 so R = 8 T rows), each kernel on the device's clock (GpuTimer, median of 9 after 3), on
 /// synthetic values: L2's head (PART + COMB forward; the backward as the recompute plus T / 64 chunks of DA + DH) and the
 /// grouped matmul (forward and dX). ARC2_BENCH_T names the T (512,2048). Its torch twin is the Python reference; walked by
@@ -942,7 +942,7 @@ pub(crate) fn devtape_arc2_microbench() {
         }
     }
     {
-        // L5's dA and dB (expert_fold.comp DA, DB) at its gate_up, r 8 (ruled), 16 and 128 lit experts, the TU scratch given
+        // L5's dA and dB (expert_fold.comp DA, DB) at its gate_up, r 8, 16 and 128 lit experts, the TU scratch given
         use super::fold_mode;
         let (e, k, n, rk) = (128usize, 2304usize, 2304usize, 8usize);
         let Some(mut dev) = VkDevice::for_test("devtape_arc2_microbench fold dA dB", 1 << 30, 1 << 26) else { return };
@@ -1171,7 +1171,7 @@ fn devtape_gpt_oss_ops_match_cpu() {
 
     // 4. GroupedMatmulMxfp4 on persistent U8 packed blocks (fwd + dx)
     let (e, n, k, r) = (4usize, 70usize, 64usize, 25usize);
-    let mut blocks = vec![0u8; e * n * (k / 32) * crate::loop_moe::dequant::MXFP4_BLOCK_BYTES];
+    let mut blocks = vec![0u8; e * n * (k / 32) * crate::inkling2::dequant::MXFP4_BLOCK_BYTES];
     for (i, b) in blocks.iter_mut().enumerate() {
         *b = if i % 17 == 0 { 126 } else { ((i * 53 + 7) & 0xff) as u8 };
     }

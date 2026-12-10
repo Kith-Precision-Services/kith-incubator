@@ -77,10 +77,10 @@ fn attn_ts() -> Vec<usize> {
 
 #[test]
 #[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
-fn l3_attention_tiles_hold_and_microbench_her_heads() {
+fn l3_attention_tiles_hold_and_microbench_its_heads() {
     // an unoptimised build (the device slate's own `cargo test`) reads the shorter list: the CPU's [H, T, T] at T 512 is a minute there
     let cpu_t: usize = std::env::var("NANO_ATTN_CPU_T").ok().and_then(|v| v.parse().ok()).unwrap_or(if cfg!(debug_assertions) { 91 } else { 512 });
-    let Some(mut dev) = VkDevice::for_test("l3_attention_tiles_hold_and_microbench_her_heads", 1 << 26, 3_500_000_000) else { return };
+    let Some(mut dev) = VkDevice::for_test("l3_attention_tiles_hold_and_microbench_its_heads", 1 << 26, 3_500_000_000) else { return };
     dev.record = true;
     let maxd = dev.attn_maxd();
     let name = dev.name().to_string();

@@ -408,7 +408,7 @@ fn row_lse<R: Real>(zr: &[R]) -> f64 {
     m + s.ln()
 }
 
-/// The bare self beside it (R10): its hidden states `h [T,d]` read with the adapter off, and a `[chunk,V]` scratch
+/// The bare self beside it: its hidden states `h [T,d]` read with the adapter off, and a `[chunk,V]` scratch
 /// for its logits. The bare side takes no gradient.
 pub(crate) struct Bare<'a, R> {
     pub h: &'a [R],
@@ -467,7 +467,7 @@ fn walk_chunks<R: Real>(
     }
 }
 
-/// The lean head's forward (R10): log p of each target, a chunk of positions at a time. With `terms`, its entropy
+/// The lean head's forward: log p of each target, a chunk of positions at a time. With `terms`, its entropy
 /// and, beside `bare`, KL(it || bare) per position, in f64. `Op::LeanHead` reads `lp`; `loss::head` reads all three.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lean_head_forward<R: Real>(
@@ -1474,31 +1474,31 @@ pub fn grouped_quant_dx<R: Real>(
 }
 
 fn dequant_mxfp4_str(raw: &[u8], n: usize) -> std::result::Result<Vec<f32>, String> {
-    crate::loop_moe::dequant::mxfp4(raw, n).map_err(|e| e.to_string())
+    crate::inkling2::dequant::mxfp4(raw, n).map_err(|e| e.to_string())
 }
 
 /// CPU reference for `Op::GroupedMatmulMxfp4` forward: `y[r] = x[r] . W_{ids[r]}^T` from raw reference MXFP4 blocks `[E, N, K]`.
 pub fn grouped_mxfp4_fwd<R: Real>(x: &[R], blocks: &[u8], ids: &[u32], e: usize, n: usize, k: usize) -> std::result::Result<Vec<R>, String> {
-    grouped_quant_fwd(x, blocks, ids, e, n, k, 32, crate::loop_moe::dequant::MXFP4_BLOCK_BYTES, dequant_mxfp4_str)
+    grouped_quant_fwd(x, blocks, ids, e, n, k, 32, crate::inkling2::dequant::MXFP4_BLOCK_BYTES, dequant_mxfp4_str)
 }
 
 /// CPU reference for `Op::GroupedMatmulMxfp4` backward `dX`: `dx[r] = g[r] . W_{ids[r]}` from raw reference MXFP4 blocks `[E, N, K]`.
 pub fn grouped_mxfp4_dx<R: Real>(g: &[R], blocks: &[u8], ids: &[u32], e: usize, n: usize, k: usize) -> std::result::Result<Vec<R>, String> {
-    grouped_quant_dx(g, blocks, ids, e, n, k, 32, crate::loop_moe::dequant::MXFP4_BLOCK_BYTES, dequant_mxfp4_str)
+    grouped_quant_dx(g, blocks, ids, e, n, k, 32, crate::inkling2::dequant::MXFP4_BLOCK_BYTES, dequant_mxfp4_str)
 }
 
 pub fn grouped_iq2_xxs_fwd<R: Real>(x: &[R], blocks: &[u8], ids: &[u32], e: usize, n: usize, k: usize) -> std::result::Result<Vec<R>, String> {
-    grouped_quant_fwd(x, blocks, ids, e, n, k, crate::loop_moe::iq2::IQ2_XXS_BLOCK_ELEMS, crate::loop_moe::iq2::IQ2_XXS_BLOCK_BYTES, crate::loop_moe::iq2::dequant_iq2_xxs)
+    grouped_quant_fwd(x, blocks, ids, e, n, k, crate::inkling2::iq2::IQ2_XXS_BLOCK_ELEMS, crate::inkling2::iq2::IQ2_XXS_BLOCK_BYTES, crate::inkling2::iq2::dequant_iq2_xxs)
 }
 
 pub fn grouped_iq2_xxs_dx<R: Real>(g: &[R], blocks: &[u8], ids: &[u32], e: usize, n: usize, k: usize) -> std::result::Result<Vec<R>, String> {
-    grouped_quant_dx(g, blocks, ids, e, n, k, crate::loop_moe::iq2::IQ2_XXS_BLOCK_ELEMS, crate::loop_moe::iq2::IQ2_XXS_BLOCK_BYTES, crate::loop_moe::iq2::dequant_iq2_xxs)
+    grouped_quant_dx(g, blocks, ids, e, n, k, crate::inkling2::iq2::IQ2_XXS_BLOCK_ELEMS, crate::inkling2::iq2::IQ2_XXS_BLOCK_BYTES, crate::inkling2::iq2::dequant_iq2_xxs)
 }
 
 pub fn grouped_iq2_s_fwd<R: Real>(x: &[R], blocks: &[u8], ids: &[u32], e: usize, n: usize, k: usize) -> std::result::Result<Vec<R>, String> {
-    grouped_quant_fwd(x, blocks, ids, e, n, k, crate::loop_moe::iq2::IQ2_S_BLOCK_ELEMS, crate::loop_moe::iq2::IQ2_S_BLOCK_BYTES, crate::loop_moe::iq2::dequant_iq2_s)
+    grouped_quant_fwd(x, blocks, ids, e, n, k, crate::inkling2::iq2::IQ2_S_BLOCK_ELEMS, crate::inkling2::iq2::IQ2_S_BLOCK_BYTES, crate::inkling2::iq2::dequant_iq2_s)
 }
 
 pub fn grouped_iq2_s_dx<R: Real>(g: &[R], blocks: &[u8], ids: &[u32], e: usize, n: usize, k: usize) -> std::result::Result<Vec<R>, String> {
-    grouped_quant_dx(g, blocks, ids, e, n, k, crate::loop_moe::iq2::IQ2_S_BLOCK_ELEMS, crate::loop_moe::iq2::IQ2_S_BLOCK_BYTES, crate::loop_moe::iq2::dequant_iq2_s)
+    grouped_quant_dx(g, blocks, ids, e, n, k, crate::inkling2::iq2::IQ2_S_BLOCK_ELEMS, crate::inkling2::iq2::IQ2_S_BLOCK_BYTES, crate::inkling2::iq2::dequant_iq2_s)
 }

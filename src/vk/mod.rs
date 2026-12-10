@@ -98,7 +98,7 @@ impl Drop for Buf {
 /// Attempts `land` makes before it refuses: the first write and three more.
 pub const LAND_ATTEMPTS: usize = 4;
 
-/// One home for a host write into mapped device memory that must be held (the layer_norm' tear's root, diagnostics note:
+/// One home for a host write into mapped device memory that must be held (the layer_norm' tear's root:
 /// host writes into fresh GTT pages vanished under memory pressure before any dispatch). `put(attempt)` writes, `back` reads what the
 /// memory now holds as a reader will see it; a read-back that differs from `want` by a single byte is written again, up to
 /// LAND_ATTEMPTS in all, then refused by name: "`what`: N bytes did not land in four attempts". `Buf::write` and the device tape's
@@ -153,7 +153,7 @@ pub fn m2_residency(word: Option<&str>, bar: Option<u32>, gtt: Option<u32>) -> R
             .ok_or_else(|| "vk::Buf: INCUBATOR_VK_M2_MEM=gtt, but the device has no HOST_VISIBLE | HOST_COHERENT memory".to_string()),
         None | Some("bar") => bar.map(|t| (t, None)).ok_or_else(|| {
             "vk::Buf: the device has no DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT memory for the M2 helper; its writes are not \
-             trusted in GTT (diagnostics note), so it is refused: INCUBATOR_VK_M2_MEM=gtt names the fallback"
+             trusted in GTT, so it is refused: INCUBATOR_VK_M2_MEM=gtt names the fallback"
                 .to_string()
         }),
         Some(other) => Err(format!("vk::Buf: INCUBATOR_VK_M2_MEM={other} is not a residency (bar or gtt)")),

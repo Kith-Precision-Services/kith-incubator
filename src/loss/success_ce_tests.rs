@@ -1,4 +1,4 @@
-//! The success-only loss (R7a): the weighted-CE test the spec owes "on both sides before the sit" (architecture spec §5):
+//! The success-only loss: the weighted-CE test the spec owes "on both sides before the sit":
 //! w in [0, 1], a w = 0 row dropped, a negative weight refused, a prompt or help token never in the loss.
 
 use super::fixtures::{head, widen, Seq};
@@ -163,7 +163,7 @@ fn success_ce_a_half_weight_row_teaches_half_as_hard() {
 }
 
 #[test]
-fn success_ce_beta_anchors_to_her_bare_self_per_token() {
+fn success_ce_beta_anchors_to_its_bare_self_per_token() {
     let hd = head(D, V, 1, Some(5.0));
     let a = Seq::new(&hd, 4, 9, 7);
     let ta = [a.turn()];
@@ -218,7 +218,7 @@ fn success_ce_gradient_equals_finite_differences_of_the_whole_loss() {
 }
 
 #[test]
-fn success_ce_a_token_past_her_vocabulary_is_refused_before_anything_trains() {
+fn success_ce_a_token_past_its_vocabulary_is_refused_before_anything_trains() {
     let hd = head(D, V, 1, Some(5.0));
     let (a, mut b) = (Seq::new(&hd, 4, 6, 7), Seq::new(&hd, 4, 6, 8));
     *b.ids.last_mut().unwrap() = V as u32;

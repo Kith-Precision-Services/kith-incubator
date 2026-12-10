@@ -5,22 +5,22 @@
 //!
 //!   slid_equals_held_bit_for_bit ................................................... same output and same gradients whether released, held, or never slid
 //!   a_call_brings_one_module_and_the_backward_brings_it_again ...................... nothing of its experts on the device between calls; the backward brings them again
-//!   expert_cache_is_proven_against_her_loaded_bytes_and_a_wrong_one_is_rewritten ... a right cache proven, a wrong one rewritten, never worn unproven
-//!   expert_cache_is_not_kept_beside_her_loaded_copy_and_a_bad_tensor_is_refused .... one copy of its experts worn; a bad tensor refused
-//!   her_experts_are_found_by_name_and_shape_and_none_found_is_refused .............. only its 3-D gate_up_proj / down_proj slide (the transformers-class test's analog)
+//!   expert_cache_is_proven_against_its_loaded_bytes_and_a_wrong_one_is_rewritten ... a right cache proven, a wrong one rewritten, never worn unproven
+//!   expert_cache_is_not_kept_beside_its_loaded_copy_and_a_bad_tensor_is_refused .... one copy of its experts worn; a bad tensor refused
+//!   its_experts_are_found_by_name_and_shape_and_none_found_is_refused .............. only its 3-D gate_up_proj / down_proj slide (the transformers-class test's analog)
 //!
 //! Renamed in P13-r3, so `cargo test expert_cache` reads the cache's tests (it read none):
 //!
-//!   a_kept_cache_is_proven_against_her_loaded_bytes_and_a_wrong_one_is_rewritten ... now expert_cache_is_proven_...
-//!   her_loaded_copy_is_not_kept_beside_the_cache_and_a_bad_tensor_is_refused ....... now expert_cache_is_not_kept_beside_...
+//!   a_kept_cache_is_proven_against_its_loaded_bytes_and_a_wrong_one_is_rewritten ... now expert_cache_is_proven_...
+//!   its_loaded_copy_is_not_kept_beside_the_cache_and_a_bad_tensor_is_refused ....... now expert_cache_is_not_kept_beside_...
 //!
 //! The same four walked again against torch's own numbers for the Python reference's body, in `parity`, through P3's ops
 //! (the parity tests; the fifth is a mutant that proves the walk can fail):
 //!
 //!   slid_equals_held_bit_for_bit_grads_too_against_torch_through_p3_ops ................... output and gradients against torch's numbers, through P3's ops
 //!   p3_ops_between_calls_only_the_map_is_held_and_the_backward_brings_them_again .......... only the map held between calls, P3's tape bringing them again
-//!   p3_ops_expert_cache_is_proven_against_her_loaded_bytes_and_a_wrong_one_is_rewritten ... the cache proof, walked on P3's tape
-//!   p3_ops_her_own_experts_are_found_by_name_and_3d_shape ................................. its own 3-D experts found by name, on P3's tape
+//!   p3_ops_expert_cache_is_proven_against_its_loaded_bytes_and_a_wrong_one_is_rewritten ... the cache proof, walked on P3's tape
+//!   p3_ops_its_own_experts_are_found_by_name_and_3d_shape ................................. its own 3-D experts found by name, on P3's tape
 //!   p3_ops_experts_out_of_place_read_other_numbers_than_torch ............................. a mutant (experts out of place) reads other numbers than torch: the parity can fail
 //!
 //! The test body is NOT its model: a small MoE layer (a trained matrix, a frozen router, top-2 BF16 experts read as it reads
@@ -384,7 +384,7 @@ fn a_panic_in_a_call_still_gives_the_copies_back() {
 }
 
 #[test]
-fn expert_cache_is_proven_against_her_loaded_bytes_and_a_wrong_one_is_rewritten() {
+fn expert_cache_is_proven_against_its_loaded_bytes_and_a_wrong_one_is_rewritten() {
     let dir = tempfile::tempdir().unwrap();
     let ld = loaded(N);
     let x = input(7);
@@ -423,7 +423,7 @@ fn expert_cache_is_proven_against_her_loaded_bytes_and_a_wrong_one_is_rewritten(
 }
 
 #[test]
-fn expert_cache_is_not_kept_beside_her_loaded_copy_and_a_bad_tensor_is_refused() {
+fn expert_cache_is_not_kept_beside_its_loaded_copy_and_a_bad_tensor_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut bad = loaded(1);
     bad[0].bytes.pop();
@@ -439,7 +439,7 @@ fn expert_cache_is_not_kept_beside_her_loaded_copy_and_a_bad_tensor_is_refused()
 }
 
 #[test]
-fn her_experts_are_found_by_name_and_shape_and_none_found_is_refused() {
+fn its_experts_are_found_by_name_and_shape_and_none_found_is_refused() {
     let mk = |module: &str, name: &str, shape: Vec<usize>| {
         let n: usize = shape.iter().product();
         LoadedTensor { module: module.into(), name: name.into(), shape, dtype: Dtype::Bf16, bytes: vec![0; n * 2] }
@@ -582,7 +582,7 @@ fn the_step_refuses_before_any_bring() {
     let e = slide.forward_backward(&mut body, x.clone(), |y| seed(y), &Step { plan: &held, free: &plenty }).unwrap_err();
     assert!(matches!(e, SlideError::ModeMismatch { plan: ExpertMode::Held, held: false }), "{e}");
 
-    // a plan over its limit (§4c): the seat's peak leaves less than the plan needs
+    // a plan over its limit: the seat's peak leaves less than the plan needs
     let mut over = released.clone();
     over.seat_peak = plan::POOL_BYTES - over.peak() + 1;
     let e = slide.forward_backward(&mut body, x.clone(), |y| seed(y), &Step { plan: &over, free: &plenty }).unwrap_err();
@@ -596,7 +596,7 @@ fn the_step_refuses_before_any_bring() {
     assert!(e.to_string().contains("1 resident + 1 prefetched"), "{e}");
     assert_eq!(fetches(&slide), 0, "nothing was brought for a refused step");
 
-    // the floor (R19): under 8 GiB free at the forward, nothing brought; at the backward, the step stops whole there
+    // the floor: under 8 GiB free at the forward, nothing brought; at the backward, the step stops whole there
     let low = || Some(plan::SEGMENT_FLOOR_BYTES - 1);
     let e = slide.forward_backward(&mut body, x.clone(), |y| seed(y), &Step { plan: &released, free: &low }).unwrap_err();
     assert!(matches!(e, SlideError::Plan(PlanError::UnderFloor { ref at, .. }) if at == "forward"), "{e}");

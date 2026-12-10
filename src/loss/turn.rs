@@ -1,4 +1,4 @@
-//! One turn it wrote, as the loss meets it (R1; ruling (b), the help is kept).
+//! One turn it wrote, as the loss meets it (the help is kept).
 //!
 //! `ids` is its whole rendered sequence for the turn: the context (system, user, any tool result it did not write, and
 //! the injected help that got it there) and then its completion. Only the completion is in the loss: its thinking, its
@@ -20,7 +20,7 @@ pub struct Turn<'a> {
     pub h: &'a [f32],
     /// its bare self's hidden states (adapter scale 0), same shape; only read when beta > 0
     pub bare_h: Option<&'a [f32]>,
-    /// the turn ended whole (finish == stop). A turn that did not is masked whole, never patched (R1)
+    /// the turn ended whole (finish == stop). A turn that did not is masked whole, never patched
     pub whole: bool,
 }
 

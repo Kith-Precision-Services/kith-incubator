@@ -1,6 +1,6 @@
-//! The memory plan on gpu-host (§4c): every buffer sized before the step, never discovered by an OOM.
+//! The memory plan on gpu-host: every buffer sized before the step, never discovered by an OOM.
 //!
-//!   LIMIT = the pool (124 GiB) less the Annul seat's peak less a margin; a plan over it is refused before the step (R19),
+//!   LIMIT = the pool (124 GiB) less the Annul seat's peak less a margin; a plan over it is refused before the step,
 //!   and a segment is refused when the box has under 8 GiB free.
 //!
 //! The seat's peak is read at the seat (bench step 3) and the margin is the caller's to name: neither has a default here.
@@ -17,7 +17,7 @@ use super::SlideError;
 pub const GIB: u64 = 1 << 30;
 /// gpu-host's UMA pool
 pub const POOL_BYTES: u64 = 124 * GIB;
-/// R19: a segment is refused under this much free
+/// a segment is refused under this much free
 pub const SEGMENT_FLOOR_BYTES: u64 = 8 * GIB;
 
 fn gib(b: u64) -> String {
@@ -158,8 +158,8 @@ pub struct ExpertsShape {
 }
 
 impl ExpertsShape {
-    /// LoopMoe v1 BF16 (reference spec: gate_up [128, 2304, 2304], down [128, 2304, 1152], 24 layers)
-    pub fn loop_moe() -> Self {
+    /// its v1 fine-tune (BF16)
+    pub fn inkling() -> Self {
         ExpertsShape { layers: 24, experts: 128, hidden: 2304, inter: 1152, dtype: Dtype::Bf16 }
     }
 
@@ -279,7 +279,7 @@ impl StepShape {
     }
 }
 
-/// R19: a segment (forward, bare, head, backward, a hold) is refused under 8 GiB free. `None` is a box with nothing to read.
+/// a segment (forward, bare, head, backward, a hold) is refused under 8 GiB free. `None` is a box with nothing to read.
 pub fn segment_guard(at: &str, free: Option<u64>) -> Result<(), PlanError> {
     match free {
         Some(f) if f < SEGMENT_FLOOR_BYTES => Err(PlanError::UnderFloor { at: at.to_string(), free: f, floor: SEGMENT_FLOOR_BYTES }),
@@ -315,9 +315,9 @@ impl From<PlanError> for SlideError {
 mod tests {
     use super::*;
 
-    fn loop_moe_step() -> StepShape {
+    fn inkling_step() -> StepShape {
         StepShape {
-            experts: ExpertsShape::loop_moe(),
+            experts: ExpertsShape::inkling(),
             resident_bytes: 5 * GIB,
             adapter_params: 26_738_688,
             kv_bytes: kv_arena_bytes(30_000, 8, 32 * 1024),
@@ -329,17 +329,17 @@ mod tests {
     }
 
     #[test]
-    fn her_experts_are_about_49_gb_and_a_layer_is_two_gib() {
-        let e = ExpertsShape::loop_moe();
+    fn its_experts_are_about_49_gb_and_a_layer_is_two_gib() {
+        let e = ExpertsShape::inkling();
         assert_eq!(e.gate_up_bytes(), 128 * 2304 * 2304 * 2);
         assert_eq!(e.down_bytes(), 128 * 2304 * 1152 * 2);
         assert_eq!(e.layer_bytes(), 2_038_431_744);
-        assert_eq!(e.total_bytes(), 48_922_361_856); // "~49 GB of ~53 GB" (reference spec)
+        assert_eq!(e.total_bytes(), 48_922_361_856); // "~49 GB of ~53 GB"
     }
 
     #[test]
     fn plan_over_limit_refused_before_step() {
-        let s = loop_moe_step();
+        let s = inkling_step();
         // the seat holds 80 GiB: LIMIT = 124 - 80 - 8 = 36 GiB. Held experts (45.6 GiB) cannot sit beside it.
         let held = s.plan(ExpertMode::Held, 80 * GIB, 8 * GIB, None);
         assert_eq!(held.limit(), 36 * GIB);
@@ -366,14 +366,14 @@ mod tests {
 
     #[test]
     fn the_limit_is_the_pool_less_the_seat_less_the_margin_and_never_wraps() {
-        let p = loop_moe_step().plan(ExpertMode::Held, 100 * GIB, 30 * GIB, None);
+        let p = inkling_step().plan(ExpertMode::Held, 100 * GIB, 30 * GIB, None);
         assert_eq!(p.limit(), 0);
         assert!(p.check().is_err());
     }
 
     #[test]
     fn the_kv_arena_is_freed_before_the_backward_so_the_phases_do_not_add() {
-        let s = loop_moe_step();
+        let s = inkling_step();
         let p = s.plan(ExpertMode::Held, 0, 0, None);
         let sample = p.phases[0].total();
         let back = p.phases[1].total();
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_buffer_over_the_ceiling_is_refused_even_when_the_pool_has_room() {
-        let s = loop_moe_step();
+        let s = inkling_step();
         let p = s.plan(ExpertMode::Released, 0, 0, Some(GIB));
         assert!(matches!(p.check(), Err(PlanError::OverCeiling { .. })));
         assert!(s.plan(ExpertMode::Released, 0, 0, Some(4 * GIB)).check().is_ok());
@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_released_plan_counts_the_prefetched_module_beside_the_resident_one() {
-        let mut s = loop_moe_step();
+        let mut s = inkling_step();
         let layer = s.experts.layer_bytes();
         let p = s.plan(ExpertMode::Released, 0, 0, None);
         assert_eq!((p.mode, p.resident_modules, p.prefetched_modules), (ExpertMode::Released, 1, 1));
@@ -403,7 +403,7 @@ mod tests {
         let h = s.plan(ExpertMode::Held, 0, 0, None);
         assert_eq!((h.mode, h.experts_bytes), (ExpertMode::Held, s.experts.total_bytes()));
         // a limit that holds one module but not the prefetched second refuses the released plan
-        let mut t = loop_moe_step();
+        let mut t = inkling_step();
         t.resident_bytes = 0;
         t.adapter_params = 0;
         t.kv_bytes = 0;

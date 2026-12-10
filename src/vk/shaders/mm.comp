@@ -1,12 +1,12 @@
 #version 450
 #include "denorm.glsl"
-// Our matmul, the tape's Matmul / Bmm on the device in all four transposes (design note;
-// supports all four transpose combinations). f32 in, f32 accumulate, f32 out.
+// Our matmul, the tape's Matmul / Bmm on the device in all four transposes.
+// f32 in, f32 accumulate, f32 out.
 //   C[b][M, N] = op(A)[M, K] . op(B)[K, N]     ta: A stored [K, M] (else [M, K]) · tb: B stored [N, K] (else [K, N])
 //   the forward of a Linear (x . W^T) is ta 0 tb 1; its dX (g . W) ta 0 tb 0; its dW (g^T . x) ta 1 tb 0
 // A workgroup of 16 x 16 lanes owns a 64 x 64 tile of C, each lane 4 x 4 of it strided by 16 (rows ty + 16 i, cols tx + 16 j);
 // K walks in slabs of 16 through shared memory, each slab loaded along the operand's contiguous axis; out of range reads 0.
-// SPLIT-K (E2, architecture spec: a small M fills few tiles, so at T 64 its dX ran 24 workgroups on 64 CUs): ks > 0 parts K into
+// SPLIT-K (E2: a small M fills few tiles, so at T 64 its dX ran 24 workgroups on 64 CUs): ks > 0 parts K into
 // slices of ks (a multiple of 16), z = batches x slices, and slice s writes its partial sum to C's slab s (C is [slices][batches]
 // [M, N]); acc.comp's mode 2 sums the slabs in s order. ks = 0 is the whole K in one pass, this kernel's sums as they always were.
 

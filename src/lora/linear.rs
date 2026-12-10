@@ -1,4 +1,4 @@
-//! LoRALinear, R3: a new adapter starts with B = 0 and A kaiming-uniform (a = sqrt 5), scale alpha / r, the LoRA path in
+//! LoRALinear: a new adapter starts with B = 0 and A kaiming-uniform (a = sqrt 5), scale alpha / r, the LoRA path in
 //! F32 and cast back to the base dtype:  y = base(x) + cast((x.f32 @ A^T @ B^T) * s).  Bare (its bare self) is scale 0.
 //! Python today: the Python reference's LoRALinear.
 

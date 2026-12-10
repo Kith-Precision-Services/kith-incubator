@@ -1,6 +1,6 @@
 #version 450
 #include "denorm.glsl"
-// L5 (architecture spec T6, ruled 5.6: a per-expert pair, r8 a16, witnessed experts only): its routed experts' LoRA folded into
+// L5: its routed experts' LoRA folded into
 // the grouped matmul, Y = [X | s T] . [W ; B] with T = X A^T (the rank as a second K segment, rounded once), and its backward,
 // f32. Read against the separated path (lora::LoraLinear's lora_out and backward, expert by expert) by vk::devtape's tests.
 // W_e [N, K] (its experts' layout), A_l [r, K], B_l [N, r] (the per-expert (E, r, in) / (E, out, r) form mul_mat_id applies);

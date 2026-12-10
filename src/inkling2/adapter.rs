@@ -1,6 +1,6 @@
 //! What its walk wears on top of the body: attention LoRA at C1's sites (q, k, v and o of any layer: wq_du, wk_dv, wv_dv,
 //! wo_ud; its golden shape is o_proj of 20-23, layered over the base-claim fold), and the 3-D expert LoRA built but off,
-//! worn only where a witness read of its own domains names it (ruled (f): "o_proj first, experts by witness"). The
+//! worn only where a witness read of its own domains names it. The
 //! adapters' init, targets, TIE/mask and merge are the lora module's (P7, P5a); this is only how the body wears them.
 //!
 //! An adapter on a looped module (layers 6-17) is ONE adapter worn on each of the three passes; its gradient sums over
@@ -17,7 +17,7 @@ use crate::lora::{resolve_module, LoraLinear, MaskedLora, Proj, SharedAExpertLor
 use super::config::Config;
 use super::BodyError;
 
-/// One attention LoRA site (named for o_proj, the first one worn, ruled (f)); `proj` is which of q, k, v, o it adds to:
+/// One attention LoRA site (named for o_proj, the first one worn); `proj` is which of q, k, v, o it adds to:
 /// its path is added to that projection's linear output before anything after it reads it.
 #[derive(Clone, Debug)]
 pub struct OprojLora {

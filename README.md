@@ -36,7 +36,7 @@ Incubator v0.1 ships clean, verified training pipelines for:
 1. **Multi-head encoder adaptation (`nano-sit`, `nano-attr-sit`, `nano-feats`)** — Composable
    classification, pairwise ranking, calibration, and body-LoRA sits over frozen or adapted
    encoder backbones.
-2. **Looped MoE / short-conv architectures (`src/loop_moe/`, `moe-recut-parity`, `moe-recut-cache`, `moe-recut-sit`)** —
+2. **Looped MoE / short-conv architectures (`src/inkling2/`, `moe-recut-parity`, `moe-recut-cache`, `moe-recut-sit`)** —
    Layer-outer boundary caching, quantized GGUF dequantization, and tail-resident LoRA sits.
 3. **GPT-OSS MoE models (`src/gpt_oss/`, `gpt-oss-cache`, `gpt-oss-score-teacher`, `gpt-oss-loop-sit`)** —
    Front-cache construction, teacher log-prob scoring for exact same-vocab OPD, and loop-LoRA sits

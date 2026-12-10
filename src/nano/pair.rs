@@ -12,7 +12,7 @@
 //!
 //! The rows' menus are handed in (the door draws them with Python's random; a fixed walk replays its draws, a sit of ours
 //! draws its own; the tie's replay of the keep's teach is a choice of rows, so it arrives as rows). A later sit of a kept head is
-//! its tie (design note; the Python reference with tie=True, regression): the keep's head frozen,
+//! its tie (the Python reference with tie=True, regression): the keep's head frozen,
 //! the tie (the same shape, zero last layer) its only moving tensors, the logit keep(x) + tie(x), the sit mask (sit_mask, its
 //! claims built from the keep) applied to the summed grads before each AdamW step, as the Python reference applies it.
 

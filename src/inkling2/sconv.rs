@@ -1,4 +1,4 @@
-//! Its short convolution on the CPU, f32 (LoopMoeLoopShortConvolution; Annul's convolve_equal in
+//! Its short convolution on the CPU, f32 (Inkling2LoopShortConvolution; Annul's convolve_equal in
 //! the reference C++ implementation):
 //!
 //! ```text

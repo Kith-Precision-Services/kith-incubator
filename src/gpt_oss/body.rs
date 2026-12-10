@@ -66,7 +66,7 @@ fn rand_f64_rng(rng: &mut ChaCha20Rng, n: usize, scale: f64) -> Vec<f64> {
 
 fn rand_mxfp4_rng(rng: &mut ChaCha20Rng, e: usize, rows: usize, cols: usize) -> Vec<u8> {
     let nb = e * rows * (cols / 32);
-    let mut out = vec![0u8; nb * crate::loop_moe::dequant::MXFP4_BLOCK_BYTES];
+    let mut out = vec![0u8; nb * crate::inkling2::dequant::MXFP4_BLOCK_BYTES];
     for b in 0..nb {
         let base = b * 17;
         out[base] = 123; // scale ~ 2^-5 so activations stay moderate

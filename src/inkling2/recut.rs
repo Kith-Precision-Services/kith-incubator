@@ -1,4 +1,4 @@
-//! Ragged LoopMoe-2 GGUF engine (`recut-t2d`, `IQ2_XXS`/`IQ2_S` experts) on `Tape<D>` (CPU & Apple Metal).
+//! Ragged Inkling-2 GGUF engine (`recut-t2d`, `IQ2_XXS`/`IQ2_S` experts) on `Tape<D>` (CPU & Apple Metal).
 //!
 //! Designed for 128 GB-class bodies (`small2-recut-t2d-xxs2s-f14.gguf`, 48 layers, ragged experts per layer,
 //! `attn_res` block size 6, SWA-1024 + global dynamic sconv, relative position bias, per-token attention sinks,
@@ -28,7 +28,7 @@ use crate::gpt_oss::load::GgufPack;
 use crate::gpt_oss::sit::SitRow;
 use crate::round::adamw::{clip_grad_norm, lr_at, AdamW};
 
-/// Parsed LoopMoe-2 GGUF architecture configuration (supports ragged expert counts per layer).
+/// Parsed Inkling-2 GGUF architecture configuration (supports ragged expert counts per layer).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecutConfig {
     pub arch: String,
@@ -84,7 +84,7 @@ impl RecutConfig {
     }
 
     pub fn from_info(info: &gguf::Info) -> Result<Self, String> {
-        let arch = info.get_str("general.architecture").unwrap_or("loop_moe").to_string();
+        let arch = info.get_str("general.architecture").unwrap_or("inkling2").to_string();
         let p = |suffix: &str| format!("{arch}.{suffix}");
         let n_layers = kv_u32(info, &p("block_count"))?;
         let hidden = kv_u32(info, &p("embedding_length"))?;
@@ -409,7 +409,7 @@ fn upload_f32<D: Device + 'static>(tape: &mut Tape<D>, name: &str, shape: &[usiz
     tape.leaf(name, shape, DType::F32, &f64s, Life::Persistent, false).map_err(|e| e.to_string())
 }
 
-/// Load one LoopMoe-2 layer `il` from `pack` onto `tape` (packed IQ2_XXS/IQ2_S experts kept compressed!).
+/// Load one Inkling-2 layer `il` from `pack` onto `tape` (packed IQ2_XXS/IQ2_S experts kept compressed!).
 pub fn load_layer<D: Device + 'static>(
     pack: &GgufPack,
     cfg: &RecutConfig,
@@ -547,7 +547,7 @@ impl RecutTail {
         let orq = pack.dequant_f32("output_res_query.weight")?;
         let on = pack.dequant_f32("output_norm.weight")?;
         let mut head = pack.dequant_f32("output.weight")?;
-        // Drop padded vocab rows [vocab_unpadded..vocab_padded] to match Annul `loop_moe.cpp:466`
+        // Drop padded vocab rows [vocab_unpadded..vocab_padded] to match Annul `inkling2.cpp:466`
         head.truncate(cfg.vocab_unpadded * cfg.hidden);
         let output_res_query = upload_f32(tape, "output_res_query.weight", &[1, cfg.hidden], &orq)?;
         let output_norm = upload_f32(tape, "output_norm.weight", &[cfg.hidden], &on)?;
@@ -556,7 +556,7 @@ impl RecutTail {
     }
 }
 
-// ---------- Core differentiable LoopMoe-2 ops on Tape<D> ----------
+// ---------- Core differentiable Inkling-2 ops on Tape<D> ----------
 
 fn ids_rc(v: impl IntoIterator<Item = usize>) -> Rc<[u32]> {
     Rc::from(v.into_iter().map(|i| i as u32).collect::<Vec<_>>())
@@ -734,7 +734,7 @@ fn linear_with_lora<D: Device + 'static>(
 }
 
 impl RecutLayer {
-    /// Forward pass of one LoopMoe-2 layer (`h [T, H]`, `blocks` prior block states) -> `h_out [T, H]`.
+    /// Forward pass of one Inkling-2 layer (`h [T, H]`, `blocks` prior block states) -> `h_out [T, H]`.
     /// Note: caller updates `blocks` with `if il % block_size == 0 { blocks.push(h.clone()); }` AFTER calling.
     pub fn forward<D: Device + 'static>(
         &self,
@@ -865,7 +865,7 @@ impl RecutLayer {
         let attn_o = linear_with_lora(tape, &gated, &self.wo, LoraProj::O, loras)?;
         let attn_o = static_conv(tape, &attn_o, &self.attn_post_conv, k)?;
 
-        // 3. Block residual boundary (Annul `loop_moe.cpp:400-405`)
+        // 3. Block residual boundary (Annul `inkling2.cpp:400-405`)
         let mut own_blocks;
         let (eff_blocks, ffn_inp): (&[Tensor], Tensor) = if self.il.is_multiple_of(cfg.attn_res_block_size) {
             own_blocks = blocks.to_vec();
@@ -1553,7 +1553,7 @@ mod tests {
 
     fn tiny_cfg() -> RecutConfig {
         RecutConfig {
-            arch: "loop_moe".into(),
+            arch: "inkling2".into(),
             n_layers: 4,
             hidden: 16,
             n_heads: 4,

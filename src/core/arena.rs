@@ -103,7 +103,7 @@ impl Arena {
         self.peak_bytes
     }
 
-    /// Start a new peak window from what is live now (a mark at forward, bare, head, backward; R19).
+    /// Start a new peak window from what is live now (a mark at forward, bare, head, backward).
     pub fn reset_peak(&mut self) {
         self.peak_bytes = self.live_bytes;
     }
