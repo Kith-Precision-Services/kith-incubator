@@ -1,4 +1,4 @@
-//! route_attr's sit in Rust: the head the PROFILE route reads, re-sat on gpt-oss-120b's ratings, masked
+//! route_attr's sit in Rust: the head the PROFILE route reads, re-sat on Hearth's ratings, masked
 //! keep_unless_new from the keep's own head (magnitude-mask), the sit running itself: our own seeded draws, never a torch tape.
 //!
 //! The torch recipe this walks is the Python reference under the Python reference's NANO_ROUTE_ATTR_RESIT=1:

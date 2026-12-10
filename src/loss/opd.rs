@@ -1,6 +1,6 @@
 //! The on-policy door, clamped at zero.
 //!
-//! It samples a turn; the teacher (the teacher model, over its API) scores those same tokens. Thinking Machines'
+//! It samples a turn; the teacher (Inkwell, our build of Inkling-2-Small, over its API) scores those same tokens. Thinking Machines'
 //! sampled estimator reads the per-token reverse KL as a reward with discount zero:
 //!
 //! ```text

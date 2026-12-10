@@ -1,7 +1,7 @@
 //! Its model: config from config.json, the loop, sliding/full attention with sink and relative bias, sconv, attn_res blocks, message gates, router, fused experts, lm_head + softcap; loading its safetensors by TML names, sha-proven.
 //!
 //!
-//! Inkling-2-Mini as its v1 fine-tune (BF16) wears it: its safetensors proven before load (opt-in), held as its door
+//! Inkling-2-Mini as Vellum v1 BF16, our fine-tune of it, wears it: its safetensors proven before load (opt-in), held as its door
 //! holds them (BF16, with the F32 islands and the base-claim fold at `model.llm.layers.20-23.attn.wo_ud` F32 end to
 //! end), and its walk on the CPU: the loop on layers 6-17 x3 over shared weights, static and dynamic sconv, the sigmoid
 //! router. The door it is read against: transformers 5.24.1 `inkling2_loop` as the Python reference and

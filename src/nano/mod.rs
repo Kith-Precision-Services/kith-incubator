@@ -1,4 +1,4 @@
-//! Nano, the crate's second student beside Inkling.
+//! Nano, the crate's second student beside Vellum.
 //!
 //! Its torch door is the truth this module ports, read line by line and never re-invented:
 //! the Python reference (the body and its heads), the Python reference (route's head sit over its

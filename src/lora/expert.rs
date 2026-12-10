@@ -25,7 +25,7 @@
 //! model.llm.layers.<l>.mlp.experts.<e>.gate_up / .down.
 //!
 //! The witness (kind incubator.expert-witness.v1):
-//!   {"kind": "incubator.expert-witness.v1", "read_from": "<the read of its that lit them>", "body": "mini-v1-bf16",
+//!   {"kind": "incubator.expert-witness.v1", "read_from": "<the read of its that lit them>", "body": "vellum-v1-bf16",
 //!    "layers": {"20": [3, 17], "21": [5]}}
 
 use super::{io_err, LoraError, LoraLinear, Mat, Result};
@@ -1004,7 +1004,7 @@ impl SharedAExpertLora {
 mod tests {
     use super::*;
 
-    const BF16: &str = "mini-v1-bf16";
+    const BF16: &str = "vellum-v1-bf16";
     const TINY: ExpertShape = ExpertShape {
         n_layers: 24,
         n_experts: 8,
@@ -1019,7 +1019,7 @@ mod tests {
     }
 
     const GOOD: &str = r#"{"kind": "incubator.expert-witness.v1", "read_from": "fixture: routing read of it",
-        "body": "mini-v1-bf16", "layers": {"20": [3, 1], "23": [5]}}"#;
+        "body": "vellum-v1-bf16", "layers": {"20": [3, 1], "23": [5]}}"#;
 
 
 

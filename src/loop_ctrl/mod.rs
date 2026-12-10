@@ -1,4 +1,4 @@
-//! Reusable trainable weight-shared loop controllers (Inkling-2-Mini and gpt-oss-120b, the gated form).
+//! Reusable trainable weight-shared loop controllers (Inkling-2-Mini / Hearth v9 gated form).
 //!
 //! Architecture-agnostic: composed purely from `core::Op` primitives (`RmsNorm`, `Concat`, `Matmul`,
 //! `Softcap(1.0)` for exact `tanh`, `Mul`, `Add`, `SoftmaxSink`, `Bmm`), so forward, reverse-mode

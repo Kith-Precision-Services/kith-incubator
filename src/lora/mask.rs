@@ -1,6 +1,6 @@
 //! TIE and mask, magnitude-mask, in the masked-delta form: o_proj first, over base-claim.
 //!
-//! base-claim is folded into the v1 fine-tune's body (wo_ud of 20-23, F32), so its claim is read from its own adapter
+//! base-claim is folded into Vellum v1's body (wo_ud of 20-23, F32), so its claim is read from its own adapter
 //! (base-adapter-checkpoint, adapter_model.safetensors 00000000...): dW_gold = (alpha/r) B A = 16/8 B A, and its claim
 //! M = claim_mask(|dW_gold|, 0.5), the top-density coordinates (the Python reference). A new adapter's effective
 //! delta is dW = (1 − M) ⊙ (s B A), built dense in F32 at o_proj, and its gradient is grad ⊙ (1 − M): the earlier teaching

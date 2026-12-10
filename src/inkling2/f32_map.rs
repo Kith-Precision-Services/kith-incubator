@@ -23,7 +23,7 @@ pub fn keeps_f32(hf: &str) -> bool {
     kept_by(&PATTERNS, hf).is_some()
 }
 
-/// The base-claim fold's TML tensor names (`model.llm.layers.20-23.attn.wo_ud.weight` in its v1 fine-tune (BF16)).
+/// The base-claim fold's TML tensor names (`model.llm.layers.20-23.attn.wo_ud.weight` in Vellum v1 BF16).
 pub fn f32_fold_names() -> Vec<String> {
     F32_FOLD_LAYERS.iter().map(|l| F32_FOLD_TML.replace("{layer}", &l.to_string())).collect()
 }

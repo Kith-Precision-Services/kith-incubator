@@ -12,7 +12,7 @@ use super::prove::{prove_body, Proof};
 use super::slid::SlidExperts;
 use super::BodyError;
 
-/// The base-claim fold: `model.llm.layers.20-23.attn.wo_ud`, stored F32 in its v1 fine-tune (BF16) and worn F32 end to end; its
+/// The base-claim fold: `model.llm.layers.20-23.attn.wo_ud`, stored F32 in Vellum v1 BF16 and worn F32 end to end; its
 /// layers and names are its F32 map's (config/inkling2_f32_map.json, `f32_layer_restore`).
 pub use super::f32_map::{f32_fold_names, F32_FOLD_LAYERS as F32_FOLD_WO_UD};
 
@@ -252,7 +252,7 @@ pub fn load_body(proof: &Proof, golden_f32: &[String]) -> Result<Body, BodyError
     Body::from_registry(cfg, &proof.form, reg)
 }
 
-/// Inkling's door with its experts slid: prove `dir` as `open_body` does, hold every tensor but its routed experts as
+/// Vellum's door with its experts slid: prove `dir` as `open_body` does, hold every tensor but its routed experts as
 /// it holds them, and write (or prove) its experts into the slide's cache at `cache` a layer at a time
 /// (`SlidExperts::build_streamed`). The body it returns walks only by `walk_slid` with the experts it returns: its
 /// experts are named by shape and never held (`Body::experts_held` false). What the box holds is its dense body and one
@@ -314,7 +314,7 @@ pub fn open_body_slid_gguf(dir: &Path, forms_json: &Path, form: &str, gguf: &Pat
     Ok((body, slid))
 }
 
-/// Inkling's door: prove `dir` against SHA256SUMS and its weight manifest, then load with the base-claim fold held F32.
+/// Vellum's door: prove `dir` against SHA256SUMS and its weight manifest, then load with the base-claim fold held F32.
 pub fn open_body(dir: &Path, forms_json: &Path, form: &str) -> Result<Body, BodyError> {
     let proof = prove_body(dir, forms_json, form)?;
     load_body(&proof, &f32_fold_names())
