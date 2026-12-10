@@ -1,0 +1,1133 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The `incubator` CLI: Vulkan/Metal/CPU probe, Nano head-sit, GPT-OSS, and Loop-MoE recut tools.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand};
+use incubator::vk;
+
+#[derive(Parser)]
+#[command(
+    name = "incubator",
+    version = incubator::VERSION_LINE,
+    about = "Kith Incubator: Rust Vulkan (ash) + Apple Metal + CPU training engine"
+)]
+struct Cli {
+    #[command(subcommand)]
+    verb: Verb,
+}
+
+#[derive(Subcommand)]
+enum Verb {
+    /// Inspect Vulkan physical devices, extensions, memory limits, and host memory budget as JSON
+    Probe {
+        /// GiB held back from host memory limit (finite, >= 0)
+        #[arg(long, default_value = "8", allow_hyphen_values = true)]
+        margin_gib: String,
+        /// Print the probe plan and host memory without opening the Vulkan loader
+        #[arg(long)]
+        dry_run: bool,
+        /// Accept non-RADV Vulkan drivers (e.g. MoltenVK on macOS) for shape/numerics verification
+        #[arg(long)]
+        local_shape: bool,
+    },
+    /// Composable Nano head sit (`urgency-read`, `urgency-ns`, `score-trim`, `score-pairm`, `noul-flips`, `noul-well`, `which-tool`)
+    NanoSit(NanoSitCli),
+    /// Nano route_attr head/LoRA sit over exported features (CPU or Vulkan)
+    NanoAttrSit(NanoAttrSitCli),
+    /// Extract frozen Nano body features on Vulkan/CPU into an existing export directory
+    NanoFeats(NanoFeatsCli),
+    /// Build a GPT-OSS front cache (`0..start`) from GGUF shards
+    GptOssCache(GptOssCacheCli),
+    /// Score GPT-OSS turn log-probs from a teacher front cache (`start..n_layers` + `lm_head`)
+    GptOssScoreTeacher(GptOssScoreTeacherCli),
+    /// Run a GPT-OSS controllers-first loop sit with clamped-at-zero OPD and GGUF LoRA output
+    GptOssLoopSit(GptOssLoopSitCli),
+    /// Layer-by-layer parity forward on a quantized Loop-MoE GGUF
+    MoeRecutParity(RecutParityCli),
+    /// Build a Loop-MoE boundary hidden-state cache from GGUF
+    MoeRecutCache(RecutCacheCli),
+    /// Run a Loop-MoE tail LoRA sit over a boundary cache (Metal or CPU)
+    MoeRecutSit(RecutSitCli),
+}
+
+fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
+    let margin: f64 = match margin_gib.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => v,
+        _ => {
+            eprintln!("probe: --margin-gib must be a finite number >= 0, got {margin_gib:?}");
+            return 2;
+        }
+    };
+    let (ok, val) = if dry_run { vk::probe::probe_dry_run(margin) } else { vk::probe::probe(margin, local_shape) };
+    println!("{}", serde_json::to_string_pretty(&val).unwrap());
+    if ok { 0 } else { 1 }
+}
+
+#[derive(Args)]
+struct NanoAttrSitCli {
+    /// the Python reference's dir (export.json, export.safetensors)
+    #[arg(long)]
+    export: PathBuf,
+    /// The head written here (safetensors); its sheet beside it (.json)
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    seed: i64,
+    #[arg(long, default_value_t = 30)]
+    epochs: usize,
+    #[arg(long, default_value_t = 3e-4)]
+    lr: f64,
+    /// The route loss's weight beside the attributes (the Python reference); 0 is the attributes alone
+    #[arg(long, default_value_t = 0.0)]
+    route_w: f64,
+    #[arg(long, default_value_t = 0.1)]
+    drop: f64,
+    /// Sit mask mode: kun (keep_unless_new, default), plain (uses --keep-density), or off
+    #[arg(long, default_value = "kun")]
+    mask: String,
+    /// Zero-init route_attr.3.{weight,bias} for a clean first-sit (requires --mask off)
+    #[arg(long)]
+    fresh_head: bool,
+    /// keep_unless_new's keep density (NANO_SIT_KEEP_DENSITY) and new density (NANO_SIT_NEW_DENSITY)
+    #[arg(long, default_value_t = 0.25)]
+    keep_density: f64,
+    #[arg(long, default_value_t = 0.5)]
+    new_density: f64,
+    /// avg (mean over second half of epochs), best-val (peak val_route_acc epoch), or last
+    #[arg(long, default_value = "avg")]
+    pick: String,
+    /// cpu (the f32 reference tape) or vk (the Vulkan device, INCUBATOR_VK_DEVICE)
+    #[arg(long, default_value = "cpu")]
+    device: String,
+    /// AdamW's arithmetic: cpu or rocm (round::adamw::Form)
+    #[arg(long, default_value = "cpu")]
+    adam_form: String,
+    /// own (the sit's own loop: 8-row batches, the loss on the tape, the step on the device) or reference (a row at a time, the
+    /// loss and the step on the host)
+    #[arg(long = "loop", default_value = "own")]
+    walk: String,
+    /// F1's body sit: lora_route (B = 0, first sit free) on the f32 model body beside route_attr; the export must carry model weights
+    /// (the Python reference --body). Writes route_attr.*, lora_route.* and both switches
+    #[arg(long)]
+    body: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct NanoFeatsCli {
+    /// the export whose rows are read (export.json, export.safetensors); never written
+    #[arg(long)]
+    export: PathBuf,
+    /// an export carrying model weights (the Python reference --body) of the same keep
+    #[arg(long)]
+    body: PathBuf,
+    /// a new dir: export.json (with a "features" record) and export.safetensors with our features
+    #[arg(long)]
+    out: PathBuf,
+}
+
+fn nano_feats(a: NanoFeatsCli) -> u8 {
+    use incubator::nano::{attr, attr_body, tensors};
+    let run = || -> anyhow::Result<()> {
+        anyhow::ensure!(!a.out.exists(), "{} stands (kept by name)", a.out.display());
+        let ex = attr::Export::read(&a.export)?;
+        let bmeta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(a.body.join("export.json"))?)?;
+        anyhow::ensure!(bmeta["keep"]["sha256"] == ex.meta["keep"]["sha256"], "the body export's keep {} is not the export's {}", bmeta["keep"]["sha256"], ex.meta["keep"]["sha256"]);
+        let be = attr_body::BodyExport::read(&a.body, &bmeta)?;
+        let l4 = std::env::var("INCUBATOR_LIFT_F16_COOPMAT").as_deref() == Ok("1");
+        let dev = vk::devtape::VkDevice::open(if l4 { 6_300_000_000 } else { 4_200_000_000 }, 8_000_000_000).map_err(|e| anyhow::anyhow!("vk: {e}"))?;
+        let on = dev.gpu.coopmat_bf16;
+        let mut log = |s: &str| eprintln!("{s}");
+        let (bare, kind) = attr_body::rust_features(dev, &ex, &be, &mut log)?;
+        // against torch's features in the export: cosine per row, its worst and its mean, and the largest |difference|
+        let cmp = |ours: &[Vec<f32>], torch: &[Vec<f32>]| {
+            let (mut worst, mut sum, mut maxd) = (1.0f64, 0.0f64, 0.0f64);
+            for (o, t) in ours.iter().zip(torch) {
+                let (mut d, mut no, mut nt) = (0f64, 0f64, 0f64);
+                for (x, y) in o.iter().zip(t) {
+                    d += *x as f64 * *y as f64;
+                    no += (*x as f64).powi(2);
+                    nt += (*y as f64).powi(2);
+                    maxd = maxd.max((x - y).abs() as f64);
+                }
+                let c = d / (no.sqrt() * nt.sqrt()).max(1e-300);
+                worst = worst.min(c);
+                sum += c;
+            }
+            (worst, sum / ours.len().max(1) as f64, maxd)
+        };
+        let (wb, mb, db) = cmp(&bare, &ex.feat_bare);
+        let (wk, mk, dk) = cmp(&kind, &ex.feat_kind);
+        let l3 = std::env::var("INCUBATOR_LIFT_ATTN_TILES").as_deref() == Ok("1");
+        eprintln!(
+            "nano-feats: ours ({}{}) vs torch's export: bare cos worst {wb:.6} mean {mb:.6} max-abs {db:.3e} · kind cos worst {wk:.6} mean {mk:.6} max-abs {dk:.3e}",
+            if on { "L4 bf16 coopmat" } else { "f32" },
+            if l3 { ", L3 attention tiles" } else { "" }
+        );
+        std::fs::create_dir_all(&a.out)?;
+        let t = tensors::read(&a.export.join("export.safetensors"))?;
+        let (n, h) = (ex.rows.len(), ex.h);
+        let mut entries: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        for (name, v) in &t {
+            let data = match name.as_str() {
+                "feat_bare" => bare.iter().flatten().copied().collect(),
+                "feat_kind" => kind.iter().flatten().copied().collect(),
+                _ => v.f32(),
+            };
+            entries.push((name.clone(), v.shape.clone(), data));
+        }
+        anyhow::ensure!(entries.iter().any(|e| e.0 == "feat_bare" && e.2.len() == n * h), "feat_bare is not [{n}, {h}]");
+        let mut meta = ex.meta.clone();
+        meta["features"] = serde_json::json!({"by": "incubator nano-feats (our body on the device)", "l4": on, "l3": l3, "from": a.export.display().to_string(),
+            "body": a.body.display().to_string(), "vs_torch": {"bare": {"cos_worst": wb, "cos_mean": mb, "max_abs": db}, "kind": {"cos_worst": wk, "cos_mean": mk, "max_abs": dk}}});
+        attr::write_entries(&a.out.join("export.safetensors"), &entries, &meta["features"])?;
+        std::fs::write(a.out.join("export.json"), serde_json::to_string(&meta)?)?;
+        eprintln!("nano-feats: wrote {}", a.out.display());
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("nano-feats: FAILED: {e:#}");
+            1
+        }
+    }
+}
+
+fn nano_attr_sit(a: NanoAttrSitCli) -> u8 {
+    use incubator::nano::{attr, sit_mask};
+    let run = || -> anyhow::Result<()> {
+        anyhow::ensure!(a.lr.is_finite() && a.lr > 0.0, "--lr {} must be finite and > 0", a.lr);
+        anyhow::ensure!(a.drop.is_finite() && (0.0..1.0).contains(&a.drop), "--drop {} must be finite and in [0, 1)", a.drop);
+        anyhow::ensure!(a.route_w.is_finite() && a.route_w >= 0.0, "--route-w {} must be finite and >= 0", a.route_w);
+        anyhow::ensure!(a.keep_density.is_finite() && (0.0..=1.0).contains(&a.keep_density), "--keep-density {} must be finite and in [0, 1]", a.keep_density);
+        anyhow::ensure!(a.new_density.is_finite() && (0.0..=1.0).contains(&a.new_density), "--new-density {} must be finite and in [0, 1]", a.new_density);
+        let mode = match a.mask.as_str() {
+            "kun" | "keep_unless_new" => sit_mask::Mode::KeepUnlessNew { keep: a.keep_density, new: a.new_density },
+            "plain" => sit_mask::Mode::Plain { density: a.keep_density },
+            "off" => sit_mask::Mode::Off,
+            m => anyhow::bail!("mask {m:?}: kun, plain, or off"),
+        };
+        if a.fresh_head && mode != sit_mask::Mode::Off {
+            anyhow::bail!("--fresh-head requires --mask off (zero-initing route_attr.3 is only for a clean first sit)");
+        }
+        let ex = attr::Export::read(&a.export)?;
+        let cfg = attr::Walk {
+            epochs: a.epochs,
+            lr: a.lr,
+            wd: 0.0,
+            drop: a.drop,
+            route_w: a.route_w,
+            seed: a.seed,
+            accumulate: 8,
+            pick: match a.pick.as_str() {
+                "avg" => attr::AttrPick::Avg,
+                "best-val" => attr::AttrPick::BestVal,
+                "last" => attr::AttrPick::Last,
+                p => anyhow::bail!("pick {p:?}: avg, best-val, or last"),
+            },
+            mode,
+            fresh_head: a.fresh_head,
+            adam_form: match a.adam_form.as_str() {
+                "cpu" => incubator::round::adamw::Form::Cpu,
+                "rocm" => incubator::round::adamw::Form::Rocm,
+                f => anyhow::bail!("adam-form {f:?}: cpu or rocm"),
+            },
+        };
+        eprintln!("nano-attr-sit: rows {} (fit {}) h {} seed {} route_w {} device {}", ex.rows.len(), ex.rows.iter().filter(|r| r.fit).count(), ex.h, a.seed, a.route_w, a.device);
+        let mut log = |s: &str| eprintln!("{s}");
+        if a.body {
+            use incubator::nano::attr_body;
+            let be = attr_body::BodyExport::read(&a.export, &ex.meta)?;
+            let sat = match a.device.as_str() {
+                "cpu" => attr_body::sit_body(incubator::cpu::CpuDevice::<f32>::new(), &ex, &be, &cfg, &mut log)?,
+                "vk" => {
+                    // the step block past one allocation (vk::arena's blocks): a row to 2048 tokens (NANO_F1_STEP_GB, 8)
+                    let step_gb: f64 = std::env::var("NANO_F1_STEP_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(8.0);
+                    // the f32 model body is 3.42 GB; L4's bf16 shadows (W and W^T) add 1.8 GB under the lift (the params past one allocation
+                    // are blocks too)
+                    let persist = if std::env::var("INCUBATOR_LIFT_F16_COOPMAT").as_deref() == Ok("1") { 6_300_000_000 } else { 4_200_000_000 };
+                    let dev = vk::devtape::VkDevice::open(persist, (step_gb * 1e9) as u64).map_err(|e| anyhow::anyhow!("vk: {e}"))?;
+                    attr_body::sit_body(dev, &ex, &be, &cfg, &mut log)?
+                }
+                d => anyhow::bail!("device {d:?}: cpu or vk"),
+            };
+            let names: Vec<String> = serde_json::from_value(sat.sheet["names"].clone())?;
+            let shapes: Vec<Vec<usize>> = serde_json::from_value(sat.sheet["shapes"].clone())?;
+            let mut sheet = sat.sheet["sheet"].clone();
+            sheet["device"] = serde_json::json!(a.device);
+            attr_body::write_body_head(&a.out, &names, &shapes, &sat.head, &sheet)?;
+            std::fs::write(a.out.with_extension("json"), serde_json::to_string_pretty(&sheet)?)?;
+            eprintln!("nano-attr-sit: wrote {} (route_attr + lora_route)", a.out.display());
+            return Ok(());
+        }
+        let own = match a.walk.as_str() {
+            "own" => true,
+            "reference" => false,
+            w => anyhow::bail!("loop {w:?}: own or reference"),
+        };
+        let sat = match (a.device.as_str(), own) {
+            ("cpu", true) => attr::sit_dev(incubator::cpu::CpuDevice::<f32>::new(), &ex, &cfg, &mut log)?,
+            ("cpu", false) => attr::sit(incubator::cpu::CpuDevice::<f32>::new(), &ex, &cfg, &mut log)?,
+            ("vk", _) => {
+                let dev = vk::devtape::VkDevice::open(1 << 28, 1 << 27).map_err(|e| anyhow::anyhow!("vk: {e}"))?;
+                if own { attr::sit_dev(dev, &ex, &cfg, &mut log)? } else { attr::sit(dev, &ex, &cfg, &mut log)? }
+            }
+            (d, _) => anyhow::bail!("device {d:?}: cpu or vk"),
+        };
+        let mut sheet = sat.sheet;
+        sheet["device"] = serde_json::json!(a.device);
+        sheet["loop"] = serde_json::json!(a.walk);
+        attr::write_head(&a.out, ex.h, &sat.head, &sheet)?;
+        std::fs::write(a.out.with_extension("json"), serde_json::to_string_pretty(&sheet)?)?;
+        eprintln!("nano-attr-sit: wrote {}", a.out.display());
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("nano-attr-sit: FAILED: {e:#}");
+            1
+        }
+    }
+}
+
+#[derive(Args)]
+struct NanoSitCli {
+    /// Leg to sit: urgency-read | urgency-ns | score-trim | score-pairm | noul-flips | noul-well | which-tool
+    #[arg(long)]
+    leg: String,
+    /// Export directory holding export.json and export.safetensors
+    #[arg(long)]
+    export: PathBuf,
+    /// Output head safetensors (JSON sheet written beside it as .json)
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 0)]
+    seed: i64,
+    #[arg(long)]
+    epochs: Option<usize>,
+    /// Mini-batch size (0 = full batch; default depends on leg)
+    #[arg(long)]
+    batch_size: Option<usize>,
+    #[arg(long)]
+    lr: Option<f64>,
+    #[arg(long)]
+    wd: Option<f64>,
+    /// Optional global L2 gradient norm bound (0 disables)
+    #[arg(long)]
+    max_grad_norm: Option<f64>,
+    /// magnitude-mask sit mask mode: off | plain | kun (default: plain for later sits, off for first sits)
+    #[arg(long)]
+    mask: Option<String>,
+    #[arg(long, default_value_t = 0.5)]
+    mask_density: f64,
+    #[arg(long, default_value_t = 0.5)]
+    new_density: f64,
+    /// Restore claimed coordinates after each step so decoupled weight decay cannot move them
+    #[arg(long)]
+    restore_masked: bool,
+    /// Explicitly allow an unmasked later sit on a keep head (overrides magnitude-mask default guard)
+    #[arg(long)]
+    allow_unmasked_later_sit: bool,
+    /// For urgency-read: sure | acc | loss (default sure)
+    #[arg(long, default_value = "sure")]
+    read_pick: String,
+    /// For urgency-read: optional explicit positive-class weight in BCE (default: auto class-balanced)
+    #[arg(long)]
+    pos_weight: Option<f32>,
+    /// Early-stop patience in epochs (0 disables; score-trim defaults to 25, noul-well to 8)
+    #[arg(long)]
+    patience: Option<usize>,
+    /// Label smoothing for score-pairm / noul-flips / noul-well (default 0.1)
+    #[arg(long, default_value_t = 0.1)]
+    smooth: f64,
+    /// For score-trim / noul-well: L2 pull on the residual (default 1e-2 for score-trim, 0.0 for noul-well)
+    #[arg(long)]
+    l2: Option<f64>,
+    /// For noul-well: L2 anchor pull on exact-ask anchor rows (default 0.0)
+    #[arg(long, default_value_t = 0.0)]
+    l2_anchor: f64,
+    /// For score-trim: optional within-ask pairwise ranking BCE weight (default 0.0)
+    #[arg(long, default_value_t = 0.0)]
+    rank_w: f64,
+    #[arg(long, default_value_t = 0.5)]
+    rank_tau: f64,
+    /// For score-pairm: temperature lock during training (default 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    lock_t: f64,
+    /// For score-pairm: optional Spearman expected-rung loss weight (default 0.0)
+    #[arg(long, default_value_t = 0.0)]
+    spearman_w: f64,
+    /// For noul-flips: enable negation gate z = r * (1 - 2 * sigmoid(nl))
+    #[arg(long)]
+    neg_gate: bool,
+    /// For noul-flips: negation gate supervision weight (default 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    neg_w: f64,
+    /// For noul-flips: freeze base noul_pairm (room_gate=1) and train only noul_pairm_x
+    #[arg(long)]
+    room_gate: bool,
+    /// For noul-flips: use mean over domains instead of minimax for early stop
+    #[arg(long)]
+    stop_mean: bool,
+    /// Disable held-out temperature calibration (score-pairm / noul-flips)
+    #[arg(long)]
+    no_calibrate: bool,
+    /// Device: cpu or vk
+    #[arg(long, default_value = "cpu")]
+    device: String,
+    /// AdamW arithmetic: cpu or rocm
+    #[arg(long, default_value = "cpu")]
+    adam_form: String,
+}
+
+fn nano_sit(a: NanoSitCli) -> u8 {
+    use incubator::nano::legs::{noul, score_pairm, score_trim, urgency, which_tool};
+    use incubator::nano::runner::{run_sit, NanoLeg, PickPolicy, SitCfg};
+    use incubator::nano::sit_mask::Mode;
+    use incubator::nano::stepper::StepCfg;
+    use incubator::round::adamw::Form;
+
+    fn run_on<L: NanoLeg>(dev_name: &str, leg: &mut L, cfg: &SitCfg, out: &std::path::Path) -> anyhow::Result<()> {
+        let mut log = |s: &str| eprintln!("{s}");
+        let sat = match dev_name {
+            "cpu" => run_sit(incubator::cpu::CpuDevice::<f32>::new(), leg, cfg, &mut log)?,
+            "vk" => {
+                let dev = vk::devtape::VkDevice::open(1 << 28, 1 << 27).map_err(|e| anyhow::anyhow!("vk: {e}"))?;
+                run_sit(dev, leg, cfg, &mut log)?
+            }
+            other => anyhow::bail!("device {other:?}: expected cpu or vk"),
+        };
+        sat.write(out)?;
+        eprintln!("nano-sit ({}): wrote {}", leg.leg_name(), out.display());
+        Ok(())
+    }
+
+    fn parse_mask(raw: Option<&str>, density: f64, new_density: f64, is_later_keep: bool, allow_unmasked: bool) -> anyhow::Result<(Mode, bool)> {
+        match raw {
+            None if is_later_keep => Ok((Mode::Plain { density }, true)),
+            None => Ok((Mode::Off, false)),
+            Some("off") | Some("0") => {
+                if is_later_keep && !allow_unmasked {
+                    anyhow::bail!("later sit on keep head requires a sit mask (default plain 0.5 + restore_masked); pass --allow-unmasked-later-sit to override");
+                }
+                Ok((Mode::Off, false))
+            }
+            Some("plain") | Some("1") => Ok((Mode::Plain { density }, is_later_keep)),
+            Some("kun") | Some("keep_unless_new") | Some("2") => Ok((Mode::KeepUnlessNew { keep: density, new: new_density }, false)),
+            Some(other) => anyhow::bail!("mask {other:?}: expected off|plain|kun"),
+        }
+    }
+
+    let run = || -> anyhow::Result<()> {
+        anyhow::ensure!(a.mask_density.is_finite() && (0.0..=1.0).contains(&a.mask_density), "--mask-density {} must be finite in [0, 1]", a.mask_density);
+        anyhow::ensure!(a.new_density.is_finite() && (0.0..=1.0).contains(&a.new_density), "--new-density {} must be finite in [0, 1]", a.new_density);
+        anyhow::ensure!(a.smooth.is_finite() && (0.0..=1.0).contains(&a.smooth), "--smooth {} must be finite in [0, 1]", a.smooth);
+        if let Some(l2) = a.l2 {
+            anyhow::ensure!(l2.is_finite() && l2 >= 0.0, "--l2 {l2} must be finite and >= 0");
+        }
+        anyhow::ensure!(a.l2_anchor.is_finite() && a.l2_anchor >= 0.0, "--l2-anchor {} must be finite and >= 0", a.l2_anchor);
+        anyhow::ensure!(a.rank_w.is_finite() && a.rank_w >= 0.0, "--rank-w {} must be finite and >= 0", a.rank_w);
+        anyhow::ensure!(a.rank_tau.is_finite() && a.rank_tau > 0.0, "--rank-tau {} must be finite and > 0", a.rank_tau);
+        anyhow::ensure!(a.lock_t.is_finite() && a.lock_t > 0.0, "--lock-t {} must be finite and > 0", a.lock_t);
+        anyhow::ensure!(a.spearman_w.is_finite() && a.spearman_w >= 0.0, "--spearman-w {} must be finite and >= 0", a.spearman_w);
+        anyhow::ensure!(a.neg_w.is_finite() && a.neg_w >= 0.0, "--neg-w {} must be finite and >= 0", a.neg_w);
+        if let Some(lr) = a.lr {
+            anyhow::ensure!(lr.is_finite() && lr > 0.0, "--lr {lr} must be finite and > 0");
+        }
+        if let Some(wd) = a.wd {
+            anyhow::ensure!(wd.is_finite() && wd >= 0.0, "--wd {wd} must be finite and >= 0");
+        }
+        if let Some(gn) = a.max_grad_norm {
+            anyhow::ensure!(gn.is_finite() && gn >= 0.0, "--max-grad-norm {gn} must be finite and >= 0");
+        }
+        if let Some(pw) = a.pos_weight {
+            anyhow::ensure!(pw.is_finite() && pw > 0.0, "--pos-weight {pw} must be finite and > 0");
+        }
+        let adam_form = match a.adam_form.as_str() {
+            "cpu" => Form::Cpu,
+            "rocm" => Form::Rocm,
+            other => anyhow::bail!("adam-form {other:?}: expected cpu|rocm"),
+        };
+        let mut cfg = SitCfg {
+            seed: a.seed,
+            step: StepCfg { adam_form, ..StepCfg::default() },
+            ..SitCfg::default()
+        };
+        match a.leg.as_str() {
+            "urgency-read" => {
+                let ex = urgency::ReadHeadExport::read(&a.export)?;
+                let is_later = ex.keep.is_some();
+                let (mode, auto_restore) = parse_mask(a.mask.as_deref(), a.mask_density, a.new_density, is_later, a.allow_unmasked_later_sit)?;
+                let pick = urgency::ReadPick::parse(&a.read_pick)?;
+                let mut leg = urgency::ReadHeadLeg::with_cfg(
+                    ex,
+                    urgency::ReadHeadCfg { pick, pos_weight: a.pos_weight },
+                    a.seed,
+                )?;
+                cfg.epochs = a.epochs.unwrap_or(300);
+                cfg.batch_size = a.batch_size.unwrap_or(0);
+                cfg.step.lr = a.lr.unwrap_or(3e-3);
+                cfg.step.wd = a.wd.unwrap_or(1e-2);
+                cfg.step.mode = mode;
+                cfg.step.restore_masked = a.restore_masked || auto_restore;
+                cfg.step.max_grad_norm = a.max_grad_norm.filter(|&v| v > 0.0);
+                cfg.pick = PickPolicy::BestMetric { patience: a.patience.unwrap_or(0), min_delta: 0.0 };
+                run_on(&a.device, &mut leg, &cfg, &a.out)
+            }
+            "urgency-ns" => {
+                let ex = urgency::UrgencyNsExport::read(&a.export)?;
+                let is_later = ex.keep.is_some();
+                let (mode, auto_restore) = parse_mask(a.mask.as_deref(), a.mask_density, a.new_density, is_later, a.allow_unmasked_later_sit)?;
+                let mut leg = urgency::UrgencyNsLeg::new(ex, a.seed);
+                cfg.epochs = a.epochs.unwrap_or(400);
+                cfg.batch_size = a.batch_size.unwrap_or(0);
+                cfg.step.lr = a.lr.unwrap_or(3e-3);
+                cfg.step.wd = a.wd.unwrap_or(1e-2);
+                cfg.step.mode = mode;
+                cfg.step.restore_masked = a.restore_masked || auto_restore;
+                cfg.step.max_grad_norm = a.max_grad_norm.filter(|&v| v > 0.0);
+                cfg.pick = PickPolicy::BestMetric { patience: a.patience.unwrap_or(0), min_delta: 0.0 };
+                run_on(&a.device, &mut leg, &cfg, &a.out)
+            }
+            "score-trim" => {
+                let (mode, _) = parse_mask(a.mask.as_deref(), a.mask_density, a.new_density, false, true)?;
+                let ex = score_trim::ScoreTrimExport::read(&a.export)?;
+                let st_cfg = score_trim::ScoreTrimCfg { l2: a.l2.unwrap_or(1e-2), rank_w: a.rank_w, rank_tau: a.rank_tau };
+                let mut leg = score_trim::ScoreTrimLeg::new(ex, st_cfg, a.seed);
+                cfg.epochs = a.epochs.unwrap_or(200);
+                cfg.batch_size = a.batch_size.unwrap_or(64);
+                cfg.step.lr = a.lr.unwrap_or(1e-3);
+                cfg.step.wd = a.wd.unwrap_or(1e-2);
+                cfg.step.mode = mode;
+                cfg.step.restore_masked = a.restore_masked;
+                cfg.step.max_grad_norm = Some(a.max_grad_norm.unwrap_or(1.0)).filter(|&v| v > 0.0);
+                cfg.pick = PickPolicy::BestMetric { patience: a.patience.unwrap_or(25), min_delta: 1e-4 };
+                run_on(&a.device, &mut leg, &cfg, &a.out)
+            }
+            "score-pairm" => {
+                let ex = score_pairm::ScorePairmExport::read(&a.export)?;
+                let is_later = ex.keep.is_some();
+                let (mode, auto_restore) = parse_mask(a.mask.as_deref(), a.mask_density, a.new_density, is_later, a.allow_unmasked_later_sit)?;
+                let sp_cfg = score_pairm::ScorePairmCfg {
+                    smooth: a.smooth,
+                    lock_t: a.lock_t,
+                    spearman_w: a.spearman_w,
+                    rank_tau: a.rank_tau,
+                    calibrate: !a.no_calibrate,
+                };
+                let mut leg = score_pairm::ScorePairmLeg::new(ex, sp_cfg, a.seed)?;
+                cfg.epochs = a.epochs.unwrap_or(60);
+                cfg.batch_size = a.batch_size.unwrap_or(32);
+                cfg.step.lr = a.lr.unwrap_or(1e-3);
+                cfg.step.wd = a.wd.unwrap_or(1e-2);
+                cfg.step.mode = mode;
+                cfg.step.restore_masked = a.restore_masked || auto_restore;
+                cfg.step.max_grad_norm = a.max_grad_norm.filter(|&v| v > 0.0);
+                cfg.pick = PickPolicy::BestMetric { patience: a.patience.unwrap_or(0), min_delta: 0.0 };
+                run_on(&a.device, &mut leg, &cfg, &a.out)
+            }
+            "noul-flips" => {
+                let ex = noul::NoulFlipsExport::read(&a.export)?;
+                let is_later = ex.keep_x.is_some()
+                    || (!a.room_gate && ex.keep_base.is_some())
+                    || (a.neg_gate && ex.keep_neg.is_some());
+                let (mode, auto_restore) = parse_mask(a.mask.as_deref(), a.mask_density, a.new_density, is_later, a.allow_unmasked_later_sit)?;
+                let nf_cfg = noul::NoulFlipsCfg {
+                    smooth: a.smooth,
+                    gate: a.neg_gate,
+                    neg_w: a.neg_w,
+                    room_gate: a.room_gate,
+                    stop_minimax: !a.stop_mean,
+                    calibrate: !a.no_calibrate,
+                };
+                let mut leg = noul::NoulFlipsLeg::new(ex, nf_cfg, a.seed)?;
+                cfg.epochs = a.epochs.unwrap_or(40);
+                cfg.batch_size = a.batch_size.unwrap_or(64);
+                cfg.step.lr = a.lr.unwrap_or(1e-3);
+                cfg.step.wd = a.wd.unwrap_or(1e-2);
+                cfg.step.mode = mode;
+                cfg.step.restore_masked = a.restore_masked || auto_restore;
+                cfg.step.max_grad_norm = a.max_grad_norm.filter(|&v| v > 0.0);
+                cfg.pick = PickPolicy::BestMetric { patience: a.patience.unwrap_or(0), min_delta: 0.0 };
+                run_on(&a.device, &mut leg, &cfg, &a.out)
+            }
+            "noul-well" => {
+                let ex = noul::NoulWellExport::read(&a.export)?;
+                let is_later = ex.keep.is_some();
+                let (mode, auto_restore) = parse_mask(a.mask.as_deref(), a.mask_density, a.new_density, is_later, a.allow_unmasked_later_sit)?;
+                let nw_cfg = noul::NoulWellCfg { smooth: a.smooth, l2_keep: a.l2.unwrap_or(0.0), l2_anchor: a.l2_anchor };
+                let mut leg = noul::NoulWellLeg::new(ex, nw_cfg, a.seed)?;
+                cfg.epochs = a.epochs.unwrap_or(60);
+                cfg.batch_size = a.batch_size.unwrap_or(32);
+                cfg.step.lr = a.lr.unwrap_or(1e-3);
+                cfg.step.wd = a.wd.unwrap_or(1e-2);
+                cfg.step.mode = mode;
+                cfg.step.restore_masked = a.restore_masked || auto_restore;
+                cfg.step.max_grad_norm = a.max_grad_norm.filter(|&v| v > 0.0);
+                cfg.pick = PickPolicy::BestMetric { patience: a.patience.unwrap_or(8), min_delta: 1e-4 };
+                run_on(&a.device, &mut leg, &cfg, &a.out)
+            }
+            "which-tool" => {
+                let (mode, _) = parse_mask(a.mask.as_deref(), a.mask_density, a.new_density, false, true)?;
+                let ex = which_tool::WhichToolExport::read(&a.export)?;
+                let mut leg = which_tool::WhichToolLeg::new(ex);
+                cfg.epochs = a.epochs.unwrap_or(400);
+                cfg.batch_size = a.batch_size.unwrap_or(0);
+                cfg.step.lr = a.lr.unwrap_or(3e-3);
+                cfg.step.wd = a.wd.unwrap_or(1e-1);
+                cfg.step.mode = mode;
+                cfg.step.restore_masked = a.restore_masked;
+                cfg.step.max_grad_norm = a.max_grad_norm.filter(|&v| v > 0.0);
+                cfg.pick = PickPolicy::BestMetric { patience: a.patience.unwrap_or(0), min_delta: 0.0 };
+                run_on(&a.device, &mut leg, &cfg, &a.out)
+            }
+            other => anyhow::bail!("unknown --leg {other:?}: expected urgency-read|urgency-ns|score-trim|score-pairm|noul-flips|noul-well|which-tool"),
+        }
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("nano-sit: FAILED: {e:#}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct GptOssCacheCli {
+    /// GGUF shard files (pass multiple --shard flags in order)
+    #[arg(long = "shard", required = true)]
+    shards: Vec<PathBuf>,
+    /// Optional static worn GGUF LoRA adapters as PATH:SCALE
+    #[arg(long = "dress")]
+    dress: Vec<String>,
+    /// First looped layer (prelude runs layers 0..start)
+    #[arg(long)]
+    start: usize,
+    /// Rows JSONL (`prompt_ids`+`turn_ids` or `ids`+`lo`)
+    #[arg(long)]
+    rows: PathBuf,
+    /// Output directory for `row-XXXXXX.f32` prelude caches
+    #[arg(long)]
+    cache: PathBuf,
+    /// Optional Harmony `Reasoning:` effort override (`low`, `medium`, `high`) applied to each prompt before caching
+    #[arg(long)]
+    force_effort: Option<String>,
+    /// Device backend: `vk` or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 36)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 12)]
+    step_gib: u64,
+}
+
+#[derive(clap::Args)]
+struct GptOssScoreTeacherCli {
+    /// GGUF shard files (pass multiple --shard flags in order)
+    #[arg(long = "shard", required = true)]
+    shards: Vec<PathBuf>,
+    /// Optional static worn GGUF LoRA adapters as PATH:SCALE
+    #[arg(long = "dress")]
+    dress: Vec<String>,
+    /// Prelude cut layer (loads layers `start..n_layers` + `lm_head`)
+    #[arg(long)]
+    start: usize,
+    /// Input rows JSONL (`prompt_ids`+`turn_ids` or `ids`+`lo`)
+    #[arg(long)]
+    rows: PathBuf,
+    /// Teacher prelude cache directory (built with `gpt-oss-cache --force-effort high`)
+    #[arg(long)]
+    teacher_cache: PathBuf,
+    /// Optional student prelude cache directory to measure exact `clamped_advantage(lp_T, lp_S)` diagnostics
+    #[arg(long)]
+    student_cache: Option<PathBuf>,
+    /// Output JSONL with `teacher_lp` populated on every row
+    #[arg(long)]
+    out: PathBuf,
+    /// Device backend: `vk` or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 48)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 16)]
+    step_gib: u64,
+}
+
+#[derive(clap::Args)]
+struct GptOssLoopSitCli {
+    /// GGUF shard files (pass multiple --shard flags in order)
+    #[arg(long = "shard", required = true)]
+    shards: Vec<PathBuf>,
+    /// Optional static worn GGUF LoRA adapters as PATH:SCALE
+    #[arg(long = "dress")]
+    dress: Vec<String>,
+    /// Loop block start layer (inclusive)
+    #[arg(long)]
+    start: usize,
+    /// Loop block end layer (exclusive)
+    #[arg(long)]
+    end: usize,
+    /// Controller bottleneck rank (Mini default: 64)
+    #[arg(long, default_value_t = 64)]
+    gate_rank: usize,
+    /// Rows JSONL (last `--n-val` rows held out for validation)
+    #[arg(long)]
+    rows: PathBuf,
+    /// Number of trailing rows reserved for validation
+    #[arg(long, default_value_t = 40)]
+    n_val: usize,
+    /// Front cache directory built by `gpt-oss-cache`
+    #[arg(long)]
+    cache: PathBuf,
+    /// Run output directory (checkpoints, GGUF sidecars, train.jsonl)
+    #[arg(long)]
+    out: PathBuf,
+    /// Gradient accumulation rows per AdamW step
+    #[arg(long, default_value_t = 8)]
+    grad_accum: usize,
+    /// Controller peak learning rate (`down`, `gain`, `forget`)
+    #[arg(long, default_value_t = 3e-4)]
+    lr_ctrl: f64,
+    /// Message query peak learning rate
+    #[arg(long, default_value_t = 3e-4)]
+    lr_query: f64,
+    /// Linear warmup steps
+    #[arg(long, default_value_t = 5)]
+    warmup_steps: u64,
+    /// Cosine schedule total steps (0 = auto from train_rows / grad_accum)
+    #[arg(long, default_value_t = 0)]
+    total_steps: u64,
+    /// Pass-2 loss weight
+    #[arg(long, default_value_t = 0.35)]
+    p2_weight: f64,
+    /// Pass-3 loss weight
+    #[arg(long, default_value_t = 0.65)]
+    p3_weight: f64,
+    /// Checkpoint cadence in rows
+    #[arg(long, default_value_t = 25)]
+    checkpoint_every: usize,
+    /// Halt-on-worse check cadence in rows
+    #[arg(long, default_value_t = 100)]
+    halt_every: usize,
+    /// Optional GGUF loop sidecar to resume controller weights from
+    #[arg(long)]
+    resume_sidecar: Option<PathBuf>,
+    /// Random seed
+    #[arg(long, default_value_t = 20261208)]
+    seed: u64,
+    /// Device backend: `vk` or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 28)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 16)]
+    step_gib: u64,
+}
+
+fn parse_dress_specs(raw: &[String]) -> Result<Vec<incubator::gpt_oss::load::DressSpec>, String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for s in raw {
+        let (p, sc) = s.rsplit_once(':').ok_or_else(|| format!("--dress expects PATH:SCALE, got {s:?}"))?;
+        let scale: f32 = sc.parse().map_err(|e| format!("bad scale in --dress {s:?}: {e}"))?;
+        out.push(incubator::gpt_oss::load::DressSpec { path: PathBuf::from(p), scale });
+    }
+    Ok(out)
+}
+
+fn gpt_oss_cache(a: GptOssCacheCli) -> u8 {
+    use incubator::gpt_oss::{config::GptOssConfig, load, sit};
+    let run = || -> Result<(), String> {
+        let cfg = GptOssConfig::gpt_oss_120b();
+        let shards = load::resolve_shards(&a.shards)?;
+        let dress = parse_dress_specs(&a.dress)?;
+        let rows = sit::load_rows_jsonl(&a.rows)?;
+        let effort_id = match a.force_effort.as_deref() {
+            Some(e) => Some(sit::parse_harmony_effort(e)?),
+            None => None,
+        };
+        let built = match a.device.as_str() {
+            "cpu" => {
+                let mut tape = incubator::core::Tape::new(incubator::cpu::CpuDevice::<f32>::new());
+                let body = load::load_body(&shards, &dress, &cfg, 0, a.start, true, false, &mut tape)?;
+                sit::build_front_cache_with_effort(&body, &mut tape, &rows, a.start, &a.cache, effort_id)?
+            }
+            "vk" => {
+                let mut dev = vk::devtape::VkDevice::open_with(
+                    a.persist_gib << 30,
+                    a.step_gib << 30,
+                    vk::devtape::DeviceLifts::ALL_ON,
+                )
+                .map_err(|e| format!("vk: {e}"))?;
+                dev.record = true;
+                let mut tape = incubator::core::Tape::new(dev);
+                let body = load::load_body(&shards, &dress, &cfg, 0, a.start, true, false, &mut tape)?;
+                sit::build_front_cache_with_effort(&body, &mut tape, &rows, a.start, &a.cache, effort_id)?
+            }
+            d => return Err(format!("device {d:?}: vk or cpu")),
+        };
+        eprintln!("gpt-oss-cache: built {built} of {} rows into {}", rows.len(), a.cache.display());
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("gpt-oss-cache: FAILED: {e}");
+            1
+        }
+    }
+}
+
+fn gpt_oss_score_teacher(a: GptOssScoreTeacherCli) -> u8 {
+    use incubator::gpt_oss::{config::GptOssConfig, load, sit};
+    let run = || -> Result<(), String> {
+        let cfg = GptOssConfig::gpt_oss_120b();
+        let shards = load::resolve_shards(&a.shards)?;
+        let dress = parse_dress_specs(&a.dress)?;
+        let rows = sit::load_rows_jsonl(&a.rows)?;
+        let summary = match a.device.as_str() {
+            "cpu" => {
+                let mut tape = incubator::core::Tape::new(incubator::cpu::CpuDevice::<f32>::new());
+                let body = load::load_body(&shards, &dress, &cfg, a.start, cfg.n_layers, false, true, &mut tape)?;
+                sit::score_teacher_logprobs(&body, &mut tape, &rows, a.start, &a.teacher_cache, a.student_cache.as_deref(), &a.out, 64)?
+            }
+            "vk" => {
+                let mut dev = vk::devtape::VkDevice::open_with(
+                    a.persist_gib << 30,
+                    a.step_gib << 30,
+                    vk::devtape::DeviceLifts::ALL_ON,
+                )
+                .map_err(|e| format!("vk: {e}"))?;
+                dev.record = true;
+                let mut tape = incubator::core::Tape::new(dev);
+                let body = load::load_body(&shards, &dress, &cfg, a.start, cfg.n_layers, false, true, &mut tape)?;
+                sit::score_teacher_logprobs(&body, &mut tape, &rows, a.start, &a.teacher_cache, a.student_cache.as_deref(), &a.out, 64)?
+            }
+            d => return Err(format!("device {d:?}: vk or cpu")),
+        };
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("gpt-oss-score-teacher: FAILED: {e}");
+            1
+        }
+    }
+}
+
+fn gpt_oss_loop_sit(a: GptOssLoopSitCli) -> u8 {
+    use incubator::gpt_oss::{config::GptOssConfig, load, sit};
+    use incubator::loop_ctrl::LoopCtrls;
+    let run = || -> Result<(), String> {
+        let cfg = GptOssConfig::gpt_oss_120b();
+        let shards = load::resolve_shards(&a.shards)?;
+        let dress = parse_dress_specs(&a.dress)?;
+        let rows = sit::load_rows_jsonl(&a.rows)?;
+        if a.n_val == 0 || a.n_val >= rows.len() {
+            return Err(format!("--n-val {} must be in 1..{}", a.n_val, rows.len()));
+        }
+        let split = rows.len() - a.n_val;
+        let (train_rows, val_rows) = (&rows[..split], &rows[split..]);
+        let auto_steps = train_rows.len().div_ceil(a.grad_accum.max(1)) as u64;
+        let scfg = sit::SitConfig {
+            start: a.start,
+            end: a.end,
+            gate_rank: a.gate_rank,
+            passes_max: 3,
+            grad_accum: a.grad_accum,
+            lr_ctrl: a.lr_ctrl,
+            lr_query: a.lr_query,
+            warmup_steps: a.warmup_steps,
+            total_steps: if a.total_steps > 0 { a.total_steps } else { auto_steps.max(1) },
+            max_grad_norm: 1.0,
+            p2_weight: a.p2_weight,
+            p3_weight: a.p3_weight,
+            lean_head_chunk: 64,
+            checkpoint_every: a.checkpoint_every,
+            halt_every: a.halt_every,
+            seed: a.seed,
+            checkpoint_layers: true,
+        };
+        let cks = match a.device.as_str() {
+            "cpu" => {
+                let mut tape = incubator::core::Tape::new(incubator::cpu::CpuDevice::<f32>::new());
+                let body = load::load_body(&shards, &dress, &cfg, a.start, cfg.n_layers, false, true, &mut tape)?;
+                let ctrls = LoopCtrls::init_closed(&mut tape, a.start, a.end, a.gate_rank, cfg.hidden, a.seed).map_err(|e| e.to_string())?;
+                if let Some(p) = a.resume_sidecar.as_ref() {
+                    ctrls.load_from_sidecar(&mut tape, p)?;
+                }
+                sit::run_sit(&body, &ctrls, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
+            }
+            "vk" => {
+                let mut dev = vk::devtape::VkDevice::open_with(
+                    a.persist_gib << 30,
+                    a.step_gib << 30,
+                    vk::devtape::DeviceLifts::ALL_ON,
+                )
+                .map_err(|e| format!("vk: {e}"))?;
+                dev.record = true;
+                let mut tape = incubator::core::Tape::new(dev);
+                let body = load::load_body(&shards, &dress, &cfg, a.start, cfg.n_layers, false, true, &mut tape)?;
+                let ctrls = LoopCtrls::init_closed(&mut tape, a.start, a.end, a.gate_rank, cfg.hidden, a.seed).map_err(|e| e.to_string())?;
+                if let Some(p) = a.resume_sidecar.as_ref() {
+                    ctrls.load_from_sidecar(&mut tape, p)?;
+                }
+                sit::run_sit(&body, &ctrls, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
+            }
+            d => return Err(format!("device {d:?}: vk or cpu")),
+        };
+        if let Some(last) = cks.last() {
+            println!("{}", serde_json::to_string_pretty(last).unwrap());
+        }
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("gpt-oss-loop-sit: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct RecutParityCli {
+    /// Path to ragged LoopMoe-2 GGUF (e.g. small2-recut-t2d-xxs2s-f14.gguf)
+    #[arg(long)]
+    gguf: PathBuf,
+    /// Comma-separated token IDs to evaluate
+    #[arg(long, value_delimiter = ',', required = true)]
+    ids: Vec<u32>,
+    /// Optional LoRA GGUF sidecar to fold for parity check (e.g. prove B=0 == bare)
+    #[arg(long)]
+    lora: Option<PathBuf>,
+    #[arg(long, default_value_t = 1.0)]
+    lora_scale: f32,
+    #[arg(long, default_value_t = 10)]
+    top_k: usize,
+    /// Backend: `metal` (macOS default) or `cpu`
+    #[arg(long, default_value = "metal")]
+    device: String,
+}
+
+fn recut_parity(a: RecutParityCli) -> u8 {
+    use incubator::cpu::CpuDevice;
+    use incubator::loop_moe::recut;
+    let res = match a.device.as_str() {
+        "cpu" => recut::forward_layerwise_parity(&a.gguf, &a.ids, a.lora.as_deref(), a.lora_scale, a.top_k, || Ok(CpuDevice::<f32>::new())),
+        #[cfg(target_os = "macos")]
+        "metal" => recut::forward_layerwise_parity(&a.gguf, &a.ids, a.lora.as_deref(), a.lora_scale, a.top_k, || {
+            incubator::metal::MetalDevice::new().map_err(|e| e.to_string())
+        }),
+        d => Err(format!("device {d:?}: unsupported on this platform (use metal on macOS or cpu)")),
+    };
+    match res {
+        Ok(r) => {
+            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            0
+        }
+        Err(e) => {
+            eprintln!("recut-parity: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct RecutCacheCli {
+    /// Path to ragged LoopMoe-2 GGUF
+    #[arg(long)]
+    gguf: PathBuf,
+    /// Rows JSONL (`prompt_ids`+`turn_ids` or `ids`+`lo`)
+    #[arg(long)]
+    rows: PathBuf,
+    /// First trainable/tail layer (caches `0..start`, default 36 = exact attn_res block boundary)
+    #[arg(long, default_value_t = 36)]
+    start: usize,
+    /// Output directory for `row-XXXXXX.f32` boundary caches
+    #[arg(long)]
+    cache: PathBuf,
+    /// Backend: `metal` (macOS default) or `cpu`
+    #[arg(long, default_value = "metal")]
+    device: String,
+}
+
+fn recut_cache(a: RecutCacheCli) -> u8 {
+    use incubator::cpu::CpuDevice;
+    use incubator::gpt_oss::sit::load_rows_jsonl;
+    use incubator::loop_moe::recut;
+    let run = || -> Result<usize, String> {
+        let rows = load_rows_jsonl(&a.rows)?;
+        match a.device.as_str() {
+            "cpu" => recut::build_boundary_cache(&a.gguf, &rows, a.start, &a.cache, || Ok(CpuDevice::<f32>::new())),
+            #[cfg(target_os = "macos")]
+            "metal" => recut::build_boundary_cache(&a.gguf, &rows, a.start, &a.cache, || {
+                incubator::metal::MetalDevice::new().map_err(|e| e.to_string())
+            }),
+            d => Err(format!("device {d:?}: unsupported on this platform")),
+        }
+    };
+    match run() {
+        Ok(n) => {
+            println!("{}", serde_json::json!({"ok": true, "cached_rows": n, "start": a.start, "cache": a.cache}));
+            0
+        }
+        Err(e) => {
+            eprintln!("recut-cache: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct RecutSitCli {
+    /// Path to ragged LoopMoe-2 GGUF
+    #[arg(long)]
+    gguf: PathBuf,
+    /// Rows JSONL (`prompt_ids`+`turn_ids` or `ids`+`lo`)
+    #[arg(long)]
+    rows: PathBuf,
+    /// Boundary cache directory created by `recut-cache`
+    #[arg(long)]
+    cache: PathBuf,
+    /// Output directory for epoch checkpoints, `best.gguf`, `latest.gguf`, and `train.jsonl`
+    #[arg(long)]
+    out: PathBuf,
+    /// First loaded tail layer (must match `recut-cache --start`, default 36)
+    #[arg(long, default_value_t = 36)]
+    tail_start: usize,
+    /// First LoRA layer (inclusive, default 36)
+    #[arg(long, default_value_t = 36)]
+    lora_start: usize,
+    /// Last LoRA layer (exclusive, default 40 => L36-L39)
+    #[arg(long, default_value_t = 40)]
+    lora_end: usize,
+    /// Comma-separated attention targets (`q,k,v,o` or `o`)
+    #[arg(long, default_value = "q,k,v,o")]
+    targets: String,
+    #[arg(long, default_value_t = 64)]
+    rank: usize,
+    #[arg(long, default_value_t = 32.0)]
+    alpha: f64,
+    #[arg(long, default_value_t = 8)]
+    epochs: usize,
+    #[arg(long, default_value_t = 16)]
+    grad_accum: usize,
+    #[arg(long, default_value_t = 1e-4)]
+    lr: f64,
+    #[arg(long, default_value_t = 0.999)]
+    beta2: f64,
+    #[arg(long, default_value_t = false)]
+    constant_lr: bool,
+    #[arg(long, default_value_t = false)]
+    no_shuffle: bool,
+    #[arg(long = "clamp", default_value_t = 0.0)]
+    weight_clip: f32,
+    #[arg(long, default_value_t = 10)]
+    warmup_steps: u64,
+    #[arg(long, default_value_t = 1.0)]
+    max_grad_norm: f64,
+    /// Held-out tail rows for per-epoch validation CE (0 = evaluate on first 8 train rows)
+    #[arg(long, default_value_t = 32)]
+    val_rows: usize,
+    #[arg(long, default_value_t = 64)]
+    lean_head_chunk: usize,
+    #[arg(long, default_value_t = 20261208)]
+    seed: u64,
+    #[arg(long, default_value_t = true)]
+    checkpoint_layers: bool,
+    /// Backend: `metal` (macOS default) or `cpu`
+    #[arg(long, default_value = "metal")]
+    device: String,
+}
+
+fn recut_sit(a: RecutSitCli) -> u8 {
+    use incubator::core::Tape;
+    use incubator::cpu::CpuDevice;
+    use incubator::gpt_oss::sit::load_rows_jsonl;
+    use incubator::loop_moe::recut::{self, LoraProj, RecutLora, RecutSitConfig, RecutTail};
+
+    let run = || -> Result<(), String> {
+        let all_rows = load_rows_jsonl(&a.rows)?;
+        let n_val = a.val_rows.min(all_rows.len() / 5);
+        let split = all_rows.len().saturating_sub(n_val);
+        let (train_rows, val_rows) = all_rows.split_at(split);
+        let projs = LoraProj::parse_list(&a.targets)?;
+        let scfg = RecutSitConfig {
+            tail_start: a.tail_start,
+            lora_start: a.lora_start,
+            lora_end: a.lora_end,
+            targets: a.targets.clone(),
+            rank: a.rank,
+            alpha: a.alpha,
+            epochs: a.epochs,
+            grad_accum: a.grad_accum,
+            lr: a.lr,
+            beta2: a.beta2,
+            constant_lr: a.constant_lr,
+            no_shuffle: a.no_shuffle,
+            weight_clip: a.weight_clip,
+            warmup_steps: a.warmup_steps,
+            max_grad_norm: a.max_grad_norm,
+            lean_head_chunk: a.lean_head_chunk,
+            seed: a.seed,
+            checkpoint_layers: a.checkpoint_layers,
+        };
+        let recs = match a.device.as_str() {
+            "cpu" => {
+                let mut tape = Tape::new(CpuDevice::<f32>::new());
+                let tail = RecutTail::load(&a.gguf, a.tail_start, None, &mut tape)?;
+                let lora = RecutLora::init_zero(&mut tape, &tail.cfg, a.lora_start, a.lora_end, &projs, a.rank, a.alpha, a.seed)
+                    .map_err(|e| e.to_string())?;
+                recut::run_lora_sit(&tail, &lora, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
+            }
+            #[cfg(target_os = "macos")]
+            "metal" => {
+                let dev = incubator::metal::MetalDevice::new().map_err(|e| e.to_string())?;
+                let mut tape = Tape::new(dev);
+                let tail = RecutTail::load(&a.gguf, a.tail_start, None, &mut tape)?;
+                let lora = RecutLora::init_zero(&mut tape, &tail.cfg, a.lora_start, a.lora_end, &projs, a.rank, a.alpha, a.seed)
+                    .map_err(|e| e.to_string())?;
+                recut::run_lora_sit(&tail, &lora, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
+            }
+            d => return Err(format!("device {d:?}: unsupported on this platform")),
+        };
+        println!("{}", serde_json::to_string_pretty(&recs).unwrap());
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("recut-sit: FAILED: {e}");
+            1
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let code = match cli.verb {
+        Verb::Probe { margin_gib, dry_run, local_shape } => probe_cmd(margin_gib, dry_run, local_shape),
+        Verb::NanoSit(a) => nano_sit(a),
+        Verb::NanoAttrSit(a) => nano_attr_sit(a),
+        Verb::NanoFeats(a) => nano_feats(a),
+        Verb::GptOssCache(a) => gpt_oss_cache(a),
+        Verb::GptOssScoreTeacher(a) => gpt_oss_score_teacher(a),
+        Verb::GptOssLoopSit(a) => gpt_oss_loop_sit(a),
+        Verb::MoeRecutParity(a) => recut_parity(a),
+        Verb::MoeRecutCache(a) => recut_cache(a),
+        Verb::MoeRecutSit(a) => recut_sit(a),
+    };
+    ExitCode::from(code)
+}

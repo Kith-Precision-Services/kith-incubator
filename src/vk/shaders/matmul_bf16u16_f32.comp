@@ -1,0 +1,95 @@
+#version 450
+// matmul_bf16u16_f32 (microbenchmark): our own kernel.
+//
+//   D[b, n, m] = sum_k A[b, m, k] * B[b, n, k]        (layout: D[N, M] = B[N, K] . A[M, K]^T)
+//
+// A is bf16 read as a uint16 buffer: each value is widened exactly to f32 by uintBitsToFloat(uint(x) << 16), so the
+// kernel needs no bf16 extension, only storageBuffer16BitAccess (VK_KHR_16bit_storage). B and D are f32. Every
+// output accumulates FMA in f32, k ascending from 0, `precise` so the fma stays one fused operation: the CPU reference
+// (`f32::mul_add` in the same order) reads the same bits.
+//
+// Tile: 64 x 64 outputs a workgroup of 16 x 16, 4 x 4 a thread, K walked in slices of 16 through shared memory.
+// Bindings 0 A (uint16), 1 B (f32), 2 D (f32). Push: M, N, K, batches (16 bytes). Groups: ceil(M/64), ceil(N/64), batches.
+
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { uint16_t data_a[]; };
+layout(binding = 1) readonly buffer B { float data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint batches;
+} p;
+
+const uint BM = 64;
+const uint BN = 64;
+const uint BK = 16;
+const uint T = 4;
+
+shared float sa[BK][BM];
+shared float sb[BK][BN];
+
+// The exact widening: bf16's 16 bits are f32's high half. The load converts the 16-bit value to 32 bits at the buffer
+// (storage-only 16-bit types allow that conversion; no 16-bit arithmetic is asked).
+float widen_a(uint i) {
+    return uintBitsToFloat(uint(data_a[i]) << 16);
+}
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;
+    const uint ty = gl_LocalInvocationID.y;
+    const uint tid = ty * 16 + tx;
+    const uint m0 = gl_WorkGroupID.x * BM;
+    const uint n0 = gl_WorkGroupID.y * BN;
+    const uint b = gl_WorkGroupID.z;
+    const uint a_off = b * p.M * p.K;
+    const uint b_off = b * p.N * p.K;
+    const uint d_off = b * p.M * p.N;
+
+    precise float acc[T][T];
+    for (uint i = 0; i < T; i++) {
+        for (uint j = 0; j < T; j++) {
+            acc[i][j] = 0.0;
+        }
+    }
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        // 64 x 16 of A and of B a slice: 1024 values, 4 a thread, read along k (the rows are k-contiguous).
+        for (uint r = 0; r < (BM * BK) / 256; r++) {
+            const uint e = tid + 256 * r;
+            const uint row = e / BK;
+            const uint kk = e % BK;
+            const uint gk = k0 + kk;
+            const uint gm = m0 + row;
+            const uint gn = n0 + row;
+            sa[kk][row] = (gm < p.M && gk < p.K) ? widen_a(a_off + gm * p.K + gk) : 0.0;
+            sb[kk][row] = (gn < p.N && gk < p.K) ? data_b[b_off + gn * p.K + gk] : 0.0;
+        }
+        barrier();
+        const uint kn = min(BK, p.K - k0);
+        for (uint kk = 0; kk < kn; kk++) {
+            for (uint i = 0; i < T; i++) {
+                const float av = sa[kk][tx + 16 * i];
+                for (uint j = 0; j < T; j++) {
+                    acc[i][j] = fma(av, sb[kk][ty + 16 * j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint i = 0; i < T; i++) {
+        const uint gm = m0 + tx + 16 * i;
+        for (uint j = 0; j < T; j++) {
+            const uint gn = n0 + ty + 16 * j;
+            if (gm < p.M && gn < p.N) {
+                data_d[d_off + gn * p.M + gm] = acc[i][j];
+            }
+        }
+    }
+}

@@ -1,0 +1,64 @@
+#version 450
+// Its short convolution, forward and backward (see src/loop_moe/sconv.rs for the math), f32. x, y, dy, dx [T, C] · w, dw [C, L] ·
+// dyn, ddyn [T, heads, L] (dyn_on 0: no taps). Every output is a gather (no atomics, no carried state): workgroups tile
+// 16 positions x 16 channels, so position 15 and 16 sit in different tiles and the seam is read by every test.
+//   mode 0  y            one thread per (t, c)
+//   mode 1  dx           one thread per (t, c)
+//   mode 2  dw           one thread per (c, l), summing over T
+//   mode 3  ddyn         one thread per (t, head, lag), summing over the head's channels
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform P {
+    uint mode; uint T; uint C; uint L; uint heads; uint dyn_on;
+} p;
+
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) readonly buffer DY { float dyn_[]; };
+layout(binding = 3) readonly buffer G { float gy[]; };     // dy (modes 1-3)
+layout(binding = 4) writeonly buffer O { float o[]; };
+
+float xa(int t, uint c) { return t >= 0 ? x[uint(t) * p.C + c] : 0.0; }
+float ga(uint t, uint c) { return t < p.T ? gy[t * p.C + c] : 0.0; }
+
+void main() {
+    const uint a = gl_GlobalInvocationID.x;   // position (modes 0, 1, 3) or channel (mode 2)
+    const uint b = gl_GlobalInvocationID.y;   // channel (modes 0, 1), tap (mode 2), head * L + lag (mode 3)
+    const float sc = inversesqrt(float((p.dyn_on != 0u ? 2u : 1u) * p.L + 1u));
+    const uint gsz = p.C / p.heads;
+    if (p.mode == 0u) {
+        if (a >= p.T || b >= p.C) return;
+        float acc = x[a * p.C + b];
+        for (uint l = 0; l < p.L; ++l) acc += w[b * p.L + l] * xa(int(a) - int(p.L - 1u) + int(l), b);
+        if (p.dyn_on != 0u) {
+            const uint hd = b / gsz;
+            for (uint lag = 0; lag < p.L; ++lag) acc += dyn_[(a * p.heads + hd) * p.L + lag] * xa(int(a) - int(lag), b);
+        }
+        o[a * p.C + b] = acc * sc;
+    } else if (p.mode == 1u) {
+        if (a >= p.T || b >= p.C) return;
+        float acc = gy[a * p.C + b];
+        // y[t'] reads x[a] through tap l when t' = a + (L-1) - l
+        for (uint l = 0; l < p.L; ++l) acc += w[b * p.L + l] * ga(a + (p.L - 1u) - l, b);
+        if (p.dyn_on != 0u) {
+            const uint hd = b / gsz;
+            for (uint lag = 0; lag < p.L; ++lag) {
+                const uint t2 = a + lag;
+                if (t2 < p.T) acc += dyn_[(t2 * p.heads + hd) * p.L + lag] * gy[t2 * p.C + b];
+            }
+        }
+        o[a * p.C + b] = acc * sc;
+    } else if (p.mode == 2u) {
+        if (a >= p.C || b >= p.L) return;
+        float acc = 0.0;
+        for (uint t = 0; t < p.T; ++t) acc += gy[t * p.C + a] * xa(int(t) - int(p.L - 1u) + int(b), a);
+        o[a * p.L + b] = acc * sc;
+    } else {
+        if (a >= p.T || b >= p.heads * p.L) return;
+        const uint hd = b / p.L, lag = b % p.L;
+        float acc = 0.0;
+        for (uint c = hd * gsz; c < (hd + 1u) * gsz; ++c) acc += gy[a * p.C + c] * xa(int(a) - int(lag), c);
+        o[(a * p.heads + hd) * p.L + lag] = acc * sc;
+    }
+}

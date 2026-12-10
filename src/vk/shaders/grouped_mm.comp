@@ -1,0 +1,80 @@
+#version 450
+#include "denorm.glsl"
+// Its routed experts' grouped matmul as a tiled GEMM (Op::GroupedMatmul forward and dX, f32): mm.comp's 64 x 64 tile of C a
+// workgroup of 16 x 16 lanes, each lane 4 x 4 of it, K in slabs of 16 through shared memory, the A rows gathered through the
+// expert's perm. One tile is up to 64 rows of ONE expert by 64 output columns, so each W slab is read once per 64 rows (the
+// row-at-a-time kernel, grouped.comp mode 0, read W again for every 16 rows and with its lanes striding by K: 5x under torch
+// at its gate_up, microbenchmark's bench).
+//   C[perm[st + m], n] = sum_k x[perm[st + m], k] . B_e[k, n]
+//   tb = 1: W_e stored [N, K] (its layout, the forward: x . W_e^T); tb = 0: W_e stored [K, N] (the dX pass over [N_orig, K_orig])
+// Bindings: 0 x [R, K] · 1 words (u32): perm[R] · off[E + 1] · tiles[3 d] (e, start into perm, count <= 64) · 2 W · 3 out [R, N].
+// Push: mode n a b c d e f (u32) · s t (f32): n = R, a = K, b = N, c = tb, d = tiles, e = E. groups [ceil(N / 64), d, 1].
+// mode 1 (L7, FWD_MXFP4): W is its seat's MXFP4 bytes (binding 2 read as u32 words; GGUF 17-byte MXFP4 block along the stored
+// matrix's contiguous axis: element j of a block the low nibble of byte j, j + 16 its high), dequantized as each slab's tile
+// is loaded, along that axis, so the lanes' reads coalesce (grouped.comp's lane-a-column MXFP4 read strided by K).
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant) uniform P { uint mode; uint n; uint a; uint b; uint c; uint d; uint e; uint f; float s; float t; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer Wd { uint wd[]; };
+layout(binding = 2) readonly buffer W { float w[]; };
+layout(binding = 3) writeonly buffer O { float o[]; };
+
+shared float As[16][65];   // As[k][m]
+shared float Bs[16][65];   // Bs[k][n]
+shared uint rows[64];
+
+// MXFP4 E2M1 lookup table (E2M1 doubled) and its halved E8M0 scale (e8m0_to_fp32_half), from the float's bits
+const float KV[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+uint wbyte(uint i) { return (floatBitsToUint(w[i >> 2u]) >> ((i & 3u) * 8u)) & 0xffu; }
+float e8m0_half(uint e) { return uintBitsToFloat(e < 2u ? (0x00200000u << e) : ((e - 1u) << 23u)); }
+// element (r, c) of expert e's stored [rows, cols] matrix, f32 or (mx) MXFP4 blocks along cols
+float wat(bool mx, uint e, uint r, uint c, uint nrows, uint ncols) {
+    if (!mx) return w[(e * nrows + r) * ncols + c];
+    const uint base = ((e * nrows + r) * (ncols / 32u) + c / 32u) * 17u;
+    const uint j = c % 32u;
+    const uint q = wbyte(base + 1u + (j & 15u));
+    return KV[j < 16u ? (q & 15u) : (q >> 4u)] * e8m0_half(wbyte(base));
+}
+
+void main() {
+    const uint R = p.n, K = p.a, N = p.b, E = p.e;
+    const bool tb = p.c == 1u, mx = p.mode == 1u;
+    const uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y, lid = ty * 16u + tx;
+    const uint tbase = R + E + 1u + 3u * gl_WorkGroupID.y;
+    const uint e = wd[tbase], st = wd[tbase + 1u], cnt = wd[tbase + 2u];
+    const uint n0 = gl_WorkGroupID.x * 64u;
+    if (lid < 64u) rows[lid] = lid < cnt ? wd[st + lid] : 0u;
+    barrier();
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint el = lid + 256u * r;              // 1024 a slab: 16 k x 64 rows (or columns)
+            const uint m = el / 16u, kk = el % 16u, k = k0 + kk;
+            As[kk][m] = (m < cnt && k < K) ? x[rows[m] * K + k] : 0.0;
+            if (tb) {
+                const uint nn = n0 + m;
+                Bs[kk][m] = (nn < N && k < K) ? wat(mx, e, nn, k, N, K) : 0.0;
+            } else {
+                const uint kb = el / 64u, nb = el % 64u, kv = k0 + kb, nn = n0 + nb;
+                Bs[kb][nb] = (kv < K && nn < N) ? wat(mx, e, kv, nn, K, N) : 0.0;
+            }
+        }
+        barrier();
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            float a4[4], b4[4];
+            for (uint i = 0u; i < 4u; ++i) a4[i] = As[kk][ty + 16u * i];
+            for (uint j = 0u; j < 4u; ++j) b4[j] = Bs[kk][tx + 16u * j];
+            for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] += a4[i] * b4[j];
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint m = ty + 16u * i;
+        if (m >= cnt) continue;
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint nn = n0 + tx + 16u * j;
+            if (nn < N) o[rows[m] * N + nn] = acc[i][j];
+        }
+    }
+}

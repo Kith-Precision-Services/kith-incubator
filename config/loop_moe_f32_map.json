@@ -1,0 +1,25 @@
+{
+  "f32_keep_patterns": [
+    "e_score_correction_bias",
+    "mlp.gate.weight",
+    "post_attention_convolution",
+    "post_mlp_convolution",
+    "sconv.conv1d",
+    "attention_input",
+    "mlp_input",
+    "final_input",
+    "message_input",
+    "message_gate_proj",
+    "forget_gate_proj"
+  ],
+  "f32_layer_restore": {
+    "layers": [
+      20,
+      21,
+      22,
+      23
+    ],
+    "tml_tensor": "model.llm.layers.{layer}.attn.wo_ud.weight",
+    "restore_key": "^model\\.llm\\.layers\\.(\\d+)\\.attn\\.(w[qkvo]_[a-z]{2})\\.weight$"
+  }
+}

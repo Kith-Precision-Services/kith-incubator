@@ -1,0 +1,145 @@
+#version 450
+#include "denorm.glsl"
+// E3's L3 on L4, the backward (core::Op::Attention, Nano's form): every matmul on bf16 cooperative matrices, p and ds in f32
+// (attn_cm_common.glsl), the row stats (lse, delta) read from st as attn_tile.comp's FWD and DELTA (or STATS) wrote them:
+//   p = exp(s scale - lse) (0 past the diagonal), ds = p (dp - delta) scale, s = q k^T, dp = dO v^T.
+//   mode 2  DQ    the block's 64 query rows (q, dO as matrices A), key tiles of 32 up to its last row: dq += ds k
+//   mode 3  DKV   the block's 64 key rows (k, v as matrices A), query tiles of 32 from its first row to T: s^T = k q^T,
+//                 dp^T = v dO^T, dv += p^T dO, dk += ds^T q
+// Bindings: 0 q · 1 k · 2 v · 3 dO · 4 st · 5 out1 (dq in DQ, dk in DKV) · 6 out2 (dv in DKV).
+#include "attn_cm_common.glsl"
+layout(binding = 0) readonly buffer BQ { float q[]; };
+layout(binding = 1) readonly buffer BK { float k[]; };
+layout(binding = 2) readonly buffer BV { float v[]; };
+layout(binding = 3) readonly buffer BG { float dO[]; };
+layout(binding = 4) readonly buffer BS { float st[]; };
+layout(binding = 5) writeonly buffer B1 { float out1[]; };
+layout(binding = 6) writeonly buffer B2 { float out2[]; };
+
+shared bfloat16_t own[BR * LDB];   // the block's operand while it is read into matrices, then each strip's p or ds [16][LDP]
+shared bfloat16_t t0[BT * LDB];    // the tile's first operand (DQ: k · DKV: q)
+shared bfloat16_t t1[BT * LDB];    // its second (DQ: v · DKV: dO)
+shared float sf[BR * LDF];
+shared float tl[BT];               // DKV: the tile's queries' lse
+shared float td[BT];               // and delta
+
+void main() {
+    const uint g = gl_SubgroupID, sl = gl_SubgroupInvocationID;
+    const uint lpr = gl_SubgroupSize / 16u, kpl = BT / lpr;
+    const uint r = sl / lpr, seg = sl % lpr;
+    const uint h = gl_WorkGroupID.y;
+    const uint r0 = gl_WorkGroupID.x * BR;
+    const uint base = h * p.T * p.D;
+    const uint nk = nk16();
+    const bool dq = p.mode == 2u;
+    const uint oi = r0 + 16u * g + r;   // the lane's owned row (a query in DQ, a key in DKV)
+    // the block's two operands into matrices A, through `own` one at a time
+    CM_A a0[MAXD / 16u], a1[MAXD / 16u];
+    if (dq) { LOAD_BF(own, q, r0, base, BR) } else { LOAD_BF(own, k, r0, base, BR) }
+    barrier();
+    for (uint j = 0u; j < nk; ++j) coopMatLoad(a0[j], own, (16u * g) * LDB + 16u * j, LDB, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    if (dq) { LOAD_BF(own, dO, r0, base, BR) } else { LOAD_BF(own, v, r0, base, BR) }
+    barrier();
+    for (uint j = 0u; j < nk; ++j) coopMatLoad(a1[j], own, (16u * g) * LDB + 16u * j, LDB, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    // DQ: the lane's row's stats, read once
+    const float my_lse = (dq && oi < p.T) ? st[2u * (h * p.T + oi)] : 0.0;
+    const float my_dl = (dq && oi < p.T) ? st[2u * (h * p.T + oi) + 1u] : 0.0;
+    CM_C x[MAXD / 16u], y[MAXD / 16u];
+    for (uint j = 0u; j < nk; ++j) { x[j] = CM_C(0.0); y[j] = CM_C(0.0); }
+    const uint last = min(r0 + BR, p.T) - 1u;
+    const uint t_from = dq ? 0u : r0;
+    const uint t_to = dq ? last + 1u : p.T;
+    for (uint t = t_from; t < t_to; t += BT) {
+        barrier();
+        if (dq) {
+            LOAD_BF(t0, k, t, base, BT)
+            LOAD_BF(t1, v, t, base, BT)
+        } else {
+            LOAD_BF(t0, q, t, base, BT)
+            LOAD_BF(t1, dO, t, base, BT)
+            const uint l = gl_LocalInvocationID.x;
+            if (l < BT) {
+                const uint i = t + l;
+                tl[l] = i < p.T ? st[2u * (h * p.T + i)] : 0.0;
+                td[l] = i < p.T ? st[2u * (h * p.T + i) + 1u] : 0.0;
+            }
+        }
+        barrier();
+        // s (or s^T) through the strip: the lane keeps its p in registers
+        float pr[32];
+        for (uint c = 0u; c < 2u; ++c) {
+            CM_C sc = CM_C(0.0);
+            for (uint j = 0u; j < nk; ++j) {
+                CM_B tb;
+                coopMatLoad(tb, t0, (16u * c) * LDB + 16u * j, LDB, gl_CooperativeMatrixLayoutColumnMajor);
+                sc = coopMatMulAdd(a0[j], tb, sc);
+            }
+            coopMatStore(sc, sf, (16u * g) * LDF + 16u * c, LDF, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        strip_barrier();
+        for (uint kk = 0u; kk < kpl; ++kk) {
+            const uint ti = t + seg * kpl + kk;   // the tile's row this column is
+            const uint qi = dq ? oi : ti, kj = dq ? ti : oi;
+            const float ls = dq ? my_lse : tl[seg * kpl + kk];
+            pr[kk] = (qi < p.T && kj <= qi) ? exp(sf[(16u * g + r) * LDF + seg * kpl + kk] * p.scale - ls) : 0.0;
+        }
+        strip_barrier();
+        // dp (or dp^T) through the same strip
+        for (uint c = 0u; c < 2u; ++c) {
+            CM_C dc = CM_C(0.0);
+            for (uint j = 0u; j < nk; ++j) {
+                CM_B tb;
+                coopMatLoad(tb, t1, (16u * c) * LDB + 16u * j, LDB, gl_CooperativeMatrixLayoutColumnMajor);
+                dc = coopMatMulAdd(a1[j], tb, dc);
+            }
+            coopMatStore(dc, sf, (16u * g) * LDF + 16u * c, LDF, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        strip_barrier();
+        float ds[32];
+        for (uint kk = 0u; kk < kpl; ++kk) {
+            const float dl = dq ? my_dl : td[seg * kpl + kk];
+            ds[kk] = pr[kk] * (sf[(16u * g + r) * LDF + seg * kpl + kk] - dl) * p.scale;
+        }
+        // DKV: dv += p^T dO first (p^T through the strip as matrix A)
+        if (!dq) {
+            for (uint kk = 0u; kk < kpl; ++kk) own[(16u * g + r) * LDP + seg * kpl + kk] = bfloat16_t(pr[kk]);
+            strip_barrier();
+            for (uint c = 0u; c < 2u; ++c) {
+                CM_A pa;
+                coopMatLoad(pa, own, (16u * g) * LDP + 16u * c, LDP, gl_CooperativeMatrixLayoutRowMajor);
+                for (uint j = 0u; j < nk; ++j) {
+                    CM_B tb;
+                    coopMatLoad(tb, t1, (16u * c) * LDB + 16u * j, LDB, gl_CooperativeMatrixLayoutRowMajor);
+                    y[j] = coopMatMulAdd(pa, tb, y[j]);
+                }
+            }
+            strip_barrier();
+        }
+        // ds (or ds^T) as matrix A: dq += ds k · dk += ds^T q
+        for (uint kk = 0u; kk < kpl; ++kk) own[(16u * g + r) * LDP + seg * kpl + kk] = bfloat16_t(ds[kk]);
+        strip_barrier();
+        for (uint c = 0u; c < 2u; ++c) {
+            CM_A da;
+            coopMatLoad(da, own, (16u * g) * LDP + 16u * c, LDP, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint j = 0u; j < nk; ++j) {
+                CM_B tb;
+                coopMatLoad(tb, t0, (16u * c) * LDB + 16u * j, LDB, gl_CooperativeMatrixLayoutRowMajor);
+                x[j] = coopMatMulAdd(da, tb, x[j]);
+            }
+        }
+        strip_barrier();
+    }
+    for (uint j0 = 0u; j0 < nk; j0 += 2u) {
+        CM_C two[2];
+        two[0] = x[j0];
+        two[1] = (j0 + 1u < nk) ? x[j0 + 1u] : CM_C(0.0);
+        STORE_CM(out1, two, 2u, 16u * j0, r0, base)
+        if (!dq) {
+            two[0] = y[j0];
+            two[1] = (j0 + 1u < nk) ? y[j0 + 1u] : CM_C(0.0);
+            STORE_CM(out2, two, 2u, 16u * j0, r0, base)
+        }
+    }
+}

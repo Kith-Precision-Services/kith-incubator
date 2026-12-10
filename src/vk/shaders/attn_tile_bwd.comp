@@ -1,0 +1,151 @@
+#version 450
+#include "denorm.glsl"
+// E3's L3's backward (core::Op::Attention, Nano's form: causal, no sink, no bias), by tiles and never [H, T, T]: the row stats
+// (attn_tile.comp STATS: lse, delta) are read and each 64 x 64 tile rebuilt from them (attn_tile_common.glsl's matmul over the
+// head, s and dp in one walk of its chunks, each summed d ascending):
+//   p = exp(q.k scale - lse) (0 past the diagonal), dp = dO . v, ds = p (dp - delta) scale.
+//   mode 2  DQ    a workgroup owns 64 query rows of one head; key tiles up to the block's last row: dq[i] += sum_j ds[i, j] k[j]
+//                 (ds into shared [key][row], k read 16 rows at a time). Lane (lr, lc): rows lr + 16 a, keys lc + 16 b
+//   mode 3  DKV   a workgroup owns 64 key rows of one head; query tiles from the block's own first row to T (the causal skip):
+//                 dv[j] += sum_i p[i, j] dO[i], then dk[j] += sum_i ds[i, j] q[i] (p, then ds, through the same shared
+//                 [query][key]). Lane (lr, lc): keys lr + 16 a, queries lc + 16 b
+// A lane owns output columns (vec4) lc, lc + 16 of its 4 rows.
+// Bindings: 0 q · 1 k · 2 v · 3 dO · 4 st · 5 out1 (dq in DQ, dk in DKV) · 6 out2 (dv in DKV).
+#include "attn_tile_common.glsl"
+layout(binding = 0) readonly buffer BQ { float q[]; };
+layout(binding = 1) readonly buffer BK { float k[]; };
+layout(binding = 2) readonly buffer BV { float v[]; };
+layout(binding = 3) readonly buffer BG { float dO[]; };
+layout(binding = 4) readonly buffer BS { float st[]; };
+layout(binding = 5) writeonly buffer B1 { float out1[]; };
+layout(binding = 6) writeonly buffer B2 { float out2[]; };
+
+shared float c0s[DC * BR];   // DQ: q · DKV: k (the owned side's first operand)
+shared float c1s[DC * BR];   // DQ: k · DKV: q
+shared float c2s[DC * BR];   // DQ: dO · DKV: v
+shared float c3s[DC * BR];   // DQ: v · DKV: dO
+shared vec4 rr[RC * LD4];
+shared float ps[BR * (BR + 1u)];
+shared float lse[BR];
+shared float dl[BR];
+
+void stats(uint row0, uint h) {
+    const uint l = gl_LocalInvocationID.x;
+    if (l < BR) {
+        const uint i = row0 + l;
+        lse[l] = i < p.T ? st[2u * (h * p.T + i)] : 0.0;
+        dl[l] = i < p.T ? st[2u * (h * p.T + i) + 1u] : 0.0;
+    }
+}
+
+void main() {
+    const uint l = gl_LocalInvocationID.x;
+    const uint lr = l >> 4, lc = l & 15u;
+    const uint h = gl_WorkGroupID.y;
+    const uint r0 = gl_WorkGroupID.x * BR;
+    const uint base = h * p.T * p.D;
+    const uint nd4 = d4n();
+    const bool cl0 = lc < nd4, cl1 = lc + 16u < nd4;
+    const bool dq = p.mode == 2u;
+    vec4 x[4][2], y[4][2];
+    for (uint a = 0u; a < 4u; ++a) {
+        x[a][0] = vec4(0.0); x[a][1] = vec4(0.0);
+        y[a][0] = vec4(0.0); y[a][1] = vec4(0.0);
+    }
+    const uint last = min(r0 + BR, p.T) - 1u;
+    // DQ: key tiles 0 .. last · DKV: query tiles r0 .. T - 1
+    const uint t_from = dq ? 0u : r0;
+    const uint t_to = dq ? last + 1u : p.T;
+    if (dq) stats(r0, h);
+    for (uint t = t_from; t < t_to; t += BR) {
+        barrier();
+        if (!dq) stats(t, h);
+        float s[4][4], dp[4][4];
+        for (uint a = 0u; a < 4u; ++a) for (uint b = 0u; b < 4u; ++b) { s[a][b] = 0.0; dp[a][b] = 0.0; }
+        for (uint d0 = 0u; d0 < p.D; d0 += DC) {
+            barrier();
+            if (dq) {
+                LOAD_CHUNK(c0s, q, r0, d0, base)
+                LOAD_CHUNK(c1s, k, t, d0, base)
+                LOAD_CHUNK(c2s, dO, r0, d0, base)
+                LOAD_CHUNK(c3s, v, t, d0, base)
+            } else {
+                LOAD_CHUNK(c0s, k, r0, d0, base)
+                LOAD_CHUNK(c1s, q, t, d0, base)
+                LOAD_CHUNK(c2s, v, r0, d0, base)
+                LOAD_CHUNK(c3s, dO, t, d0, base)
+            }
+            barrier();
+            for (uint dd = 0u; dd < DC; ++dd) {
+                float a0[4], b0[4], a1[4], b1[4];
+                for (uint a = 0u; a < 4u; ++a) { a0[a] = c0s[dd * BR + lr + 16u * a]; a1[a] = c2s[dd * BR + lr + 16u * a]; }
+                for (uint b = 0u; b < 4u; ++b) { b0[b] = c1s[dd * BR + lc + 16u * b]; b1[b] = c3s[dd * BR + lc + 16u * b]; }
+                // s = q . k as the forward sums it; dp = dO . v as the stats' delta sums dO . o
+                if (dq) {
+                    for (uint a = 0u; a < 4u; ++a) for (uint b = 0u; b < 4u; ++b) {
+                        s[a][b] = fma(a0[a], b0[b], s[a][b]);
+                        dp[a][b] = fma(a1[a], b1[b], dp[a][b]);
+                    }
+                } else {
+                    for (uint a = 0u; a < 4u; ++a) for (uint b = 0u; b < 4u; ++b) {
+                        s[a][b] = fma(b0[b], a0[a], s[a][b]);
+                        dp[a][b] = fma(b1[b], a1[a], dp[a][b]);
+                    }
+                }
+            }
+        }
+        // p and ds; the owned side is a (rows lr + 16 a), the tile's b (lc + 16 b)
+        float pr[4][4];
+        for (uint a = 0u; a < 4u; ++a) for (uint b = 0u; b < 4u; ++b) {
+            const uint oi = r0 + lr + 16u * a, ti = t + lc + 16u * b;
+            const uint qi = dq ? oi : ti, kj = dq ? ti : oi;
+            const uint qs = dq ? lr + 16u * a : lc + 16u * b;   // the query's place in lse / dl
+            float pv = 0.0, ds = 0.0;
+            if (qi < p.T && kj <= qi) {
+                pv = exp(s[a][b] * p.scale - lse[qs]);
+                ds = pv * (dp[a][b] - dl[qs]) * p.scale;
+            }
+            pr[a][b] = pv;
+            s[a][b] = ds;
+        }
+        // the tile's side runs [t, t + nt): its rows past T (or past the block's last row in DQ) carry 0
+        const uint nt = min(BR, t_to - t);
+        // DQ: ds into ps [key][row], dq += ds k · DKV: p into ps [query][key], dv += p dO; then ds, dk += ds q
+        for (uint pass_ = 0u; pass_ < (dq ? 1u : 2u); ++pass_) {
+            for (uint a = 0u; a < 4u; ++a) for (uint b = 0u; b < 4u; ++b)
+                ps[(lc + 16u * b) * (BR + 1u) + lr + 16u * a] = (dq || pass_ == 1u) ? s[a][b] : pr[a][b];
+            for (uint c = 0u; c < nt; c += RC) {
+                barrier();
+                if (dq) LOAD_RC(rr, k, t + c, base)
+                else if (pass_ == 0u) LOAD_RC(rr, dO, t + c, base)
+                else LOAD_RC(rr, q, t + c, base)
+                barrier();
+                const uint n = min(RC, nt - c);
+                for (uint j = 0u; j < n; ++j) {
+                    const vec4 w0 = rr[j * LD4 + lc], w1 = rr[j * LD4 + lc + 16u];
+                    for (uint a = 0u; a < 4u; ++a) {
+                        const float pa = ps[(c + j) * (BR + 1u) + lr + 16u * a];
+                        if (pass_ == 0u && !dq) {
+                            if (cl0) y[a][0] = fma(vec4(pa), w0, y[a][0]);
+                            if (cl1) y[a][1] = fma(vec4(pa), w1, y[a][1]);
+                        } else {
+                            if (cl0) x[a][0] = fma(vec4(pa), w0, x[a][0]);
+                            if (cl1) x[a][1] = fma(vec4(pa), w1, x[a][1]);
+                        }
+                    }
+                }
+            }
+            barrier();   // ps is read; the next pass (or tile) writes it
+        }
+    }
+    for (uint a = 0u; a < 4u; ++a) {
+        const uint oi = r0 + lr + 16u * a;
+        if (oi >= p.T) continue;
+        if (cl0) STORE4(out1, base + oi * p.D, lc, x[a][0])
+        if (cl1) STORE4(out1, base + oi * p.D, lc + 16u, x[a][1])
+        if (!dq) {
+            if (cl0) STORE4(out2, base + oi * p.D, lc, y[a][0])
+            if (cl1) STORE4(out2, base + oi * p.D, lc + 16u, y[a][1])
+        }
+    }
+}

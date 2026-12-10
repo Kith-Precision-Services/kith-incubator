@@ -1,0 +1,23 @@
+#version 450
+#include "denorm.glsl"
+// The device tape's own two moves (vk/devtape.rs): a grad accumulates (dst += src, as the CPU device's `*d = (*d + v)`), and a
+// fresh buffer is zeroed (Device::alloc's contract). f32.
+//   mode 0  dst[i] += src[i]      mode 1  dst[i] = 0
+//   mode 3  dst[i] = NaN (a skipped zero under INCUBATOR_VK_POISON: an element no kernel writes reads red)
+//   mode 2  dst[i] = src[i] + src[n + i] + .. + src[(s - 1) n + i], s ascending: split-K's slabs summed (mm.comp, E2)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform P { uint mode; uint n; uint s; } p;
+layout(binding = 0) readonly buffer S { float src[]; };
+layout(binding = 1) buffer D { float dst[]; };
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    if (p.mode == 0u) dst[i] += src[i];
+    else if (p.mode == 1u) dst[i] = 0.0;
+    else if (p.mode == 3u) dst[i] = uintBitsToFloat(0x7fc00000u);
+    else {
+        float acc = src[i];
+        for (uint s = 1u; s < p.s; ++s) acc += src[s * p.n + i];
+        dst[i] = acc;
+    }
+}

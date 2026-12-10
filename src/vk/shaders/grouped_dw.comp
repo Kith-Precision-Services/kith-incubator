@@ -1,0 +1,53 @@
+#version 450
+#include "denorm.glsl"
+// Op::GroupedMatmul's dW as a tiled GEMM per expert (f32): dW_e = g_e^T . x_e over expert e's routed rows, a workgroup a 64 x 64
+// tile of dW_e (n, k) for the expert gl_WorkGroupID.z, 16 x 16 lanes, 4 x 4 each, the expert's rows walked in slabs of 16
+// through shared memory in perm's order (grouped.comp's dW summed the same rows one thread an element; green's owed, regression).
+// An expert no row reaches writes 0. Every element of dW is written once a dispatch: no atomics.
+//   tw = 1: W_e stored [N, K] (its layout): out[(e N + n) K + k];  tw = 0: W_e stored [K, N]: out[(e K + k) N + n]
+// Bindings: 0 x [R, K] · 1 words (u32): perm[R] · off[E + 1] (tiles after them unread) · 2 g [R, N] · 3 out (dW, W's layout).
+// Push: mode n a b c d e f (u32) · s t (f32): n = R, a = K, b = N, c = tw, e = E. groups [ceil(K / 64), ceil(N / 64), E].
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant) uniform P { uint mode; uint n; uint a; uint b; uint c; uint d; uint e; uint f; float s; float t; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer Wd { uint wd[]; };
+layout(binding = 2) readonly buffer G { float g[]; };
+layout(binding = 3) writeonly buffer O { float o[]; };
+
+shared float As[16][65];   // As[q][n]: g's slab
+shared float Bs[16][65];   // Bs[q][k]: x's slab
+
+void main() {
+    const uint R = p.n, K = p.a, N = p.b;
+    const bool tw = p.c == 1u;
+    const uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y, lid = ty * 16u + tx;
+    const uint e = gl_WorkGroupID.z, k0 = gl_WorkGroupID.x * 64u, n0 = gl_WorkGroupID.y * 64u;
+    const uint q0 = wd[R + e], q1 = wd[R + e + 1u];
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+    for (uint qs = q0; qs < q1; qs += 16u) {
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint el = lid + 256u * r, qq = el / 64u, cc = el % 64u, q = qs + qq;
+            const bool in_rows = q < q1;
+            const uint row = in_rows ? wd[q] : 0u;
+            As[qq][cc] = (in_rows && n0 + cc < N) ? g[row * N + n0 + cc] : 0.0;
+            Bs[qq][cc] = (in_rows && k0 + cc < K) ? x[row * K + k0 + cc] : 0.0;
+        }
+        barrier();
+        for (uint qq = 0u; qq < 16u; ++qq) {
+            float a4[4], b4[4];
+            for (uint i = 0u; i < 4u; ++i) a4[i] = As[qq][ty + 16u * i];
+            for (uint j = 0u; j < 4u; ++j) b4[j] = Bs[qq][tx + 16u * j];
+            for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] += a4[i] * b4[j];
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint n = n0 + ty + 16u * i;
+        if (n >= N) continue;
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint k = k0 + tx + 16u * j;
+            if (k < K) o[tw ? (e * N + n) * K + k : (e * K + k) * N + n] = acc[i][j];
+        }
+    }
+}

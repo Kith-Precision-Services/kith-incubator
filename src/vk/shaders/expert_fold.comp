@@ -1,0 +1,136 @@
+#version 450
+#include "denorm.glsl"
+// L5 (architecture spec T6, ruled 5.6: a per-expert pair, r8 a16, witnessed experts only): its routed experts' LoRA folded into
+// the grouped matmul, Y = [X | s T] . [W ; B] with T = X A^T (the rank as a second K segment, rounded once), and its backward,
+// f32. Read against the separated path (lora::LoraLinear's lora_out and backward, expert by expert) by vk::devtape's tests.
+// W_e [N, K] (its experts' layout), A_l [r, K], B_l [N, r] (the per-expert (E, r, in) / (E, out, r) form mul_mat_id applies);
+// l = slot[e], or none (0xffffffff): an expert the witness did not light runs the plain base path.
+// Bindings: 0 x [R, K] · 1 words (u32) · 2 W · 3 A [L, r, K] · 4 B [L, N, r] · 5 g [R, N] · 6 scr [2, R, r] (t, then u) · 7 out.
+// Words: perm[R] (rows sorted by expert, stable) · off[E + 1] · tiles[3 d] (e, start, count <= 16) · slot[E] · ex[R] (row's e).
+// Push: mode n a b c d e f (u32) · s t (f32): n = R, a = K, b = N, c = r, d = tiles, e = E, f = grid x; s = alpha / r;
+//       t = 1 in TU when g is bound (u made), 0 when not; t = L (the lit count, as a float) in DA and DB.
+//   0 TU   one thread a (row, j): scr t[row, j] = x[row] . A_l[j], scr u[row, j] = g[row] . B_l[:, j] (g bound: else u is not
+//          written); 0 for a row whose expert is not lit. groups [f, ceil(R r / 64 / f), 1]
+//   1 FWD  grouped.comp's forward (tile of one expert's rows, 64 columns, K in order), then the rank segment: + s t[row] . B_l[n]
+//   2 DX   the same over g: dx[row, k] = g[row] . W_e[:, k] + s u[row] . A_l[:, k]
+//   3 DA   dA [L, r, K]: a workgroup 64 columns of K for slot z, each lane its column's r sums of u[row, j] x[row, k] over the
+//          expert's rows (perm's order, slabs of 16 through shared memory), times s. groups [ceil(K / 64), 1, L]
+//   4 DB   dB [L, N, r]: the same over N with g[row, n] t[row, j]. groups [ceil(N / 64), 1, L]. r <= 16 (refused past it)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform P { uint mode; uint n; uint a; uint b; uint c; uint d; uint e; uint f; float s; float t; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer Wd { uint wd[]; };
+layout(binding = 2) readonly buffer W { float w[]; };
+layout(binding = 3) readonly buffer A { float am[]; };
+layout(binding = 4) readonly buffer B { float bm[]; };
+layout(binding = 5) readonly buffer G { float g[]; };
+layout(binding = 6) buffer Sc { float scr[]; };
+layout(binding = 7) writeonly buffer O { float o[]; };
+
+#define TR 16u
+#define NONE 0xffffffffu
+shared float xs[TR][64];
+shared float rs[TR][16];   // DA / DB: a slab's rank side (u or t), r <= 16
+shared uint slot_e;        // DA / DB: the expert lit as this workgroup's slot
+
+void main() {
+    const uint R = p.n, K = p.a, N = p.b, RK = p.c, E = p.e;
+    const uint OFF = R, TILES = R + E + 1u, SLOT = TILES + 3u * p.d, EX = SLOT + E;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint fi = (gl_WorkGroupID.y * p.f + gl_WorkGroupID.x) * 64u + lane;
+    if (p.mode == 0u) {
+        if (fi >= R * RK) return;
+        const uint row = fi / RK, j = fi % RK;
+        const uint l = wd[SLOT + wd[EX + row]];
+        float tv = 0.0, uv = 0.0;
+        if (l != NONE) {
+            for (uint k = 0u; k < K; ++k) tv += x[row * K + k] * am[(l * RK + j) * K + k];
+            if (p.t != 0.0) for (uint n = 0u; n < N; ++n) uv += g[row * N + n] * bm[(l * N + n) * RK + j];
+        }
+        scr[row * RK + j] = tv;
+        if (p.t != 0.0) scr[R * RK + row * RK + j] = uv;
+        return;
+    }
+    if (p.mode == 1u || p.mode == 2u) {
+        const bool fwd = p.mode == 1u;
+        // FWD: inputs x (width K), out width N; DX: inputs g (width N), out width K
+        const uint KI = fwd ? K : N, NO = fwd ? N : K;
+        const uint tb = TILES + 3u * gl_WorkGroupID.y;
+        const uint e = wd[tb], st = wd[tb + 1u], cnt = wd[tb + 2u];
+        const uint l = wd[SLOT + e];
+        const uint col = gl_WorkGroupID.x * 64u + lane;
+        float acc[TR];
+        for (uint i = 0u; i < TR; ++i) acc[i] = 0.0;
+        for (uint k0 = 0u; k0 < KI; k0 += 64u) {
+            barrier();
+            for (uint i = 0u; i < TR; ++i) {
+                const uint k = k0 + lane;
+                const uint row = wd[st + min(i, cnt - 1u)];
+                xs[i][lane] = (i < cnt && k < KI) ? (fwd ? x[row * K + k] : g[row * N + k]) : 0.0;
+            }
+            barrier();
+            if (col < NO) {
+                const uint kl = min(64u, KI - k0);
+                for (uint kk = 0u; kk < kl; ++kk) {
+                    const uint k = k0 + kk;
+                    // W_e [N, K]: FWD reads W[e][col][k]; DX reads W[e][k][col] (k runs over N there)
+                    const float wv = fwd ? w[(e * N + col) * K + k] : w[(e * N + k) * K + col];
+                    for (uint i = 0u; i < TR; ++i) if (i < cnt) acc[i] += xs[i][kk] * wv;
+                }
+            }
+        }
+        if (col >= NO) return;
+        for (uint i = 0u; i < TR; ++i) {
+            if (i >= cnt) continue;
+            const uint row = wd[st + i];
+            float v = acc[i];
+            if (l != NONE) {
+                float seg = 0.0;
+                for (uint j = 0u; j < RK; ++j) {
+                    seg += fwd ? scr[row * RK + j] * bm[(l * N + col) * RK + j] : scr[R * RK + row * RK + j] * am[(l * RK + j) * K + col];
+                }
+                v += p.s * seg;
+            }
+            o[row * NO + col] = v;
+        }
+        return;
+    }
+    if (p.mode == 3u || p.mode == 4u) {
+        // a workgroup a (64 columns of the wide axis, lit slot l = z): DA's columns are K (dA[l, j, k] = s sum u[row, j] x[row, k]),
+        // DB's are N (dB[l, n, j] = s sum g[row, n] t[row, j]); each lane one column with the rank's r accumulators, the expert's
+        // rows walked in slabs of 16 through shared memory in perm's order (the order the separated path sums them in)
+        const bool da = p.mode == 3u;
+        const uint l = gl_WorkGroupID.z, W = da ? K : N;
+        const uint col = gl_WorkGroupID.x * 64u + lane;
+        if (lane == 0u) {
+            uint ex = 0u;
+            for (uint q = 0u; q < E; ++q) if (wd[SLOT + q] == l) ex = q;
+            slot_e = ex;
+        }
+        barrier();
+        const uint e = slot_e;
+        const uint q0 = wd[OFF + e], q1 = wd[OFF + e + 1u];
+        float acc[16];
+        for (uint j = 0u; j < 16u; ++j) acc[j] = 0.0;
+        for (uint qs = q0; qs < q1; qs += TR) {
+            barrier();
+            for (uint i = 0u; i < TR; ++i) {
+                const uint q = qs + i;
+                const uint row = q < q1 ? wd[q] : 0u;
+                xs[i][lane] = (q < q1 && col < W) ? (da ? x[row * K + col] : g[row * N + col]) : 0.0;
+                // the rank side: u (DA) or t (DB), one row's r values, the first r lanes loading them
+                if (lane < RK) rs[i][lane] = q < q1 ? (da ? scr[R * RK + row * RK + lane] : scr[row * RK + lane]) : 0.0;
+            }
+            barrier();
+            const uint ql = min(TR, q1 - qs);
+            for (uint i = 0u; i < ql; ++i) {
+                const float wv = xs[i][lane];
+                for (uint j = 0u; j < 16u; ++j) if (j < RK) acc[j] += rs[i][j] * wv;
+            }
+        }
+        if (col >= W) return;
+        for (uint j = 0u; j < RK; ++j) {
+            o[da ? (l * RK + j) * K + col : (l * N + col) * RK + j] = p.s * acc[j];
+        }
+    }
+}

@@ -1,0 +1,203 @@
+#version 450
+#include "denorm.glsl"
+// The device tape's row ops (vk/devtape.rs's KernelMap routes to them), forward and backward, f32. Each mode mirrors
+// incubator/src/cpu/kernels.rs exactly (RmsNorm, SoftmaxSink without a sink, LogSoftmax, GatherTarget, GetRows, L2Clip); vk::devtape's
+// tests hold every mode to it.
+// Bindings: 0 x · 1 y (the ids for GATHER and GET_ROWS, u32 words read with floatBitsToUint) · 2 g · 3 o.
+// Push: mode n a b c d e f (u32) · s t (f32).
+//   modes 0-5 are a row a workgroup (64 lanes, groups [n, 1, 1]; every lane reaches every barrier): n rows of a columns
+//   0  RMS             o = x * inv, inv = 1 / sqrt(sum(x^2) / a + s)                    s = eps
+//   1  RMS_BACK        o_j = (g_j - x_j * inv * dot / a) * inv, dot = sum_j g_j x_j inv
+//   2  SOFTMAX         o = exp(x - m) / sum exp(x - m), m the row's max; a row whose max is -inf (every key unseen) reads 0
+//   3  SOFTMAX_BACK    y = softmax(x) recomputed as mode 2; o_j = y_j (g_j - sum_k g_k y_k); an unseen row reads 0
+//   4  LOGSOFTMAX      o = x - (m + ln sum exp(x - m))
+//   5  LOGSOFTMAX_BACK o_j = g_j - exp(x_j - m) / z * sum_k g_k
+//   10 L2CLIP          o = x * f where f = s / (nrm + t) < 1, else o = x; nrm = sqrt(sum(x^2))       s = thr, t = eps
+//   11 L2CLIP_BACK     unclipped (or nrm 0): o = g; clipped: o_j = f g_j - s / ((nrm + t)^2 nrm) (g . x) x_j
+//   12 SCATTER_ADD     o[w * a + j] = x[w * a + j] + sum over q = off[w] .. off[w + 1] - 1 of g[rl[q] * a + j], in q's order;
+//                      y holds the words off[b + 1] then rl[n] (rows of src by target, each target's in src's order); b * a
+//                      outputs, one thread each (an element mode, as 6-9)
+//   13 SUMNORM         o = x / z, z = sum(x) + s                                                 s = eps
+//                      a row whose z reads 0 or not finite writes NaN (the CPU refuses it by name before its kernel; the
+//                      device's refusal by name, a status word read at the next sync, is OWED: NaN is the loud stand-in)
+//   14 SUMNORM_BACK    o_j = g_j / z - (g . x) / z^2
+//                      (modes 10, 11, 13, 14 are row modes as 0-5: a row a workgroup)
+//                      At the clip's edge (thr / (nrm + eps) within an ulp of 1, eps 0 its sharpest) the device's lane-tree sum
+//                      of squares and the CPU's in-order sum can round nrm an ulp apart, so one side clips by a factor an ulp
+//                      under 1 and the other passes the row: the outputs then differ by an ulp of the row, inside the f32 bar,
+//                      never a tear of its own. A row mode dispatches a workgroup a row, so a tensor past the device's grid
+//                      (65,535 rows on most) is refused by name at the dispatch (devtape's grid check), never cut short
+//   modes 6-9 are a thread an output element (64 a workgroup, groups ceil(outputs / 64)):
+//   6  GATHER          o[t] = x[t * a + ids[t]]                     n = T rows, a = V; n outputs
+//   7  GATHER_BACK     o[t * a + v] = v == ids[t] ? g[t] : 0        n * a outputs
+//   8  GET_ROWS        o[r * a + j] = x[ids[r] * a + j]             n = rows taken, a = D; n * a outputs
+//   9  GET_ROWS_BACK   o[w * a + j] = sum over r = 0..n-1 with ids[r] == w of g[r * a + j], in r's order; b = V table rows;
+//                      b * a outputs
+// Sums run in the reference's order where it is sequential (REDUCE-like), and in a fixed tree where it is a row's (the bar is f32's).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform P { uint mode; uint n; uint a; uint b; uint c; uint d; uint e; uint f; float s; float t; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer Y { float y[]; };
+layout(binding = 2) readonly buffer G { float g[]; };
+layout(binding = 3) writeonly buffer O { float o[]; };
+// a #define, not a global const: shaderc 2023.8 (gpu-host's glslc) refuses a const set from uintBitsToFloat
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+// -inf read from the float's bits (Metal's fast math under MoltenVK may fold an isinf; never an integer test)
+bool is_neg_inf(float v) { return floatBitsToUint(v) == 0xff800000u; }
+
+shared float red[64];
+
+// the workgroup's sum of v, every lane handed the total (a fixed tree in shared memory, barriers on both sides)
+float reduce_sum(float v, uint lane) {
+    barrier();
+    red[lane] = v;
+    barrier();
+    for (uint w = 32u; w > 0u; w >>= 1u) {
+        if (lane < w) red[lane] += red[lane + w];
+        barrier();
+    }
+    return red[0];
+}
+
+// the workgroup's max of v, every lane handed it (-inf when every lane read -inf)
+float reduce_max(float v, uint lane) {
+    barrier();
+    red[lane] = v;
+    barrier();
+    for (uint w = 32u; w > 0u; w >>= 1u) {
+        if (lane < w && red[lane + w] > red[lane]) red[lane] = red[lane + w];
+        barrier();
+    }
+    return red[0];
+}
+
+// exp(v - m) with an unseen key (-inf) read as 0 by its bits, never through exp(-inf)
+float ex(float v, float m) { return is_neg_inf(v) ? 0.0 : exp(v - m); }
+
+void main() {
+    if (p.mode <= 5u || p.mode == 10u || p.mode == 11u || p.mode == 13u || p.mode == 14u) {
+        // gl_WorkGroupID.x is the row, each of the 64 lanes a strided slice; every lane reaches every barrier
+        const uint row = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+        const uint a = p.a, base = row * a;
+        const float an = float(a);
+        if (p.mode >= 13u) {
+            float zs = 0.0;
+            for (uint j = lane; j < a; j += 64u) zs += x[base + j];
+            const float z = reduce_sum(zs, lane) + p.s;
+            if (z == 0.0 || isinf(z) || isnan(z)) {
+                for (uint j = lane; j < a; j += 64u) o[base + j] = uintBitsToFloat(0x7fc00000u);
+                return;
+            }
+            if (p.mode == 13u) {
+                for (uint j = lane; j < a; j += 64u) o[base + j] = x[base + j] / z;
+                return;
+            }
+            float gx = 0.0;
+            for (uint j = lane; j < a; j += 64u) gx += g[base + j] * x[base + j];
+            gx = reduce_sum(gx, lane);
+            for (uint j = lane; j < a; j += 64u) o[base + j] = g[base + j] / z - gx / (z * z);
+            return;
+        }
+        if (p.mode >= 10u) {
+            float ss = 0.0;
+            for (uint j = lane; j < a; j += 64u) { const float v = x[base + j]; ss += v * v; }
+            const float nrm = sqrt(reduce_sum(ss, lane));
+            const float f = p.s / (nrm + p.t);
+            const bool clipped = f < 1.0;
+            if (p.mode == 10u) {
+                for (uint j = lane; j < a; j += 64u) o[base + j] = clipped ? x[base + j] * f : x[base + j];
+                return;
+            }
+            float gx = 0.0;
+            for (uint j = lane; j < a; j += 64u) gx += g[base + j] * x[base + j];
+            gx = reduce_sum(gx, lane);
+            if (!clipped || nrm <= 0.0) {
+                for (uint j = lane; j < a; j += 64u) o[base + j] = g[base + j];
+                return;
+            }
+            const float ne = nrm + p.t;
+            const float c = p.s / (ne * ne * nrm) * gx;
+            for (uint j = lane; j < a; j += 64u) o[base + j] = f * g[base + j] - c * x[base + j];
+            return;
+        }
+        if (p.mode <= 1u) {
+            float ss = 0.0;
+            for (uint j = lane; j < a; j += 64u) { const float v = x[base + j]; ss += v * v; }
+            const float inv = 1.0 / sqrt(reduce_sum(ss, lane) / an + p.s);
+            if (p.mode == 0u) {
+                for (uint j = lane; j < a; j += 64u) o[base + j] = x[base + j] * inv;
+                return;
+            }
+            float dot = 0.0;
+            for (uint j = lane; j < a; j += 64u) dot += g[base + j] * x[base + j] * inv;
+            dot = reduce_sum(dot, lane);
+            for (uint j = lane; j < a; j += 64u) o[base + j] = (g[base + j] - x[base + j] * inv * dot / an) * inv;
+            return;
+        }
+        float mx = NEG_INF;
+        for (uint j = lane; j < a; j += 64u) { const float v = x[base + j]; if (v > mx) mx = v; }
+        float m = reduce_max(mx, lane);
+        const bool has_sink = (p.mode == 2u || p.mode == 3u) && p.c != 0u;
+        const float sv = has_sink ? y[row / p.b] : NEG_INF;
+        if (has_sink && sv > m) m = sv;
+        // every key unseen: softmax and its grad read 0 (the reference's continue); log-softmax walks on as the CPU does
+        const bool unseen = is_neg_inf(m);
+        float zs = 0.0;
+        if (!unseen) for (uint j = lane; j < a; j += 64u) zs += ex(x[base + j], m);
+        float z = reduce_sum(zs, lane);
+        if (has_sink && !unseen) z += ex(sv, m);
+        if (p.mode == 2u) {
+            for (uint j = lane; j < a; j += 64u) o[base + j] = unseen ? 0.0 : ex(x[base + j], m) / z;
+            return;
+        }
+        if (p.mode == 3u) {
+            float dl = 0.0;
+            if (!unseen) for (uint j = lane; j < a; j += 64u) dl += g[base + j] * (ex(x[base + j], m) / z);
+            const float dot = reduce_sum(dl, lane);
+            for (uint j = lane; j < a; j += 64u) {
+                const float yj = unseen ? 0.0 : ex(x[base + j], m) / z;
+                o[base + j] = yj * (g[base + j] - dot);
+            }
+            return;
+        }
+        if (p.mode == 4u) {
+            const float lz = m + log(z);
+            for (uint j = lane; j < a; j += 64u) o[base + j] = x[base + j] - lz;
+            return;
+        }
+        float gl = 0.0;
+        for (uint j = lane; j < a; j += 64u) gl += g[base + j];
+        const float gs = reduce_sum(gl, lane);
+        for (uint j = lane; j < a; j += 64u) o[base + j] = g[base + j] - ex(x[base + j], m) / z * gs;
+        return;
+    }
+    // modes 6-9: one thread an output element, every output a gather (no atomics)
+    const uint i = gl_GlobalInvocationID.x;
+    const uint a = p.a;
+    if (p.mode == 6u) {
+        if (i >= p.n) return;
+        o[i] = x[i * a + floatBitsToUint(y[i])];
+    } else if (p.mode == 7u) {
+        if (i >= p.n * a) return;
+        const uint t = i / a, v = i % a;
+        o[i] = v == floatBitsToUint(y[t]) ? g[t] : 0.0;
+    } else if (p.mode == 8u) {
+        if (i >= p.n * a) return;
+        const uint r = i / a, j = i % a;
+        o[i] = x[floatBitsToUint(y[r]) * a + j];
+    } else if (p.mode == 12u) {
+        if (i >= p.b * a) return;
+        const uint w = i / a, j = i % a;
+        float s = x[i];
+        const uint q1 = floatBitsToUint(y[w + 1u]);
+        for (uint q = floatBitsToUint(y[w]); q < q1; ++q) s += g[floatBitsToUint(y[p.b + 1u + q]) * a + j];
+        o[i] = s;
+    } else if (p.mode == 9u) {
+        if (i >= p.b * a) return;
+        const uint w = i / a, j = i % a;
+        float s = 0.0;
+        for (uint r = 0u; r < p.n; ++r) if (floatBitsToUint(y[r]) == w) s += g[r * a + j];
+        o[i] = s;
+    }
+}

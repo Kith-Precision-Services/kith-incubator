@@ -1,0 +1,55 @@
+#version 450
+#include "denorm.glsl"
+// The thin matmul (lora_well, nano/lora.rs): C[m, n] = sum_k A[m, k] op(B)(k, n) for a thin C (2 <= N <= 16 columns, rank 16)
+// and a long K (its widths, 1536..4608). mm.comp tiles C in 64 x 64, so at N = 16 one column of tiles walks all of K alone:
+// x . A^T at [T,1536]x[16,1536]^T 0.21 ms and dxa = g . B at [T,4608]x[4608,16] 0.84 ms on the discrete GPU at any T, against the
+// body's own qkv forward 0.31 ms at T 64 (devtape_lora_well_mm_microbench, microbenchmark).
+// A workgroup owns one row of C: 256 lanes, 16 columns x 16 slices of K. A lane sums its column over k = slice, slice + 16, ..
+// (four running sums a lane, k = slice + 16 j going to sum j mod 4, then (s0 + s1) + (s2 + s3)), then the 16 slices meet in a
+// tree (8, 4, 2, 1). K is split over gl_WorkGroupID.z into s ranges of whole 16-blocks (vk::devtape thin_splits: a short M
+// spreads over more workgroups, T 64 had 64 workgroups walk 4608 alone at 117 us), each range writing its own slab of C
+// ([s, m, n]; acc.comp mode 2 sums the slabs, z ascending; s = 1 writes C itself). The order is not mm.comp's, so this route is
+// held to the CPU at the matmul bar, never bit for bit; no Nano walk held bit for bit before it takes this route (skinny keeps
+// M <= 8).
+//   tb = 1 .. B is [n, k] (x . A^T) · tb = 0 .. B is [k, n] (g . B). A is [m, k], C [m, n], row-major.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform P { uint m; uint n; uint k; uint tb; uint s; } p;
+layout(binding = 0) readonly buffer BA { float A[]; };
+layout(binding = 1) readonly buffer BB { float B[]; };
+layout(binding = 2) writeonly buffer BC { float C[]; };
+
+shared float red[16][17];
+
+float bk(uint k, uint ni) {
+    return p.tb == 1u ? B[ni * p.k + k] : B[k * p.n + ni];
+}
+
+void main() {
+    const uint l = gl_LocalInvocationID.x;
+    const uint ni = l & 15u, ks = l >> 4;
+    const uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535u;
+    const uint z = gl_WorkGroupID.z;
+    const uint per = ((p.k + p.s - 1u) / p.s + 15u) / 16u * 16u;
+    const uint k0 = z * per, k1 = min(p.k, k0 + per);
+    float s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    if (row < p.m && ni < p.n) {
+        const uint ar = row * p.k;
+        uint k = k0 + ks;
+        for (; k + 48u < k1; k += 64u) {
+            s0 += A[ar + k] * bk(k, ni);
+            s1 += A[ar + k + 16u] * bk(k + 16u, ni);
+            s2 += A[ar + k + 32u] * bk(k + 32u, ni);
+            s3 += A[ar + k + 48u] * bk(k + 48u, ni);
+        }
+        if (k < k1) { s0 += A[ar + k] * bk(k, ni); k += 16u; }
+        if (k < k1) { s1 += A[ar + k] * bk(k, ni); k += 16u; }
+        if (k < k1) { s2 += A[ar + k] * bk(k, ni); }
+    }
+    red[ks][ni] = (s0 + s1) + (s2 + s3);
+    barrier();
+    for (uint h = 8u; h > 0u; h >>= 1) {
+        if (ks < h) red[ks][ni] += red[ks + h][ni];
+        barrier();
+    }
+    if (ks == 0u && row < p.m && ni < p.n) C[(z * p.m + row) * p.n + ni] = red[0][ni];
+}

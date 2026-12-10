@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  license-and-artifacts:
+    name: Apache-2.0 & Artifact Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Apache-2.0 metadata and zero binary weight artifacts
+        run: |
+          python3 - <<'EOF'
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          for req in ("LICENSE", "NOTICE", ".github/FUNDING.yml", "README.md", "Cargo.toml"):
+              assert (root / req).is_file(), f"missing required file: {req}"
+          cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
+          assert re.search(r'(?m)^\s*license\s*=\s*"Apache-2\.0"\s*$', cargo), "Cargo.toml must declare Apache-2.0"
+          funding = (root / ".github/FUNDING.yml").read_text(encoding="utf-8")
+          assert "github: [Kith-Precision-Services]" in funding
+          bad_ext = {".pyc", ".pyo", ".pt", ".pth", ".pkl", ".pickle", ".gguf", ".safetensors"}
+          bad = [str(p) for p in root.rglob("*") if ".git" not in p.parts and "target" not in p.parts
+                 and (p.name == "__pycache__" or p.suffix.lower() in bad_ext)]
+          assert not bad, f"forbidden artifacts present: {bad[:10]}"
+          print("APACHE_AND_ARTIFACT_GUARD_OK")
+          EOF
+
+  linux-cpu:
+    name: Linux Rust Build & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shaderc (glslc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y glslc || (
+            curl -fsSL https://storage.googleapis.com/shaderc/artifacts/prod/graphics_shader_compiler/shaderc/linux/continuous_gcc_release/454/20240624-114502/install.tgz | tar -xz -C /tmp
+            echo "/tmp/install/bin" >> "$GITHUB_PATH"
+          )
+          glslc --version
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build & test standalone (lib + bin)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --lib
+          cargo build --release --bin incubator
+
+  macos-metal:
+    name: macOS Apple Silicon Build & Tests
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shaderc (glslc)
+        run: brew install shaderc
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build & test standalone (Metal + CPU)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --lib
+          cargo build --release --bin incubator

@@ -1,0 +1,33 @@
+#version 450
+// f32 -> bf16 for E3's L4 (the frozen body's bf16 cooperative matmuls): round to nearest even, as torch's .to(torch.bfloat16)
+// rounds (a NaN stays a quiet NaN), two halves packed in a word (the low half first, as a little-endian u16 array reads).
+//   mode 0  dst[i] = bf16(src[i])                     n elements (a row-major [R, C] read as is)
+//   mode 1  dst[c * R + r] = bf16(src[r * C + c])     the transpose: [R, C] -> [C, R]
+// One thread a packed word (two outputs); n = R * C; an odd n's last word carries a zero high half.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform P { uint mode; uint r; uint c; } p;
+layout(binding = 0) readonly buffer S { float src[]; };
+layout(binding = 1) writeonly buffer D { uint dst[]; };
+
+uint bf16(float x) {
+    const uint b = floatBitsToUint(x);
+    if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u) return (b >> 16) | 0x0040u;  // NaN, quiet
+    return (b + 0x7fffu + ((b >> 16) & 1u)) >> 16;
+}
+
+float at(uint o) {
+    // the o-th output's source
+    if (p.mode == 0u) return src[o];
+    const uint c = o / p.r, r = o % p.r;  // output [C, R]: o = c * R + r
+    return src[r * p.c + c];
+}
+
+void main() {
+    const uint w = gl_GlobalInvocationID.x + gl_GlobalInvocationID.y * 65535u * 64u;
+    const uint n = p.r * p.c;
+    const uint o = 2u * w;
+    if (o >= n) return;
+    const uint lo = bf16(at(o));
+    const uint hi = o + 1u < n ? bf16(at(o + 1u)) : 0u;
+    dst[w] = lo | (hi << 16);
+}

@@ -1,0 +1,166 @@
+#version 450
+#include "denorm.glsl"
+// E3's L3, Nano's form: causal attention by tiles (core::Op::Attention, no sink, no bias, every head its own keys), so its long
+// briefs never hold [H, T, T]. q, k, v, o are [H, T, D] row-major, D <= MAXD. A workgroup owns 64 query rows of one head
+// (gl_WorkGroupID.x the block, .y the head); keys come in tiles of 64 up to the block's last row (the causal skip). The scores
+// are a 64 x 64 matmul over the head (attn_tile_common.glsl: 4 x 4 a lane), then each row's online softmax (its running max m
+// shared by its 16 lanes, each lane's own partial sum relative to m, joined once at the end), the probabilities into shared
+// [key][row] and the output update o += p v over the tile's keys in chunks of 16 rows of v.
+//   mode 0  FWD     o = softmax(causal(q k^T * scale)) v
+//           and the row's lse into st[2 (h T + i)], so the backward needs no forward again (vk::devtape's attention cache)
+//   mode 1  STATS   the backward's row stats, the forward recomputed: st[2 (h T + i)] = m + ln sum (the row's lse),
+//                   st[2 (h T + i) + 1] = sum_d dO[i, d] o[i, d], d ascending (delta); o is not written
+//   mode 4  DELTA   delta alone from the forward's own o (read): st[2 (h T + i) + 1] as STATS sums it, one lane a row
+//   mode 5  DELTA16 DELTA on dO and o rounded to bf16 (to nearest, even); the coopmat route reads attn_cm.comp's own DELTA16
+//                   (its conversion is the one its matrices are loaded with), this one is kept for a read beside it
+// Every valid row sees its own key 0 in the first tile, so m is finite after it; a row past T writes nothing.
+// Bindings: 0 q · 1 k · 2 v · 3 dO (STATS, DELTA) · 4 o (FWD writes, DELTA reads) · 5 st.
+#include "attn_tile_common.glsl"
+layout(binding = 0) readonly buffer BQ { float q[]; };
+layout(binding = 1) readonly buffer BK { float k[]; };
+layout(binding = 2) readonly buffer BV { float v[]; };
+layout(binding = 3) readonly buffer BG { float dO[]; };
+layout(binding = 4) buffer BO { float o[]; };
+layout(binding = 5) writeonly buffer BS { float st[]; };
+
+shared float qc[DC * BR];
+shared float kc[DC * BR];
+shared vec4 vr[RC * LD4];
+shared float ps[BR * (BR + 1u)];   // [key][row] (STATS: the output's rows, 32 at a time, [32][D])
+
+// f32 to the nearest bf16 (ties to even), back in f32: the rounding GL_EXT_bfloat16's conversion makes
+float bf16_rne(float x) {
+    const uint u = floatBitsToUint(x);
+    if ((u & 0x7f800000u) == 0x7f800000u) return x;   // inf and NaN pass
+    return uintBitsToFloat((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+}
+
+void main() {
+    const uint l = gl_LocalInvocationID.x;
+    const uint lr = l >> 4, lc = l & 15u;
+    const uint h = gl_WorkGroupID.y;
+    const uint q0 = gl_WorkGroupID.x * BR;
+    const uint base = h * p.T * p.D;
+    if (p.mode == 4u || p.mode == 5u) {
+        const uint qi = q0 + l;
+        if (l < BR && qi < p.T) {
+            float delta = 0.0;
+            for (uint d = 0u; d < p.D; ++d) {
+                float a = dO[base + qi * p.D + d], b = o[base + qi * p.D + d];
+                if (p.mode == 5u) {
+                    a = bf16_rne(a);
+                    b = bf16_rne(b);
+                }
+                delta = fma(a, b, delta);
+            }
+            st[2u * (h * p.T + qi) + 1u] = delta;
+        }
+        return;
+    }
+    const uint nd4 = d4n();
+    const bool c0 = lc < nd4, c1 = lc + 16u < nd4;
+    vec4 acc[4][2];
+    float m[4], sum[4];
+    for (uint a = 0u; a < 4u; ++a) {
+        acc[a][0] = vec4(0.0);
+        acc[a][1] = vec4(0.0);
+        m[a] = NEG;
+        sum[a] = 0.0;
+    }
+    const uint last = min(q0 + BR, p.T) - 1u;   // the block's last row: no key past it is seen
+    for (uint k0 = 0u; k0 <= last; k0 += BR) {
+        float s[4][4];
+        for (uint a = 0u; a < 4u; ++a) for (uint b = 0u; b < 4u; ++b) s[a][b] = 0.0;
+        for (uint d0 = 0u; d0 < p.D; d0 += DC) {
+            barrier();
+            LOAD_CHUNK(qc, q, q0, d0, base)
+            LOAD_CHUNK(kc, k, k0, d0, base)
+            barrier();
+            for (uint dd = 0u; dd < DC; ++dd) {
+                float qa[4], kb[4];
+                for (uint a = 0u; a < 4u; ++a) qa[a] = qc[dd * BR + lr + 16u * a];
+                for (uint b = 0u; b < 4u; ++b) kb[b] = kc[dd * BR + lc + 16u * b];
+                for (uint a = 0u; a < 4u; ++a) for (uint b = 0u; b < 4u; ++b) s[a][b] = fma(qa[a], kb[b], s[a][b]);
+            }
+        }
+        // the row's softmax update; the probabilities into ps (the last tile's update is done: every lane passed the chunk barriers)
+        for (uint a = 0u; a < 4u; ++a) {
+            const uint qi = q0 + lr + 16u * a;
+            float mx = NEG;
+            for (uint b = 0u; b < 4u; ++b) {
+                const uint kj = k0 + lc + 16u * b;
+                s[a][b] = (qi < p.T && kj <= qi) ? s[a][b] * p.scale : NEG;
+                mx = max(mx, s[a][b]);
+            }
+            const float mt = max(m[a], row_max16(mx));
+            const float alpha = (m[a] == NEG) ? 0.0 : exp(m[a] - mt);
+            float part = sum[a] * alpha;
+            for (uint b = 0u; b < 4u; ++b) {
+                const float pj = (s[a][b] == NEG) ? 0.0 : exp(s[a][b] - mt);
+                ps[(lc + 16u * b) * (BR + 1u) + lr + 16u * a] = pj;
+                part += pj;
+            }
+            sum[a] = part;
+            acc[a][0] *= alpha;
+            acc[a][1] *= alpha;
+            m[a] = mt;
+        }
+        const uint nk = min(BR, last + 1u - k0);   // keys past the block's last row are 0 for every row
+        for (uint kc0 = 0u; kc0 < nk; kc0 += RC) {
+            barrier();
+            LOAD_RC(vr, v, k0 + kc0, base)
+            barrier();
+            const uint n = min(RC, nk - kc0);
+            for (uint j = 0u; j < n; ++j) {
+                const vec4 v0 = vr[j * LD4 + lc], v1 = vr[j * LD4 + lc + 16u];
+                for (uint a = 0u; a < 4u; ++a) {
+                    const float pa = ps[(kc0 + j) * (BR + 1u) + lr + 16u * a];
+                    if (c0) acc[a][0] = fma(vec4(pa), v0, acc[a][0]);
+                    if (c1) acc[a][1] = fma(vec4(pa), v1, acc[a][1]);
+                }
+            }
+        }
+        barrier();   // ps is read; the next tile writes it
+    }
+    float tot[4];
+    for (uint a = 0u; a < 4u; ++a) {
+        tot[a] = row_sum16(sum[a]);
+        acc[a][0] /= tot[a];
+        acc[a][1] /= tot[a];
+    }
+    if (p.mode == 0u) {
+        for (uint a = 0u; a < 4u; ++a) {
+            const uint qi = q0 + lr + 16u * a;
+            if (qi >= p.T) continue;
+            if (lc == 0u) st[2u * (h * p.T + qi)] = m[a] + log(tot[a]);
+            if (c0) STORE4(o, base + qi * p.D, lc, acc[a][0])
+            if (c1) STORE4(o, base + qi * p.D, lc + 16u, acc[a][1])
+        }
+        return;
+    }
+    // STATS: the lse by the row's lane lc 0; delta by one lane a row over d ascending, the output's rows through ps 32 at a time
+    for (uint a = 0u; a < 4u; ++a) {
+        const uint qi = q0 + lr + 16u * a;
+        if (lc == 0u && qi < p.T) st[2u * (h * p.T + qi)] = m[a] + log(tot[a]);
+    }
+    for (uint half_ = 0u; half_ < 2u; ++half_) {
+        barrier();
+        for (uint a = 2u * half_; a < 2u * half_ + 2u; ++a) {
+            const uint r = lr + 16u * (a - 2u * half_);   // 0 .. 31
+            for (uint k_ = 0u; k_ < 4u; ++k_) {
+                if (4u * lc + k_ < p.D) ps[r * MAXD + 4u * lc + k_] = acc[a][0][k_];
+                if (4u * (lc + 16u) + k_ < p.D) ps[r * MAXD + 4u * (lc + 16u) + k_] = acc[a][1][k_];
+            }
+        }
+        barrier();
+        if (l < 32u) {
+            const uint r = (l & 15u) + 32u * half_ + 16u * (l >> 4);   // the block's row: lr + 16 a, a = 2 half + (l >> 4)
+            const uint qi = q0 + r;
+            if (qi < p.T) {
+                float delta = 0.0;
+                for (uint d = 0u; d < p.D; ++d) delta = fma(dO[base + qi * p.D + d], ps[l * MAXD + d], delta);
+                st[2u * (h * p.T + qi) + 1u] = delta;
+            }
+        }
+    }
+}

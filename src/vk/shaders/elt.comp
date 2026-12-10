@@ -1,0 +1,145 @@
+#version 450
+#include "denorm.glsl"
+#include "tanh.glsl"
+// The device tape's elementwise and broadcast ops (vk/devtape.rs's KernelMap routes to them), forward and backward, f32. Each mode
+// mirrors incubator/src/cpu/kernels.rs (forward / backward) exactly; vk::devtape's tests hold every mode to it.
+// Bindings: 0 x (in0) · 1 y (in1; for PERMUTE the spec words, read with floatBitsToUint) · 2 g (the output's grad) · 3 o (out).
+// Push: mode n a b c d e f (u32) · s t (f32). One thread an output element (64 a workgroup, groups ceil(outputs / 64)).
+//   0  COPY            o[i] = x[i]                                        n outputs
+//   1  ADD             o[i] = x[i] + y[i % a]                             n outputs, a = numel(y) (y's shape a suffix of x's)
+//   2  MUL             o[i] = x[i] * y[i % a]
+//   3  MUL_BACK_A      o[i] = g[i] * y[i % a]                             (Mul's da)
+//   4  REDUCE          o[j] = sum over i = j, j + a, j + 2a, ... < n of (b == 1 ? g[i] * x[i] : g[i]), summed in that order
+//                      a outputs (Add's db: b 0; Mul's db: b 1)
+//   5  SCALE           o[i] = x[i] * s
+//   6  SILU            o[i] = x[i] * sig(x[i])                            sig(v) = 1 / (1 + exp(-v))
+//   7  SILU_BACK       o[i] = g[i] * s_i * (1 + x[i] * (1 - s_i)), s_i = sig(x[i])
+//   8  SIGMOID         o[i] = sig(x[i])
+//   9  SIGMOID_BACK    o[i] = g[i] * s_i * (1 - s_i)
+//  10  MASK            o[i] = visible(i) ? x[i] : -inf                    a = tq, b = tk, c = kind (0 causal, 1 sliding), d = offset,
+//                      e = window; i_q = (i / tk) % tq, j = i % tk; causal: j <= i_q + offset; sliding: q = i_q + offset,
+//                      j <= q && q - j < window (core::op MaskKind::visible)
+//  11  MASK_BACK       o[i] = visible(i) ? g[i] : 0
+//  12  PERMUTE         o = x with axes reordered (core::op Permute: out.shape[k] = x.shape[perm[k]]), rank r <= 4; y holds the
+//                      words [r, shape0..shape3 (x's), perm0..perm3] (unused tail 0/1); n outputs
+//  13  SOFTCAP         o[i] = s * tanh(x[i] / s)                          s = cap (tanh.glsl's tanh_s: its digits kept near 0)
+//  14  SOFTCAP_BACK    o[i] = g[i] * (1 - t^2), t = tanh(x[i] / s)          (cpu::kernels::softcap_slope)
+//  15  CLAMP_SWIGLU    o[i] = gc * sig(alpha * gc) * (uc + 1), gc = min(x[i], s), uc = clamp(y[i], -t, t), alpha = bits(a)
+//  16  CLAMP_SWIGLU_DG d_gate of mode 15
+//  17  CLAMP_SWIGLU_DU d_up of mode 15
+//  18  ROPE_TABLE_FWD  x [T, H, D], y = cos_sin [T, D] (a = D, b = H): neox halves rotation
+//  19  ROPE_TABLE_BWD  inverse rotation on x (= grad_out) [T, H, D] with y = cos_sin [T, D] (a = D, b = H)
+// A thread past n (or a for REDUCE) returns. Every other mode writes nothing.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform P { uint mode; uint n; uint a; uint b; uint c; uint d; uint e; uint f; float s; float t; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer Y { float y[]; };
+layout(binding = 2) readonly buffer G { float g[]; };
+layout(binding = 3) writeonly buffer O { float o[]; };
+float sig(float v) { return 1.0 / (1.0 + exp(-v)); }
+// MaskKind::visible: i_q = (i / tk) % tq, j = i % tk
+bool visible(uint i) {
+    const uint iq = (i / p.b) % p.a;
+    const uint j = i % p.b;
+    const uint q = iq + p.d;
+    if (p.c == 0u) return j <= q;
+    return j <= q && q - j < p.e;
+}
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint m = p.mode;
+    if (m == 4u) {
+        // REDUCE: one thread an output j, summed in index order as the CPU adds
+        if (i >= p.a) return;
+        float acc = 0.0;
+        for (uint k = i; k < p.n; k += p.a) acc += p.b == 1u ? g[k] * x[k] : g[k];
+        o[i] = acc;
+        return;
+    }
+    if (i >= p.n) return;
+    if (m == 0u) {
+        o[i] = x[i];
+    } else if (m == 1u) {
+        o[i] = x[i] + y[i % p.a];
+    } else if (m == 2u) {
+        o[i] = x[i] * y[i % p.a];
+    } else if (m == 3u) {
+        o[i] = g[i] * y[i % p.a];
+    } else if (m == 5u) {
+        o[i] = x[i] * p.s;
+    } else if (m == 6u) {
+        const float v = x[i];
+        o[i] = v * sig(v);
+    } else if (m == 7u) {
+        const float v = x[i];
+        const float si = sig(v);
+        o[i] = g[i] * si * (1.0 + v * (1.0 - si));
+    } else if (m == 8u) {
+        o[i] = sig(x[i]);
+    } else if (m == 9u) {
+        const float si = sig(x[i]);
+        o[i] = g[i] * si * (1.0 - si);
+    } else if (m == 10u) {
+        o[i] = visible(i) ? x[i] : uintBitsToFloat(0xff800000u);
+    } else if (m == 11u) {
+        o[i] = visible(i) ? g[i] : 0.0;
+    } else if (m == 13u) {
+        o[i] = p.s * tanh_s(x[i] / p.s);
+    } else if (m == 14u) {
+        const float tv = tanh_s(x[i] / p.s);
+        o[i] = g[i] * (1.0 - tv * tv);
+    } else if (m == 15u) {
+        const float gv = min(x[i], p.s);
+        const float uv = clamp(y[i], -p.t, p.t);
+        const float al = uintBitsToFloat(p.a);
+        o[i] = gv * sig(al * gv) * (uv + 1.0);
+    } else if (m == 16u) {
+        if (x[i] > p.s) {
+            o[i] = 0.0;
+        } else {
+            const float gv = x[i];
+            const float uv = clamp(y[i], -p.t, p.t);
+            const float al = uintBitsToFloat(p.a);
+            const float si = sig(al * gv);
+            o[i] = g[i] * si * (1.0 + al * gv * (1.0 - si)) * (uv + 1.0);
+        }
+    } else if (m == 17u) {
+        if (y[i] < -p.t || y[i] > p.t) {
+            o[i] = 0.0;
+        } else {
+            const float gv = min(x[i], p.s);
+            const float al = uintBitsToFloat(p.a);
+            o[i] = g[i] * gv * sig(al * gv);
+        }
+    } else if (m == 18u || m == 19u) {
+        const uint d = p.a, hd = d >> 1u, h_dim = p.b;
+        const uint t_idx = i / (h_dim * d);
+        const uint col = i % d;
+        const uint base = i - col;
+        const uint j = col < hd ? col : (col - hd);
+        const float cv = y[t_idx * d + j];
+        const float sv = (m == 18u ? 1.0 : -1.0) * y[t_idx * d + hd + j];
+        const float x1 = x[base + j], x2 = x[base + hd + j];
+        o[i] = col < hd ? (x1 * cv - x2 * sv) : (x2 * cv + x1 * sv);
+    } else if (m == 12u) {
+        // PERMUTE: o's index walked over out.shape[k] = shape[perm[k]], read from x at sum idx[k] * stride[perm[k]];
+        // the unused tail (shape 1, perm k) adds nothing
+        uint shape[4];
+        uint perm[4];
+        for (uint k = 0u; k < 4u; ++k) {
+            shape[k] = floatBitsToUint(y[1u + k]);
+            perm[k] = floatBitsToUint(y[5u + k]);
+        }
+        uint stride[4];
+        stride[3] = 1u;
+        for (int k = 2; k >= 0; --k) stride[k] = stride[k + 1] * shape[k + 1];
+        uint rem = i;
+        uint src = 0u;
+        for (int k = 3; k >= 0; --k) {
+            const uint ext = shape[perm[k]];
+            src += (rem % ext) * stride[perm[k]];
+            rem /= ext;
+        }
+        o[i] = x[src];
+    }
+}

@@ -1,0 +1,18 @@
+Incubator (Pure Rust + Vulkan/Metal/CPU Trainer)
+Copyright 2026 Kith Precision Services
+
+This product is licensed under the Apache License, Version 2.0 (the "License").
+You may obtain a copy of the License in the root LICENSE file or at
+http://www.apache.org/licenses/LICENSE-2.0.
+
+All Rust sources, GLSL compute shaders, and Metal compute shaders in this
+repository are clean-room works authored by Kith Precision Services under the
+Apache License, Version 2.0. No third-party shader closures or external C/C++
+inference engines are vendored in this repository.
+
+Runtime & Ecosystem Notes:
+- At runtime on Vulkan targets, this software dynamically loads the system
+  Vulkan loader (`libvulkan`) via `ash`.
+- At runtime on macOS targets, this software calls the system Metal framework.
+- Standard Cargo crate dependencies declared in `Cargo.toml` retain their
+  respective permissive licenses (Apache-2.0 / dual-licensed Rust ecosystem).

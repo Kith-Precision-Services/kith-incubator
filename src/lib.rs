@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Incubator: standalone Rust Vulkan (ash) + Apple Metal + CPU autograd, LoRA, and training engine.
+//!
+//! Throughout these docs and messages, "it" is the model being trained: its body, heads, tokens and experts.
+
+pub mod core;
+pub mod cpu;
+pub mod gpt_oss;
+pub mod keep;
+pub mod lift;
+pub mod loop_ctrl;
+pub mod loop_moe;
+pub mod lora;
+pub mod loss;
+#[cfg(target_os = "macos")]
+pub mod metal;
+pub mod nano;
+pub mod round;
+pub mod slide;
+pub mod vk;
+
+/// Git commit embedded at build time (or "unknown" outside a git checkout).
+pub const GIT_SHA: &str = env!("INCUBATOR_GIT_SHA");
+
+/// Version string printed by `incubator --version`.
+pub const VERSION_LINE: &str = concat!(env!("CARGO_PKG_VERSION"), " (git ", env!("INCUBATOR_GIT_SHA"), ")");

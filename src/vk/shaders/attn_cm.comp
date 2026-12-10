@@ -1,0 +1,114 @@
+#version 450
+#include "denorm.glsl"
+// E3's L3 on L4, the forward (core::Op::Attention, Nano's form: causal, no sink, no bias): q k^T and p v on bf16 cooperative
+// matrices, the softmax in f32 (attn_cm_common.glsl). Two passes over the keys up to the block's last row, so the output is never
+// rescaled: the first keeps each row's running max and sum (f32), the second writes p = exp(s scale - lse) (bf16) and sums p v on
+// the matrices. Writes o and each row's lse (st[2 (h T + i)], as attn_tile.comp's FWD: the backward's DELTA reads the two).
+// mode 5 DELTA16: st[2 (h T + i) + 1] = sum_d bf16(dO[i, d]) bf16(o[i, d]), d ascending, the bf16 made by this shader's own
+// conversion (the one LOAD_BF makes for the backward's dp = dO v^T), so a one-key row's dp - delta is one sum order's difference.
+// Bindings: 0 q · 1 k · 2 v · 3 dO (DELTA16) · 4 o (written; DELTA16 reads it) · 5 st.
+#include "attn_cm_common.glsl"
+layout(binding = 0) readonly buffer BQ { float q[]; };
+layout(binding = 1) readonly buffer BK { float k[]; };
+layout(binding = 2) readonly buffer BV { float v[]; };
+layout(binding = 3) readonly buffer BG { float dO[]; };
+layout(binding = 4) buffer BO { float o[]; };
+layout(binding = 5) writeonly buffer BS { float st[]; };
+
+shared bfloat16_t qp[BR * LDB];   // q's block, then each subgroup's probabilities [16][LDP] in its strip
+shared bfloat16_t ks[BT * LDB];
+shared bfloat16_t vs[BT * LDB];
+shared float sf[BR * LDF];
+
+void main() {
+    const uint g = gl_SubgroupID, sl = gl_SubgroupInvocationID;
+    const uint lpr = gl_SubgroupSize / 16u, kpl = BT / lpr;
+    const uint r = sl / lpr, seg = sl % lpr;
+    const uint h = gl_WorkGroupID.y;
+    const uint q0 = gl_WorkGroupID.x * BR;
+    const uint base = h * p.T * p.D;
+    const uint nk = nk16();
+    const uint qi = q0 + 16u * g + r;   // the lane's row
+    if (p.mode == 5u) {
+        const uint l = gl_LocalInvocationID.x, i = q0 + l;
+        if (l < BR && i < p.T) {
+            float delta = 0.0;
+            for (uint d = 0u; d < p.D; ++d) delta = fma(float(bfloat16_t(dO[base + i * p.D + d])), float(bfloat16_t(o[base + i * p.D + d])), delta);
+            st[2u * (h * p.T + i) + 1u] = delta;
+        }
+        return;
+    }
+    LOAD_BF(qp, q, q0, base, BR)
+    barrier();
+    CM_A qa[MAXD / 16u];
+    for (uint j = 0u; j < nk; ++j) coopMatLoad(qa[j], qp, (16u * g) * LDB + 16u * j, LDB, gl_CooperativeMatrixLayoutRowMajor);
+    const uint last = min(q0 + BR, p.T) - 1u;
+    float m = NEG, sum = 0.0, lse = 0.0;
+    for (uint pass_ = 0u; pass_ < 2u; ++pass_) {
+        CM_C oc[MAXD / 16u];
+        for (uint j = 0u; j < nk; ++j) oc[j] = CM_C(0.0);
+        for (uint k0 = 0u; k0 <= last; k0 += BT) {
+            barrier();
+            LOAD_BF(ks, k, k0, base, BT)
+            if (pass_ == 1u) LOAD_BF(vs, v, k0, base, BT)
+            barrier();
+            CM_C sc[2];
+            for (uint c = 0u; c < 2u; ++c) {
+                sc[c] = CM_C(0.0);
+                for (uint j = 0u; j < nk; ++j) {
+                    CM_B kb;
+                    coopMatLoad(kb, ks, (16u * c) * LDB + 16u * j, LDB, gl_CooperativeMatrixLayoutColumnMajor);
+                    sc[c] = coopMatMulAdd(qa[j], kb, sc[c]);
+                }
+                coopMatStore(sc[c], sf, (16u * g) * LDF + 16u * c, LDF, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            strip_barrier();
+            if (pass_ == 0u) {
+                float mx = NEG;
+                for (uint kk = 0u; kk < kpl; ++kk) {
+                    const uint kj = k0 + seg * kpl + kk;
+                    const float s = (qi < p.T && kj <= qi) ? sf[(16u * g + r) * LDF + seg * kpl + kk] * p.scale : NEG;
+                    mx = max(mx, s);
+                }
+                const float mt = max(m, row_max(mx, lpr));
+                float part = (m == NEG) ? 0.0 : sum * exp(m - mt);
+                for (uint kk = 0u; kk < kpl; ++kk) {
+                    const uint kj = k0 + seg * kpl + kk;
+                    if (qi < p.T && kj <= qi) part += exp(sf[(16u * g + r) * LDF + seg * kpl + kk] * p.scale - mt);
+                }
+                sum = part;   // the lane's partial, relative to the row's running max
+                m = mt;
+            } else {
+                for (uint kk = 0u; kk < kpl; ++kk) {
+                    const uint kj = k0 + seg * kpl + kk;
+                    const float pv = (qi < p.T && kj <= qi) ? exp(sf[(16u * g + r) * LDF + seg * kpl + kk] * p.scale - lse) : 0.0;
+                    qp[(16u * g + r) * LDP + seg * kpl + kk] = bfloat16_t(pv);
+                }
+                strip_barrier();
+                for (uint c = 0u; c < 2u; ++c) {
+                    CM_A pa;
+                    coopMatLoad(pa, qp, (16u * g) * LDP + 16u * c, LDP, gl_CooperativeMatrixLayoutRowMajor);
+                    for (uint j = 0u; j < nk; ++j) {
+                        CM_B vb;
+                        coopMatLoad(vb, vs, (16u * c) * LDB + 16u * j, LDB, gl_CooperativeMatrixLayoutRowMajor);
+                        oc[j] = coopMatMulAdd(pa, vb, oc[j]);
+                    }
+                }
+                strip_barrier();
+            }
+        }
+        if (pass_ == 0u) {
+            // the row's sum: its lanes' partials are each relative to the same max (m is the row's after every reduce)
+            lse = m + log(row_sum(sum, lpr));
+            if (seg == 0u && qi < p.T) st[2u * (h * p.T + qi)] = lse;
+            barrier();   // qp's q block is read into qa by every subgroup before any writes its probabilities
+        } else {
+            for (uint j0 = 0u; j0 < nk; j0 += 2u) {
+                CM_C two[2];
+                two[0] = oc[j0];
+                two[1] = (j0 + 1u < nk) ? oc[j0 + 1u] : CM_C(0.0);
+                STORE_CM(o, two, 2u, 16u * j0, q0, base)
+            }
+        }
+    }
+}

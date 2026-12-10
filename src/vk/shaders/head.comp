@@ -1,0 +1,229 @@
+#version 450
+#include "denorm.glsl"
+#include "tanh.glsl"
+// Its lean head on the device (core::Op::LeanHead; L2, architecture spec T4): lp[t] = log_softmax(cap tanh(h[t] . W^T / cap))[tgt[t]]
+// without [T, V] ever written. f32 throughout; read against cpu::kernels' lean head (f64 accumulate) by vk::devtape's tests.
+//   z = cap * tanh(a / cap), a = h . W^T (cap 0: no softcap, z = a). With m a row's max and so = sum over v != t of exp(z_v - m),
+//   nll = lse - z_t = softplus(ln so + m - z_t): the target never adds e^0 to e^-margin, so a confident token keeps its digits in
+//   f32 (T4b), where the plain lse - z_t is the f64 CPU's form.
+// Bindings: 0 h [T, D] · 1 W [V, D] · 2 tgt (u32 words) · 3 g [T] (the backward's seed) · 4 aux (zt[T] · lse[T] · part[T, S, 2])
+//           · 5 out · 6 scratch [64, V] (the backward's chunk).
+// Push: mode T V D S c0 pad pad (u32) · cap (f32, 0 = none) · pad.
+//   0 PART    a workgroup a (64 positions, a span of SPAN vocab): each 64 x 64 logit tile by a 16 x 16 lane GEMM (K = D in
+//             slabs of 16, as mm.comp), softcapped, folded online into each row's (m, so) without the target; the lane holding
+//             the target's column writes zt. part[t, span] = (m, so). groups [S, ceil(T / 64), 1], S = ceil(V / SPAN)
+//   1 COMB    a thread a position (256 a workgroup): the spans combined -> out = lp[t] = -nll, aux lse[t] = z_t + nll.
+//             groups [ceil(T / 256), 1, 1]
+//   2 DA      the chunk at c0 (64 positions): scratch[i, v] = g[t] (1[v == tgt] - exp(z - lse[t])) (1 - tanh^2) for t = c0 + i
+//             (0 past T). groups [ceil(V / 64), 1, 1]
+//   3 DH      out[c0 + i, d] = sum over v of scratch[i, v] W[v, d] (rows past T unwritten). groups [ceil(D / 64), 1, 1]
+//   4 DW      out[v, d] (+)= sum over i of scratch[i, v] h[c0 + i, d] (i past T reads 0); the first chunk (p0 = 1) writes, each
+//             later one adds, so the chunks sum in c0's order. groups [ceil(D / 64), ceil(V / 64), 1]
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(push_constant) uniform P { uint mode; uint T; uint V; uint D; uint S; uint c0; uint p0; uint p1; float cap; float p2; } p;
+layout(binding = 0) readonly buffer H { float h[]; };
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) readonly buffer Tg { uint tg[]; };
+layout(binding = 3) readonly buffer G { float g[]; };
+layout(binding = 4) buffer Aux { float aux[]; };
+layout(binding = 5) buffer O { float o[]; };
+layout(binding = 6) buffer Sc { float sc[]; };
+
+#define SPAN 1024u
+#define NEG_INF uintBitsToFloat(0xff800000u)
+bool is_neg_inf(float v) { return floatBitsToUint(v) == 0xff800000u; }
+
+shared float As[16][65];
+shared float Bs[16][65];
+shared float rm[64][17];
+shared float rs[64][17];
+
+float acc[4][4];
+
+// the softcap and its tanh (tanh.glsl's tanh_s: a small logit keeps its digits, as cpu::kernels' tanh does)
+float capped(float a, out float tv) {
+    if (p.cap == 0.0) { tv = 0.0; return a; }
+    tv = tanh_s(a / p.cap);
+    return p.cap * tv;
+}
+
+// log(1 + u) for u >= 0, its small end by the series (f32's 1 + u loses u below its ulp)
+float log1p_(float u) { return u < 1e-3 ? u * (1.0 - u * (0.5 - u / 3.0)) : log(1.0 + u); }
+
+// softplus(x) = log(1 + e^x), stable both ways
+float softplus(float x) { return x > 0.0 ? x + log1p_(exp(-x)) : log1p_(exp(x)); }
+
+// acc = h[r0 .. r0 + 64) . W[v0 .. v0 + 64)^T, each lane its 4 x 4 (rows ty + 16 i, cols tx + 16 j)
+void gemm_hw(uint r0, uint v0) {
+    const uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y, lid = ty * 16u + tx;
+    for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+    for (uint k0 = 0u; k0 < p.D; k0 += 16u) {
+        for (uint r = 0u; r < 4u; ++r) {
+            const uint e = lid + 256u * r, row = e / 16u, kk = e % 16u, k = k0 + kk;
+            const uint t = r0 + row, v = v0 + row;
+            As[kk][row] = (t < p.T && k < p.D) ? h[t * p.D + k] : 0.0;
+            Bs[kk][row] = (v < p.V && k < p.D) ? w[v * p.D + k] : 0.0;
+        }
+        barrier();
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            float a4[4], b4[4];
+            for (uint i = 0u; i < 4u; ++i) a4[i] = As[kk][ty + 16u * i];
+            for (uint j = 0u; j < 4u; ++j) b4[j] = Bs[kk][tx + 16u * j];
+            for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] += a4[i] * b4[j];
+        }
+        barrier();
+    }
+}
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y, lid = ty * 16u + tx;
+    if (p.mode == 0u) {
+        const uint r0 = gl_WorkGroupID.y * 64u, span = gl_WorkGroupID.x, vs = span * SPAN;
+        float M[4], Sm[4];
+        uint tgt[4];
+        for (uint i = 0u; i < 4u; ++i) {
+            M[i] = NEG_INF;
+            Sm[i] = 0.0;
+            const uint t = r0 + ty + 16u * i;
+            tgt[i] = t < p.T ? tg[t] : 0xffffffffu;
+        }
+        for (uint v0 = vs; v0 < min(vs + SPAN, p.V); v0 += 64u) {
+            gemm_hw(r0, v0);
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint t = r0 + ty + 16u * i;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint v = v0 + tx + 16u * j;
+                    if (t >= p.T || v >= p.V) continue;
+                    float tv;
+                    const float z = capped(acc[i][j], tv);
+                    if (v == tgt[i]) { aux[t] = z; continue; }
+                    if (is_neg_inf(M[i])) { M[i] = z; Sm[i] = 1.0; }
+                    else if (z > M[i]) { Sm[i] = Sm[i] * exp(M[i] - z) + 1.0; M[i] = z; }
+                    else Sm[i] += exp(z - M[i]);
+                }
+            }
+        }
+        // the 16 lanes of a row folded into one (m, so) a row, in tx's order
+        for (uint i = 0u; i < 4u; ++i) { rm[ty + 16u * i][tx] = M[i]; rs[ty + 16u * i][tx] = Sm[i]; }
+        barrier();
+        if (lid < 64u) {
+            const uint row = lid, t = r0 + row;
+            float m = NEG_INF, s = 0.0;
+            for (uint l = 0u; l < 16u; ++l) {
+                const float ml = rm[row][l], sl = rs[row][l];
+                if (sl == 0.0) continue;
+                if (is_neg_inf(m)) { m = ml; s = sl; }
+                else if (ml > m) { s = s * exp(m - ml) + sl; m = ml; }
+                else s += sl * exp(ml - m);
+            }
+            if (t < p.T) {
+                const uint at = 2u * p.T + (t * p.S + span) * 2u;
+                aux[at] = m;
+                aux[at + 1u] = s;
+            }
+        }
+        return;
+    }
+    if (p.mode == 1u) {
+        const uint tt = gl_WorkGroupID.x * 256u + lid;
+        if (tt >= p.T) return;
+        float m = NEG_INF, s = 0.0;
+        for (uint sp = 0u; sp < p.S; ++sp) {
+            const uint at = 2u * p.T + (tt * p.S + sp) * 2u;
+            const float ml = aux[at], sl = aux[at + 1u];
+            if (sl == 0.0) continue;
+            if (is_neg_inf(m)) { m = ml; s = sl; }
+            else if (ml > m) { s = s * exp(m - ml) + sl; m = ml; }
+            else s += sl * exp(ml - m);
+        }
+        const float zt = aux[tt];
+        // a vocabulary of the target alone: nll 0
+        const float nll = s == 0.0 ? 0.0 : softplus(log(s) + m - zt);
+        o[tt] = -nll;
+        aux[p.T + tt] = zt + nll;
+        return;
+    }
+    if (p.mode == 2u) {
+        const uint v0 = gl_WorkGroupID.x * 64u;
+        gemm_hw(p.c0, v0);
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint row = ty + 16u * i, t = p.c0 + row;
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint v = v0 + tx + 16u * j;
+                if (v >= p.V) continue;
+                float d = 0.0;
+                if (t < p.T) {
+                    float tv;
+                    const float z = capped(acc[i][j], tv);
+                    const float pr = exp(z - aux[p.T + t]);
+                    d = g[t] * ((v == tg[t] ? 1.0 : 0.0) - pr);
+                    if (p.cap != 0.0) d *= 1.0 - tv * tv;
+                }
+                sc[row * p.V + v] = d;
+            }
+        }
+        return;
+    }
+    if (p.mode == 3u) {
+        // out[c0 + m, n] = sum_k sc[m, k] W[k, n], K = V, N = D
+        const uint n0 = gl_WorkGroupID.x * 64u;
+        for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+        for (uint k0 = 0u; k0 < p.V; k0 += 16u) {
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint e = lid + 256u * r;
+                const uint row = e / 16u, kk = e % 16u, k = k0 + kk;
+                As[kk][row] = k < p.V ? sc[row * p.V + k] : 0.0;
+                const uint kb = e / 64u, nb = e % 64u, kv = k0 + kb, n = n0 + nb;
+                Bs[kb][nb] = (kv < p.V && n < p.D) ? w[kv * p.D + n] : 0.0;
+            }
+            barrier();
+            for (uint kk = 0u; kk < 16u; ++kk) {
+                float a4[4], b4[4];
+                for (uint i = 0u; i < 4u; ++i) a4[i] = As[kk][ty + 16u * i];
+                for (uint j = 0u; j < 4u; ++j) b4[j] = Bs[kk][tx + 16u * j];
+                for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] += a4[i] * b4[j];
+            }
+            barrier();
+        }
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint t = p.c0 + ty + 16u * i;
+            if (t >= p.T) continue;
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint n = n0 + tx + 16u * j;
+                if (n < p.D) o[t * p.D + n] = acc[i][j];
+            }
+        }
+        return;
+    }
+    if (p.mode == 4u) {
+        // out[m = v, n = d] over K = the chunk's 64 rows
+        const uint n0 = gl_WorkGroupID.x * 64u, m0 = gl_WorkGroupID.y * 64u;
+        for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+        for (uint k0 = 0u; k0 < 64u; k0 += 16u) {
+            for (uint r = 0u; r < 4u; ++r) {
+                const uint e = lid + 256u * r, kb = e / 64u, mb = e % 64u, kr = k0 + kb;
+                const uint v = m0 + mb, n = n0 + mb, t = p.c0 + kr;
+                As[kb][mb] = (v < p.V && t < p.T) ? sc[kr * p.V + v] : 0.0;
+                Bs[kb][mb] = (n < p.D && t < p.T) ? h[t * p.D + n] : 0.0;
+            }
+            barrier();
+            for (uint kk = 0u; kk < 16u; ++kk) {
+                float a4[4], b4[4];
+                for (uint i = 0u; i < 4u; ++i) a4[i] = As[kk][ty + 16u * i];
+                for (uint j = 0u; j < 4u; ++j) b4[j] = Bs[kk][tx + 16u * j];
+                for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] += a4[i] * b4[j];
+            }
+            barrier();
+        }
+        for (uint i = 0u; i < 4u; ++i) {
+            const uint v = m0 + ty + 16u * i;
+            if (v >= p.V) continue;
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint n = n0 + tx + 16u * j;
+                if (n >= p.D) continue;
+                const uint at = v * p.D + n;
+                o[at] = p.p0 == 1u ? acc[i][j] : o[at] + acc[i][j];
+            }
+        }
+    }
+}

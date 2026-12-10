@@ -1,0 +1,75 @@
+#version 450
+#include "denorm.glsl"
+// Our matmul, the tape's Matmul / Bmm on the device in all four transposes (design note;
+// supports all four transpose combinations). f32 in, f32 accumulate, f32 out.
+//   C[b][M, N] = op(A)[M, K] . op(B)[K, N]     ta: A stored [K, M] (else [M, K]) · tb: B stored [N, K] (else [K, N])
+//   the forward of a Linear (x . W^T) is ta 0 tb 1; its dX (g . W) ta 0 tb 0; its dW (g^T . x) ta 1 tb 0
+// A workgroup of 16 x 16 lanes owns a 64 x 64 tile of C, each lane 4 x 4 of it strided by 16 (rows ty + 16 i, cols tx + 16 j);
+// K walks in slabs of 16 through shared memory, each slab loaded along the operand's contiguous axis; out of range reads 0.
+// SPLIT-K (E2, architecture spec: a small M fills few tiles, so at T 64 its dX ran 24 workgroups on 64 CUs): ks > 0 parts K into
+// slices of ks (a multiple of 16), z = batches x slices, and slice s writes its partial sum to C's slab s (C is [slices][batches]
+// [M, N]); acc.comp's mode 2 sums the slabs in s order. ks = 0 is the whole K in one pass, this kernel's sums as they always were.
+
+// TILES (item 4): spec constants TM, TN (4, 4: this kernel as it always was) set a lane's TM x TN outputs, the workgroup's tile
+// 16 TM x 16 TN. Each output's sum is still k ascending, `acc += a * b`, one lane one output, so every tile reads bit for bit
+// as every other (and as skinny.comp); a smaller tile only feeds more workgroups to a small M.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(constant_id = 0) const uint TM = 4u;
+layout(constant_id = 1) const uint TN = 4u;
+const uint BM = 16u * TM;
+const uint BN = 16u * TN;
+
+layout(push_constant) uniform P { uint M; uint N; uint K; uint batches; uint ta; uint tb; uint ks; } p;
+
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { float b[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+
+shared float As[16][BM + 1u];   // As[k][m]
+shared float Bs[16][BN + 1u];   // Bs[k][n]
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y;
+    const uint lid = ty * 16u + tx;
+    const uint m0 = gl_WorkGroupID.y * BM, n0 = gl_WorkGroupID.x * BN, bz = gl_WorkGroupID.z % p.batches, sz = gl_WorkGroupID.z / p.batches;
+    const uint kb = sz * p.ks, ke = p.ks == 0u ? p.K : min(p.K, kb + p.ks);
+    const uint aoff = bz * p.M * p.K, boff = bz * p.K * p.N, coff = (sz * p.batches + bz) * p.M * p.N;
+    float acc[TM][TN];
+    for (uint i = 0u; i < TM; ++i) for (uint j = 0u; j < TN; ++j) acc[i][j] = 0.0;
+    for (uint k0 = kb; k0 < ke; k0 += 16u) {
+        for (uint r = 0u; r < TM; ++r) {
+            const uint e = lid + 256u * r;            // 16 k x BM rows
+            uint kk, mm;
+            if (p.ta == 0u) { mm = e / 16u; kk = e % 16u; } else { kk = e / BM; mm = e % BM; }
+            const uint gm = m0 + mm, gk = k0 + kk;
+            float v = 0.0;
+            if (gm < p.M && gk < ke) v = p.ta == 0u ? a[aoff + gm * p.K + gk] : a[aoff + gk * p.M + gm];
+            As[kk][mm] = v;
+        }
+        for (uint r = 0u; r < TN; ++r) {
+            const uint e = lid + 256u * r;            // 16 k x BN cols
+            uint kk, nn;
+            if (p.tb == 0u) { kk = e / BN; nn = e % BN; } else { nn = e / 16u; kk = e % 16u; }
+            const uint gn = n0 + nn, gk2 = k0 + kk;
+            float w = 0.0;
+            if (gn < p.N && gk2 < ke) w = p.tb == 0u ? b[boff + gk2 * p.N + gn] : b[boff + gn * p.K + gk2];
+            Bs[kk][nn] = w;
+        }
+        barrier();
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            float av[TM], bv[TN];
+            for (uint i = 0u; i < TM; ++i) av[i] = As[kk][ty + 16u * i];
+            for (uint j = 0u; j < TN; ++j) bv[j] = Bs[kk][tx + 16u * j];
+            for (uint i = 0u; i < TM; ++i) for (uint j = 0u; j < TN; ++j) acc[i][j] += av[i] * bv[j];
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < TM; ++i) {
+        const uint gm = m0 + ty + 16u * i;
+        if (gm >= p.M) continue;
+        for (uint j = 0u; j < TN; ++j) {
+            const uint gn = n0 + tx + 16u * j;
+            if (gn < p.N) c[coff + gm * p.N + gn] = acc[i][j];
+        }
+    }
+}

@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.swp
+.DS_Store
+__pycache__/
+*.pyc
+*.pyo
+*.pt
+*.pth
+*.pkl
+*.gguf
+*.safetensors

@@ -1,0 +1,74 @@
+#version 450
+#include "denorm.glsl"
+// The skinny matmul (E1-SPEED): C[m, n] = sum_k A[m, k] op(B)(k, n) for a short A (M <= 8 rows: a route row's menu), f32.
+// mm.comp tiles C in 64 x 64, so at M = 5 59 of a tile's 64 rows are empty and only N / 64 workgroups run (x . W1^T at
+// [5,4608]x[1536,4608]^T: 24 workgroups, 0.625 ms on the discrete GPU).
+// Each sum is mm.comp's own, bit for bit: k ascending, `acc += a * b`, one lane one output. A tree over strided partials (this
+// kernel's first form, 0.082 ms) parted from torch's tape at its first AdamW step (rtie1-seed-tie2 segment 0: 1.weight's param
+// 1.7e-4, 3.4e-5 with mm.comp's order, the bar 5e-5), so the order is kept and the speed comes from feeding the lanes:
+//   a workgroup is 16 columns x 8 rows (a lane one output (m, n)); A [8, 128] and B's 16 columns of a 128-wide chunk of K are
+//   staged in shared memory, each row padded by one so the columns read without bank conflicts; every lane issues its staging
+//   loads at once, coalesced along B's contiguous dimension; the sum runs 8 products at a time with their reads hoisted, the
+//   adds still one at a time in k's order (a loop of a varying bound left each step waiting on its own reads: 0.457 ms)
+//   tb = 1 .. B is [n, k] (x . W^T): the chunk is 16 rows of B, 128 contiguous each
+//   tb = 0 .. B is [k, n] (dy . W): the chunk is 128 rows of B, 16 contiguous each
+// A is [m, k], C [m, n], both row-major.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout(push_constant) uniform P { uint m; uint n; uint k; uint tb; } p;
+layout(binding = 0) readonly buffer BA { float A[]; };
+layout(binding = 1) readonly buffer BB { float B[]; };
+layout(binding = 2) writeonly buffer BC { float C[]; };
+
+const uint KC = 128u;
+shared float As[8][KC + 1u];
+shared float Bs[16][KC + 1u];
+
+void main() {
+    const uint l = gl_LocalInvocationID.x;
+    const uint ni = l & 15u, mi = l >> 4;
+    const uint n0 = gl_WorkGroupID.x * 16u;
+    const uint col = n0 + ni;
+    float acc = 0.0;
+    for (uint k0 = 0u; k0 < p.k; k0 += KC) {
+        const uint kn = min(KC, p.k - k0);
+        // A: 8 x 128, 8 a lane
+        for (uint r = 0u; r < 8u; ++r) {
+            const uint e = l + 128u * r;
+            const uint row = e >> 7, kk = e & 127u;
+            As[row][kk] = (row < p.m && kk < kn) ? A[row * p.k + k0 + kk] : 0.0;
+        }
+        // B: 16 columns x 128, 16 a lane
+        if (p.tb == 1u) {
+            for (uint r = 0u; r < 16u; ++r) {
+                const uint e = l + 128u * r;
+                const uint c = e >> 7, kk = e & 127u;
+                Bs[c][kk] = (n0 + c < p.n && kk < kn) ? B[(n0 + c) * p.k + k0 + kk] : 0.0;
+            }
+        } else {
+            for (uint r = 0u; r < 16u; ++r) {
+                const uint e = l + 128u * r;
+                const uint kk = e >> 4, c = e & 15u;
+                Bs[c][kk] = (n0 + c < p.n && kk < kn) ? B[(k0 + kk) * p.n + n0 + c] : 0.0;
+            }
+        }
+        barrier();
+        uint kk = 0u;
+        for (; kk + 8u <= kn; kk += 8u) {
+            const float a0 = As[mi][kk], a1 = As[mi][kk + 1u], a2 = As[mi][kk + 2u], a3 = As[mi][kk + 3u];
+            const float a4 = As[mi][kk + 4u], a5 = As[mi][kk + 5u], a6 = As[mi][kk + 6u], a7 = As[mi][kk + 7u];
+            const float b0 = Bs[ni][kk], b1 = Bs[ni][kk + 1u], b2 = Bs[ni][kk + 2u], b3 = Bs[ni][kk + 3u];
+            const float b4 = Bs[ni][kk + 4u], b5 = Bs[ni][kk + 5u], b6 = Bs[ni][kk + 6u], b7 = Bs[ni][kk + 7u];
+            acc += a0 * b0;
+            acc += a1 * b1;
+            acc += a2 * b2;
+            acc += a3 * b3;
+            acc += a4 * b4;
+            acc += a5 * b5;
+            acc += a6 * b6;
+            acc += a7 * b7;
+        }
+        for (; kk < kn; ++kk) acc += As[mi][kk] * Bs[ni][kk];
+        barrier();
+    }
+    if (mi < p.m && col < p.n) C[mi * p.n + col] = acc;
+}
