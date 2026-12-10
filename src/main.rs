@@ -50,8 +50,14 @@ enum Verb {
     MoeRecutParity(RecutParityCli),
     /// Build an Inkling boundary hidden-state cache from GGUF
     MoeRecutCache(RecutCacheCli),
-    /// Run an Inkling tail LoRA sit over a boundary cache (Metal or CPU)
+    /// Tokenize rendered text rows into prompt_ids and turn_ids using tokenizer.json
+    MoeRecutTokenize(RecutTokenizeCli),
+    /// Score exact per-token teacher log-probs layer-by-layer for clamped-at-zero OPD
+    MoeRecutScoreTeacher(RecutScoreTeacherCli),
+    /// Run an Inkling tail LoRA + native loop-controller + OPD sit over a boundary cache (Metal or CPU)
     MoeRecutSit(RecutSitCli),
+    /// Held-out validation CE and OPD advantage scale sweep for saved LoRA and loop-delta sidecars
+    MoeRecutEval(RecutEvalCli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -993,6 +999,199 @@ fn recut_cache(a: RecutCacheCli) -> u8 {
 }
 
 #[derive(clap::Args)]
+struct RecutTokenizeCli {
+    /// Path to HuggingFace `tokenizer.json` (Inkling-2 200K BPE tokenizer)
+    #[arg(long)]
+    tokenizer: PathBuf,
+    /// Input JSONL with `row`, `id`, `prompt_text`, `turn_text`, optional `weight`
+    #[arg(long = "in")]
+    input: PathBuf,
+    /// Output JSONL with verified `prompt_ids` + `turn_ids`
+    #[arg(long)]
+    out: PathBuf,
+}
+
+fn recut_tokenize(a: RecutTokenizeCli) -> u8 {
+    use std::io::Write;
+    let run = || -> Result<serde_json::Value, String> {
+        let tok = tokenizers::Tokenizer::from_file(&a.tokenizer).map_err(|e| format!("load tokenizer: {e}"))?;
+        let text = std::fs::read_to_string(&a.input).map_err(|e| format!("read {}: {e}", a.input.display()))?;
+        if let Some(p) = a.out.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        let tmp = a.out.with_extension("jsonl.tmp");
+        let mut out_f = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| e.to_string())?);
+        let (mut n_rows, mut tot_p, mut tot_t) = (0usize, 0usize, 0usize);
+        for (idx, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+            let v: serde_json::Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+            let row_num = v.get("row").and_then(|x| x.as_u64()).unwrap_or(idx as u64);
+            let row_id = v.get("id").and_then(|x| x.as_str()).ok_or_else(|| format!("row {row_num}: missing string id"))?;
+            let pt = v["prompt_text"].as_str().ok_or("missing prompt_text")?;
+            let tt = v["turn_text"].as_str().ok_or("missing turn_text")?;
+            let p_ids: Vec<u32> = tok.encode(pt, false).map_err(|e| e.to_string())?.get_ids().to_vec();
+            if p_ids.is_empty() {
+                return Err(format!("row {row_num}: empty prompt_ids"));
+            }
+            let full = format!("{pt}{tt}");
+            let f_ids: Vec<u32> = tok.encode(full, false).map_err(|e| e.to_string())?.get_ids().to_vec();
+            if f_ids.len() <= p_ids.len() || f_ids[..p_ids.len()] != p_ids[..] {
+                return Err(format!("row {row_num}: prompt/turn token boundary split"));
+            }
+            let t_ids = f_ids[p_ids.len()..].to_vec();
+            tot_p += p_ids.len();
+            tot_t += t_ids.len();
+            n_rows += 1;
+            let row = serde_json::json!({
+                "row": row_num,
+                "id": row_id,
+                "split": v.get("split"),
+                "facet": v.get("facet"),
+                "prompt_ids": p_ids,
+                "turn_ids": t_ids,
+                "weight": v.get("weight").and_then(|x| x.as_f64()).unwrap_or(1.0),
+            });
+            writeln!(out_f, "{row}").map_err(|e| e.to_string())?;
+        }
+        out_f.flush().map_err(|e| e.to_string())?;
+        drop(out_f);
+        std::fs::rename(&tmp, &a.out).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({"ok": true, "rows": n_rows, "prompt_tokens": tot_p, "turn_tokens": tot_t, "out": a.out}))
+    };
+    match run() {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+            0
+        }
+        Err(e) => {
+            eprintln!("recut-tokenize: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct RecutScoreTeacherCli {
+    /// Path to frozen same-tokenizer Inkling-2 teacher GGUF
+    #[arg(long)]
+    gguf: PathBuf,
+    /// Input rows JSONL (`prompt_ids`+`turn_ids` or `ids`+`lo`)
+    #[arg(long)]
+    rows: PathBuf,
+    /// Output rows JSONL with exact per-token `teacher_lp` populated
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 64)]
+    lean_head_chunk: usize,
+    /// Backend: `metal` (macOS default) or `cpu`
+    #[arg(long, default_value = "metal")]
+    device: String,
+}
+
+fn recut_score_teacher(a: RecutScoreTeacherCli) -> u8 {
+    use incubator::cpu::CpuDevice;
+    use incubator::gpt_oss::sit::load_rows_jsonl;
+    use incubator::inkling2::recut;
+    let run = || -> Result<recut::TeacherScoreSummary, String> {
+        let rows = load_rows_jsonl(&a.rows)?;
+        match a.device.as_str() {
+            "cpu" => recut::score_teacher_logprobs_layerwise(&a.gguf, &rows, &a.out, a.lean_head_chunk, || Ok(CpuDevice::<f32>::new())),
+            #[cfg(target_os = "macos")]
+            "metal" => recut::score_teacher_logprobs_layerwise(&a.gguf, &rows, &a.out, a.lean_head_chunk, || {
+                incubator::metal::MetalDevice::new().map_err(|e| e.to_string())
+            }),
+            d => Err(format!("device {d:?}: unsupported on this platform")),
+        }
+    };
+    match run() {
+        Ok(s) => {
+            println!("{}", serde_json::to_string_pretty(&s).unwrap());
+            0
+        }
+        Err(e) => {
+            eprintln!("recut-score-teacher: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct RecutEvalCli {
+    #[arg(long)]
+    gguf: PathBuf,
+    #[arg(long)]
+    rows: PathBuf,
+    #[arg(long)]
+    cache: PathBuf,
+    #[arg(long, default_value_t = 6)]
+    tail_start: usize,
+    #[arg(long, default_value_t = 23)]
+    val_rows: usize,
+    #[arg(long)]
+    lora: Option<PathBuf>,
+    #[arg(long)]
+    loop_deltas: Option<PathBuf>,
+    /// Comma-separated `lora_scale:loop_scale` pairs (e.g. `0:0,1:0,0:1,0:0.25,1:0.25`)
+    #[arg(long, default_value = "0:0,1:0,0:1,0:0.25,0.5:0.25,1:0.25,1:1")]
+    scales: String,
+    #[arg(long, default_value_t = 64)]
+    lean_head_chunk: usize,
+    #[arg(long, default_value = "metal")]
+    device: String,
+}
+
+fn recut_eval(a: RecutEvalCli) -> u8 {
+    use incubator::core::Tape;
+    use incubator::cpu::CpuDevice;
+    use incubator::gpt_oss::sit::load_rows_jsonl;
+    use incubator::inkling2::recut::{self, RecutTail};
+    let run = || -> Result<Vec<recut::ScaleEvalPoint>, String> {
+        let rows = load_rows_jsonl(&a.rows)?;
+        let n_val = a.val_rows.min(rows.len());
+        let eval_rows = &rows[rows.len() - n_val..];
+        let mut pairs = Vec::new();
+        for tok in a.scales.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            let (ls, lps) = tok.split_once(':').ok_or_else(|| format!("bad scale pair {tok:?}"))?;
+            pairs.push((
+                ls.parse::<f64>().map_err(|e| e.to_string())?,
+                lps.parse::<f64>().map_err(|e| e.to_string())?,
+            ));
+        }
+        macro_rules! go {
+            ($dev:expr) => {{
+                let mut tape = Tape::new($dev);
+                let tail = RecutTail::load(&a.gguf, a.tail_start, None, &mut tape)?;
+                recut::eval_scale_sweep(
+                    &tail,
+                    &mut tape,
+                    eval_rows,
+                    &a.cache,
+                    a.lora.as_deref(),
+                    a.loop_deltas.as_deref(),
+                    &pairs,
+                    a.lean_head_chunk,
+                )
+            }};
+        }
+        match a.device.as_str() {
+            "cpu" => go!(CpuDevice::<f32>::new()),
+            #[cfg(target_os = "macos")]
+            "metal" => go!(incubator::metal::MetalDevice::new().map_err(|e| e.to_string())?),
+            d => Err(format!("device {d:?}: unsupported on this platform")),
+        }
+    };
+    match run() {
+        Ok(pts) => {
+            println!("{}", serde_json::to_string_pretty(&pts).unwrap());
+            0
+        }
+        Err(e) => {
+            eprintln!("recut-eval: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
 struct RecutSitCli {
     /// Path to ragged Inkling-2 GGUF
     #[arg(long)]
@@ -1049,6 +1248,21 @@ struct RecutSitCli {
     seed: u64,
     #[arg(long, default_value_t = true)]
     checkpoint_layers: bool,
+    /// Clamped-at-zero OPD weight (`adv_t = max(lp_T - lp_S, 0)`) when `teacher_lp` is present
+    #[arg(long, default_value_t = 0.0)]
+    opd_weight: f64,
+    /// Direct CE anchor weight beside OPD (default 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    ce_weight: f64,
+    /// Optional first looped layer for trainable native LoopCtrlDeltas (`d_msg_query`, `d_forget`, `d_gain`)
+    #[arg(long, default_value_t = 0)]
+    loop_ctrl_start: usize,
+    /// Optional exclusive end layer for trainable native LoopCtrlDeltas (`0` = disabled)
+    #[arg(long, default_value_t = 0)]
+    loop_ctrl_end: usize,
+    /// Optional separate peak LR for LoopCtrlDeltas (`0.0` = same as `--lr`)
+    #[arg(long, default_value_t = 0.0)]
+    loop_lr: f64,
     /// Backend: `metal` (macOS default) or `cpu`
     #[arg(long, default_value = "metal")]
     device: String,
@@ -1058,14 +1272,26 @@ fn recut_sit(a: RecutSitCli) -> u8 {
     use incubator::core::Tape;
     use incubator::cpu::CpuDevice;
     use incubator::gpt_oss::sit::load_rows_jsonl;
-    use incubator::inkling2::recut::{self, LoraProj, RecutLora, RecutSitConfig, RecutTail};
+    use incubator::inkling2::recut::{self, LoopCtrlDeltas, LoraProj, RecutLora, RecutSitConfig, RecutTail};
 
     let run = || -> Result<(), String> {
         let all_rows = load_rows_jsonl(&a.rows)?;
-        let n_val = a.val_rows.min(all_rows.len() / 5);
+        if a.val_rows >= all_rows.len() {
+            return Err(format!("val_rows ({}) must be < total rows ({})", a.val_rows, all_rows.len()));
+        }
+        if a.lora_start < a.lora_end && a.rank == 0 {
+            return Err("rank must be > 0 when LoRA layers are enabled".into());
+        }
+        if a.lora_start < a.lora_end && a.lora_start < a.tail_start {
+            return Err(format!("lora_start ({}) must be >= tail_start ({})", a.lora_start, a.tail_start));
+        }
+        if a.loop_ctrl_start < a.loop_ctrl_end && a.loop_ctrl_start < a.tail_start {
+            return Err(format!("loop_ctrl_start ({}) must be >= tail_start ({})", a.loop_ctrl_start, a.tail_start));
+        }
+        let n_val = a.val_rows;
         let split = all_rows.len().saturating_sub(n_val);
         let (train_rows, val_rows) = all_rows.split_at(split);
-        let projs = LoraProj::parse_list(&a.targets)?;
+        let projs = if a.lora_start < a.lora_end { LoraProj::parse_list(&a.targets)? } else { Vec::new() };
         let scfg = RecutSitConfig {
             tail_start: a.tail_start,
             lora_start: a.lora_start,
@@ -1085,23 +1311,38 @@ fn recut_sit(a: RecutSitCli) -> u8 {
             lean_head_chunk: a.lean_head_chunk,
             seed: a.seed,
             checkpoint_layers: a.checkpoint_layers,
+            opd_weight: a.opd_weight,
+            ce_weight: a.ce_weight,
+            loop_ctrl_start: a.loop_ctrl_start,
+            loop_ctrl_end: a.loop_ctrl_end,
+            loop_lr: a.loop_lr,
         };
         let recs = match a.device.as_str() {
             "cpu" => {
                 let mut tape = Tape::new(CpuDevice::<f32>::new());
                 let tail = RecutTail::load(&a.gguf, a.tail_start, None, &mut tape)?;
+                if a.lora_start < a.lora_end && a.lora_end > tail.cfg.n_layers {
+                    return Err(format!("lora_end ({}) exceeds model n_layers ({})", a.lora_end, tail.cfg.n_layers));
+                }
                 let lora = RecutLora::init_zero(&mut tape, &tail.cfg, a.lora_start, a.lora_end, &projs, a.rank, a.alpha, a.seed)
                     .map_err(|e| e.to_string())?;
-                recut::run_lora_sit(&tail, &lora, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
+                let loop_deltas = LoopCtrlDeltas::init_zero(&mut tape, &tail.cfg, a.loop_ctrl_start, a.loop_ctrl_end)
+                    .map_err(|e| e.to_string())?;
+                recut::run_sit_with_loop(&tail, &lora, &loop_deltas, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
             }
             #[cfg(target_os = "macos")]
             "metal" => {
                 let dev = incubator::metal::MetalDevice::new().map_err(|e| e.to_string())?;
                 let mut tape = Tape::new(dev);
                 let tail = RecutTail::load(&a.gguf, a.tail_start, None, &mut tape)?;
+                if a.lora_start < a.lora_end && a.lora_end > tail.cfg.n_layers {
+                    return Err(format!("lora_end ({}) exceeds model n_layers ({})", a.lora_end, tail.cfg.n_layers));
+                }
                 let lora = RecutLora::init_zero(&mut tape, &tail.cfg, a.lora_start, a.lora_end, &projs, a.rank, a.alpha, a.seed)
                     .map_err(|e| e.to_string())?;
-                recut::run_lora_sit(&tail, &lora, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
+                let loop_deltas = LoopCtrlDeltas::init_zero(&mut tape, &tail.cfg, a.loop_ctrl_start, a.loop_ctrl_end)
+                    .map_err(|e| e.to_string())?;
+                recut::run_sit_with_loop(&tail, &lora, &loop_deltas, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
             }
             d => return Err(format!("device {d:?}: unsupported on this platform")),
         };
@@ -1231,7 +1472,10 @@ fn main() -> ExitCode {
         Verb::GptOssLoopSit(a) => gpt_oss_loop_sit(a),
         Verb::MoeRecutParity(a) => recut_parity(a),
         Verb::MoeRecutCache(a) => recut_cache(a),
+        Verb::MoeRecutTokenize(a) => recut_tokenize(a),
+        Verb::MoeRecutScoreTeacher(a) => recut_score_teacher(a),
         Verb::MoeRecutSit(a) => recut_sit(a),
+        Verb::MoeRecutEval(a) => recut_eval(a),
     };
     ExitCode::from(code)
 }
