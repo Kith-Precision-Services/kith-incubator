@@ -3,7 +3,8 @@
 //!
 //! Throughout these docs and messages, "it" is the model being trained: its body, heads, tokens and experts.
 //! Vellum is Kith Precision Services' own fine-tune of Inkling-2-Mini (`thinkingmachines/Inkling-2-Mini`); its
-//! files and ids are `vellum-v1*`. Hearth is our fine-tune of gpt-oss-120b, Inkwell our build of Inkling-2-Small.
+//! files and ids are `vellum-v1*`. Hearth is our fine-tune of gpt-oss-120b, Inkwell our fine-tuned and trimmed
+//! Inkling-2-Small.
 
 pub mod core;
 pub mod cpu;
