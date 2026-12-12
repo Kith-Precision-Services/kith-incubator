@@ -669,6 +669,157 @@ impl MetalDevice {
         self.run_rows(scores.raw, d, d, probs.raw, RowParams { mode: 2, rows: (h * t) as u32, cols: t as u32, extra: 1, extra2: 0, ..Default::default() })?;
         Ok((scores, probs))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_lean_head_fwd(
+        &mut self,
+        h: &Tensor,
+        w: &Tensor,
+        special: Option<(usize, &Tensor)>,
+        targets: &[u32],
+        chunk: usize,
+        cap: Option<f64>,
+        out: &Tensor,
+    ) -> Result<()> {
+        let (t_len, d_dim) = (h.shape[0], h.shape[1]);
+        let v = w.shape[0];
+        let h_all = self.download_f32(h)?;
+        let w_raw = self.raw(w)?;
+        let mut lp_all = vec![0.0f32; t_len];
+        let cmax = chunk.max(1).min(t_len.max(1));
+        let mut z_buf = self.alloc_raw(cmax * v * 4)?;
+        let lp_buf = self.alloc_raw(cmax * 4)?;
+        let spec_ctx = match special {
+            Some((s_start, sp_t)) => {
+                let s_len = sp_t.shape[0];
+                let sp_raw = self.raw(sp_t)?;
+                let z_spec_buf = self.alloc_raw(cmax * s_len * 4)?;
+                Some((s_start, s_len, sp_raw, z_spec_buf))
+            }
+            None => None,
+        };
+        let mut offset = 0usize;
+        while offset < t_len {
+            let c = (t_len - offset).min(cmax);
+            let hc_buf = self.upload_f32_temp(&h_all[offset * d_dim..(offset + c) * d_dim])?;
+            self.run_mm(hc_buf.raw, w_raw, z_buf.raw, c, v, d_dim, 1, false, true, false)?;
+            if let Some((s_start, s_len, sp_raw, ref z_spec_buf)) = spec_ctx {
+                self.run_mm(hc_buf.raw, sp_raw, z_spec_buf.raw, c, s_len, d_dim, 1, false, true, false)?;
+                let zs = z_spec_buf.as_f32_slice();
+                let zb = z_buf.as_f32_mut();
+                for r in 0..c {
+                    let dst = &mut zb[r * v + s_start..r * v + s_start + s_len];
+                    let src = &zs[r * s_len..(r + 1) * s_len];
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d += s;
+                    }
+                }
+            }
+            let tgt_buf = self.upload_u32(&targets[offset..offset + c])?;
+            let hp = HeadChunkParams {
+                c: c as u32,
+                v: v as u32,
+                has_cap: u32::from(cap.is_some()),
+                cap: cap.unwrap_or(0.0) as f32,
+            };
+            self.dispatch("lean_head_lp_f32", &[z_buf.raw, tgt_buf.raw, lp_buf.raw], &hp, (c as u32, 1, 1), (256, 1, 1))?;
+            lp_all[offset..offset + c].copy_from_slice(&lp_buf.as_f32_slice()[..c]);
+            offset += c;
+        }
+        self.upload_f32(out, &lp_all)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_lean_head_bwd(
+        &mut self,
+        h: &Tensor,
+        w: &Tensor,
+        special: Option<(usize, &Tensor)>,
+        targets: &[u32],
+        chunk: usize,
+        cap: Option<f64>,
+        gout: &Tensor,
+        gh: Option<&Tensor>,
+        gw: Option<&Tensor>,
+        gspec: Option<&Tensor>,
+    ) -> Result<()> {
+        let (t_len, d_dim) = (h.shape[0], h.shape[1]);
+        let v = w.shape[0];
+        let h_all = self.download_f32(h)?;
+        let g_all = self.download_f32(gout)?;
+        let w_raw = self.raw(w)?;
+        let cmax = chunk.max(1).min(t_len.max(1));
+        let mut z_buf = self.alloc_raw(cmax * v * 4)?;
+        let dz_buf = self.alloc_raw(cmax * v * 4)?;
+        let mut dh_all = if let Some(gh_t) = gh { Some(self.download_f32(gh_t)?) } else { None };
+        let dh_chunk = self.alloc_raw(cmax * d_dim * 4)?;
+        let mut spec_ctx = match special {
+            Some((s_start, sp_t)) => {
+                let s_len = sp_t.shape[0];
+                let sp_raw = self.raw(sp_t)?;
+                let z_spec_buf = self.alloc_raw(cmax * s_len * 4)?;
+                let dz_spec_buf = self.alloc_raw(cmax * s_len * 4)?;
+                Some((s_start, s_len, sp_raw, z_spec_buf, dz_spec_buf))
+            }
+            None => None,
+        };
+        let mut offset = 0usize;
+        while offset < t_len {
+            let c = (t_len - offset).min(cmax);
+            let hc_buf = self.upload_f32_temp(&h_all[offset * d_dim..(offset + c) * d_dim])?;
+            self.run_mm(hc_buf.raw, w_raw, z_buf.raw, c, v, d_dim, 1, false, true, false)?;
+            if let Some((s_start, s_len, sp_raw, ref z_spec_buf, _)) = spec_ctx {
+                self.run_mm(hc_buf.raw, sp_raw, z_spec_buf.raw, c, s_len, d_dim, 1, false, true, false)?;
+                let zs = z_spec_buf.as_f32_slice();
+                let zb = z_buf.as_f32_mut();
+                for r in 0..c {
+                    let dst = &mut zb[r * v + s_start..r * v + s_start + s_len];
+                    let src = &zs[r * s_len..(r + 1) * s_len];
+                    for (d, &s) in dst.iter_mut().zip(src) {
+                        *d += s;
+                    }
+                }
+            }
+            let tgt_buf = self.upload_u32(&targets[offset..offset + c])?;
+            let gc_buf = self.upload_f32_temp(&g_all[offset..offset + c])?;
+            let hp = HeadChunkParams {
+                c: c as u32,
+                v: v as u32,
+                has_cap: u32::from(cap.is_some()),
+                cap: cap.unwrap_or(0.0) as f32,
+            };
+            self.dispatch("lean_head_dz_f32", &[z_buf.raw, tgt_buf.raw, gc_buf.raw, dz_buf.raw], &hp, (c as u32, 1, 1), (256, 1, 1))?;
+            if let Some((s_start, s_len, _, _, ref mut dz_spec_buf)) = spec_ctx {
+                let dz_src = dz_buf.as_f32_slice();
+                let dz_dst = dz_spec_buf.as_f32_mut();
+                for r in 0..c {
+                    dz_dst[r * s_len..(r + 1) * s_len]
+                        .copy_from_slice(&dz_src[r * v + s_start..r * v + s_start + s_len]);
+                }
+            }
+            if let Some(ref mut dh_vec) = dh_all {
+                self.run_mm(dz_buf.raw, w_raw, dh_chunk.raw, c, d_dim, v, 1, false, false, false)?;
+                if let Some((_, s_len, sp_raw, _, ref dz_spec_buf)) = spec_ctx {
+                    self.run_mm(dz_spec_buf.raw, sp_raw, dh_chunk.raw, c, d_dim, s_len, 1, false, false, true)?;
+                }
+                let got = &dh_chunk.as_f32_slice()[..c * d_dim];
+                for (dst, &val) in dh_vec[offset * d_dim..(offset + c) * d_dim].iter_mut().zip(got) {
+                    *dst += val;
+                }
+            }
+            if let Some(gw_t) = gw {
+                self.run_mm(dz_buf.raw, hc_buf.raw, self.raw(gw_t)?, v, d_dim, c, 1, true, false, true)?;
+            }
+            if let (Some(gsp_t), Some((_, s_len, _, _, ref dz_spec_buf))) = (gspec, spec_ctx.as_ref()) {
+                self.run_mm(dz_spec_buf.raw, hc_buf.raw, self.raw(gsp_t)?, *s_len, d_dim, c, 1, true, false, true)?;
+            }
+            offset += c;
+        }
+        if let (Some(gh_t), Some(dh_vec)) = (gh, dh_all) {
+            self.upload_f32(gh_t, &dh_vec)?;
+        }
+        Ok(())
+    }
 }
 
 impl Device for MetalDevice {
@@ -934,26 +1085,10 @@ impl Device for MetalDevice {
                 self.run_grouped_iq2(false, false, self.raw(ins[0])?, self.raw(ins[1])?, ids, self.raw(out)?, *e, *n, *k)
             }
             Op::LeanHead { targets, chunk, cap } => {
-                let (t_len, d_dim) = (ins[0].shape[0], ins[0].shape[1]);
-                let v = ins[1].shape[0];
-                let h_all = self.download_f32(ins[0])?;
-                let w_raw = self.raw(ins[1])?;
-                let mut lp_all = vec![0.0f32; t_len];
-                let cmax = (*chunk).max(1).min(t_len.max(1));
-                let z_buf = self.alloc_raw(cmax * v * 4)?;
-                let lp_buf = self.alloc_raw(cmax * 4)?;
-                let mut offset = 0usize;
-                while offset < t_len {
-                    let c = (t_len - offset).min(cmax);
-                    let hc_buf = self.upload_f32_temp(&h_all[offset * d_dim..(offset + c) * d_dim])?;
-                    self.run_mm(hc_buf.raw, w_raw, z_buf.raw, c, v, d_dim, 1, false, true, false)?;
-                    let tgt_buf = self.upload_u32(&targets[offset..offset + c])?;
-                    let hp = HeadChunkParams { c: c as u32, v: v as u32, has_cap: u32::from(cap.is_some()), cap: cap.unwrap_or(0.0) as f32 };
-                    self.dispatch("lean_head_lp_f32", &[z_buf.raw, tgt_buf.raw, lp_buf.raw], &hp, (c as u32, 1, 1), (256, 1, 1))?;
-                    lp_all[offset..offset + c].copy_from_slice(&lp_buf.as_f32_slice()[..c]);
-                    offset += c;
-                }
-                self.upload_f32(out, &lp_all)
+                self.run_lean_head_fwd(ins[0], ins[1], None, targets, *chunk, *cap, out)
+            }
+            Op::LeanHeadSpecial { targets, chunk, cap, special_start } => {
+                self.run_lean_head_fwd(ins[0], ins[1], Some((*special_start, ins[2])), targets, *chunk, *cap, out)
             }
         }
     }
@@ -1363,43 +1498,21 @@ impl Device for MetalDevice {
                 Ok(())
             }
             Op::LeanHead { targets, chunk, cap } => {
-                let (t_len, d_dim) = (ins[0].shape[0], ins[0].shape[1]);
-                let v = ins[1].shape[0];
-                let h_all = self.download_f32(ins[0])?;
-                let g_all = self.download_f32(gout)?;
-                let w_raw = self.raw(ins[1])?;
-                let cmax = (*chunk).max(1).min(t_len.max(1));
-                let z_buf = self.alloc_raw(cmax * v * 4)?;
-                let dz_buf = self.alloc_raw(cmax * v * 4)?;
-                let mut dh_all = if gins[0].is_some() { Some(self.download_f32(gins[0].unwrap())?) } else { None };
-                let dh_chunk = self.alloc_raw(cmax * d_dim * 4)?;
-                let mut offset = 0usize;
-                while offset < t_len {
-                    let c = (t_len - offset).min(cmax);
-                    let hc_buf = self.upload_f32_temp(&h_all[offset * d_dim..(offset + c) * d_dim])?;
-                    self.run_mm(hc_buf.raw, w_raw, z_buf.raw, c, v, d_dim, 1, false, true, false)?;
-                    let tgt_buf = self.upload_u32(&targets[offset..offset + c])?;
-                    let gc_buf = self.upload_f32_temp(&g_all[offset..offset + c])?;
-                    let hp = HeadChunkParams { c: c as u32, v: v as u32, has_cap: u32::from(cap.is_some()), cap: cap.unwrap_or(0.0) as f32 };
-                    self.dispatch("lean_head_dz_f32", &[z_buf.raw, tgt_buf.raw, gc_buf.raw, dz_buf.raw], &hp, (c as u32, 1, 1), (256, 1, 1))?;
-                    if let Some(ref mut dh_vec) = dh_all {
-                        // dh_chunk = dz [c, v] @ W [v, d] -> [c, d]
-                        self.run_mm(dz_buf.raw, w_raw, dh_chunk.raw, c, d_dim, v, 1, false, false, false)?;
-                        let got = &dh_chunk.as_f32_slice()[..c * d_dim];
-                        for (dst, &val) in dh_vec[offset * d_dim..(offset + c) * d_dim].iter_mut().zip(got) {
-                            *dst += val;
-                        }
-                    }
-                    if let Some(gw) = gins[1] {
-                        // gw [v, d] += dz^T [v, c] @ hc [c, d]
-                        self.run_mm(dz_buf.raw, hc_buf.raw, self.raw(gw)?, v, d_dim, c, 1, true, false, true)?;
-                    }
-                    offset += c;
-                }
-                if let (Some(gh), Some(dh_vec)) = (gins[0], dh_all) {
-                    self.upload_f32(gh, &dh_vec)?;
-                }
-                Ok(())
+                self.run_lean_head_bwd(ins[0], ins[1], None, targets, *chunk, *cap, gout, gins[0], gins[1], None)
+            }
+            Op::LeanHeadSpecial { targets, chunk, cap, special_start } => {
+                self.run_lean_head_bwd(
+                    ins[0],
+                    ins[1],
+                    Some((*special_start, ins[2])),
+                    targets,
+                    *chunk,
+                    *cap,
+                    gout,
+                    gins[0],
+                    gins[1],
+                    gins[2],
+                )
             }
         };
         if res.is_ok() && std::env::var_os("INCUBATOR_NAN_CHECK").is_some() {

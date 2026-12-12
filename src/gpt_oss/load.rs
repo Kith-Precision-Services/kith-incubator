@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
 
-use crate::lora::gguf::{self, Info, TensorInfo, Value, TYPE_MXFP4};
+use crate::lora::gguf::{self, Info, TensorInfo, TYPE_MXFP4};
 use crate::core::{DType, Device, Life, Tape, Tensor};
 
 use super::body::{GptOssBody, GptOssLayer};
@@ -61,44 +61,54 @@ impl GgufPack {
 /// Folded LoRA deltas per `(layer, mod_name)` (`attn_q`, `attn_k`, `attn_v`, `attn_output`) -> `(rows, cols, delta_f32)`.
 type DressDeltas = HashMap<(usize, String), Vec<f32>>;
 
+fn parse_blk_mod(stem: &str) -> Option<(usize, &str)> {
+    let mut parts = stem.split('.');
+    if parts.next()? != "blk" {
+        return None;
+    }
+    let il = parts.next()?.parse::<usize>().ok()?;
+    let mod_name = parts.next()?;
+    Some((il, mod_name))
+}
+
 fn load_dress_deltas(specs: &[DressSpec], lo: usize, hi: usize) -> Result<DressDeltas, String> {
     let mut deltas: DressDeltas = HashMap::new();
     for spec in specs {
+        if !spec.scale.is_finite() {
+            return Err(format!("dress {}: non-finite scale {}", spec.path.display(), spec.scale));
+        }
         if spec.scale == 0.0 {
             continue;
         }
-        let bytes = std::fs::read(&spec.path).map_err(|e| format!("read dress {}: {e}", spec.path.display()))?;
-        let info = gguf::decode_any(&bytes).map_err(|e| format!("decode dress {}: {e}", spec.path.display()))?;
-        let alpha = match info.get("adapter.lora.alpha") {
-            Some(Value::F32(v)) => *v,
-            _ => return Err(format!("dress {} missing f32 adapter.lora.alpha", spec.path.display())),
-        };
-        for t in &info.tensors {
-            let Some(stem) = t.name.strip_suffix(".lora_a") else { continue };
-            let parts: Vec<&str> = stem.split('.').collect();
-            if parts.len() < 3 || parts[0] != "blk" {
-                continue;
-            }
-            let Ok(il) = parts[1].parse::<usize>() else { continue };
-            if il < lo || il >= hi {
-                continue;
-            }
-            let mod_name = parts[2].to_string();
-            let b_name = format!("{stem}.lora_b");
-            let a_vals = info.dequant_f32(&bytes, &t.name).map_err(|e| e.to_string())?;
-            let b_vals = info.dequant_f32(&bytes, &b_name).map_err(|e| e.to_string())?;
-            let b_info = info.tensor(&b_name).ok_or_else(|| format!("missing {b_name}"))?;
-            // GGUF ne is reversed: lora_a numpy [rank, in] -> ne [in, rank]; lora_b numpy [out, rank] -> ne [rank, out]
-            let (in_dim, rank) = (t.ne[0] as usize, t.ne[1] as usize);
-            let out_dim = b_info.ne[1] as usize;
-            let mult = spec.scale * alpha / rank as f32;
-            let entry = deltas.entry((il, mod_name)).or_insert_with(|| vec![0.0f32; out_dim * in_dim]);
-            for o in 0..out_dim {
-                for r in 0..rank {
-                    let bv = b_vals[o * rank + r] * mult;
-                    for i in 0..in_dim {
-                        entry[o * in_dim + i] += bv * a_vals[r * in_dim + i];
+        let (spec_deltas, _) = gguf::load_lora_deltas_f32_filtered(&spec.path, spec.scale, |stem| {
+            parse_blk_mod(stem).is_some_and(|(il, _)| il >= lo && il < hi)
+        })
+        .map_err(|e| format!("load dress {}: {e}", spec.path.display()))?;
+        for (stem, (_ne, delta)) in spec_deltas {
+            let Some((il, mod_name)) = parse_blk_mod(&stem) else { continue };
+            let key = (il, mod_name.to_string());
+            match deltas.get_mut(&key) {
+                Some(existing) => {
+                    if existing.len() != delta.len() {
+                        return Err(format!(
+                            "dress {} tensor {stem}: shape mismatch ({} vs {})",
+                            spec.path.display(),
+                            existing.len(),
+                            delta.len()
+                        ));
                     }
+                    for (a, &b) in existing.iter_mut().zip(&delta) {
+                        *a += b;
+                        if !a.is_finite() {
+                            return Err(format!(
+                                "dress {} tensor {stem}: non-finite accumulated delta",
+                                spec.path.display()
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    deltas.insert(key, delta);
                 }
             }
         }
@@ -124,7 +134,7 @@ pub fn load_body<D: Device + 'static>(
 ) -> Result<GptOssBody, String> {
     let pack = GgufPack::open(shards)?;
     let deltas = load_dress_deltas(dress, lo, hi)?;
-    let (h, nh, nkv, hd, ne) = (cfg.hidden, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.n_experts);
+    let (h, inter, nh, nkv, hd, ne) = (cfg.hidden, cfg.moe_inter(), cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.n_experts);
 
     let embed = if with_embed {
         let v = pack.dequant_f32("token_embd.weight")?;
@@ -144,17 +154,33 @@ pub fn load_body<D: Device + 'static>(
             let tname = format!("blk.{il}.{mod_name}.weight");
             let mut w = pack.dequant_f32(&tname)?;
             if let Some(dw) = deltas.get(&(il, mod_name.to_string())) {
+                if w.len() != dw.len() {
+                    return Err(format!("{tname}: dress delta len {} != base len {}", dw.len(), w.len()));
+                }
                 for (a, &b) in w.iter_mut().zip(dw) {
                     *a += b;
+                    if !a.is_finite() {
+                        return Err(format!("{tname}: non-finite weight after folding dress delta"));
+                    }
                 }
             }
             upload_f32(tape, &tname, &[out_d, in_d], &w)
         };
-        let load_mxfp4 = |tape: &mut Tape<D>, kind: &str| -> Result<Tensor, String> {
+        let load_mxfp4 = |tape: &mut Tape<D>, kind: &str, out_d: usize, in_d: usize| -> Result<Tensor, String> {
             let tname = format!("blk.{il}.ffn_{kind}_exps.weight");
             let (raw, info) = pack.raw(&tname)?;
             if info.dtype != TYPE_MXFP4 {
                 return Err(format!("{tname}: expected MXFP4 (type {TYPE_MXFP4}), got {}", info.dtype));
+            }
+            if !in_d.is_multiple_of(32) {
+                return Err(format!("{tname}: MXFP4 input dim {in_d} must be a multiple of 32"));
+            }
+            let want = ne * out_d * (in_d / 32) * crate::inkling2::dequant::MXFP4_BLOCK_BYTES;
+            if raw.len() != want {
+                return Err(format!(
+                    "{tname}: MXFP4 byte len {} != expected {want} for [{ne}, {out_d}, {in_d}]",
+                    raw.len()
+                ));
             }
             tape.leaf_bytes(&tname, raw, Life::Persistent).map_err(|e| e.to_string())
         };
@@ -175,11 +201,11 @@ pub fn load_body<D: Device + 'static>(
             sinks: load_vec(tape, "attn_sinks.weight", &[nh])?,
             router: load_vec(tape, "ffn_gate_inp.weight", &[ne, h])?,
             router_b: load_vec(tape, "ffn_gate_inp.bias", &[ne])?,
-            exp_gate: load_mxfp4(tape, "gate")?,
-            exp_up: load_mxfp4(tape, "up")?,
-            exp_down: load_mxfp4(tape, "down")?,
-            exp_b_gate: load_vec(tape, "ffn_gate_exps.bias", &[ne, h])?,
-            exp_b_up: load_vec(tape, "ffn_up_exps.bias", &[ne, h])?,
+            exp_gate: load_mxfp4(tape, "gate", inter, h)?,
+            exp_up: load_mxfp4(tape, "up", inter, h)?,
+            exp_down: load_mxfp4(tape, "down", h, inter)?,
+            exp_b_gate: load_vec(tape, "ffn_gate_exps.bias", &[ne, inter])?,
+            exp_b_up: load_vec(tape, "ffn_up_exps.bias", &[ne, inter])?,
             exp_b_down: load_vec(tape, "ffn_down_exps.bias", &[ne, h])?,
         };
         layers.insert(il, layer);

@@ -93,6 +93,15 @@ pub enum Op {
         chunk: usize,
         cap: Option<f64>,
     },
+    /// `[h [T,D], w [V,D], delta [S,D]]`: chunked lean head with an additive F32 delta on vocab rows
+    /// `special_start..special_start + S` applied before softcap. `w` stays frozen while `delta` receives
+    /// exact gradients (`d_raw_spec^T @ h`) and contributes `d_raw_spec @ delta` to `d_h`.
+    LeanHeadSpecial {
+        targets: Rc<[u32]>,
+        chunk: usize,
+        cap: Option<f64>,
+        special_start: usize,
+    },
     /// `[x]`: each last-dim vector scaled by `min(1, thr / (||x|| + eps))` (its q, k and relative heads' L2 clip,
     /// Inkling2Loop{Scaled,LogScaled}L2Clip).
     L2Clip { thr: f64, eps: f64 },
@@ -202,6 +211,7 @@ impl Op {
             Op::Sigmoid => "sigmoid",
             Op::GatherTarget { .. } => "gather_target",
             Op::LeanHead { .. } => "lean_head",
+            Op::LeanHeadSpecial { .. } => "lean_head_special",
             Op::L2Clip { .. } => "l2_clip",
             Op::SumNorm { .. } => "sum_norm",
             Op::LayerNorm { .. } => "layer_norm",
@@ -234,7 +244,7 @@ impl Op {
             | Op::GroupedMatmulIq2Xxs { .. }
             | Op::GroupedMatmulIq2S { .. } => ins.len() == 2,
             Op::SoftmaxSink => ins.len() == 1 || ins.len() == 2,
-            Op::Attention { .. } => ins.len() == 3,
+            Op::Attention { .. } | Op::LeanHeadSpecial { .. } => ins.len() == 3,
             _ => ins.len() == 1,
         };
         if !arity_ok {
@@ -361,6 +371,12 @@ impl Op {
                 targets,
                 chunk,
                 cap,
+            }
+            | Op::LeanHeadSpecial {
+                targets,
+                chunk,
+                cap,
+                ..
             } => {
                 let w = ins[1];
                 if x.len() != 2 || w.len() != 2 || x[1] != w[1] || w[0] == 0 {
@@ -377,6 +393,25 @@ impl Op {
                 }
                 if let Some(i) = targets.iter().find(|&&i| i as usize >= w[0]) {
                     return shape_err(self, format!("target {i} past V {}", w[0]));
+                }
+                if let Op::LeanHeadSpecial { special_start, .. } = self {
+                    let delta = ins[2];
+                    if delta.len() != 2 || delta[0] == 0 || delta[1] != w[1] {
+                        return shape_err(
+                            self,
+                            format!("special delta [S>0, D={}], got {:?}", w[1], delta),
+                        );
+                    }
+                    let end = special_start.checked_add(delta[0]);
+                    if end.is_none_or(|e| e > w[0]) {
+                        return shape_err(
+                            self,
+                            format!(
+                                "special_start={special_start} + S={} exceeds vocab V={}",
+                                delta[0], w[0]
+                            ),
+                        );
+                    }
                 }
                 Ok(vec![x[0]])
             }

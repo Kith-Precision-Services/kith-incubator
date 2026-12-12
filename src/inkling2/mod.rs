@@ -24,6 +24,7 @@
 
 pub mod adapter;
 pub mod attn;
+pub mod bake;
 pub mod body;
 pub mod config;
 pub mod dequant;
@@ -33,6 +34,7 @@ pub mod grad;
 pub mod held;
 pub mod iq2;
 pub mod load;
+pub mod pack_bf16;
 pub mod prove;
 pub mod real;
 pub mod recut;

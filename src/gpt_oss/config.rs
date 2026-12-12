@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 pub struct GptOssConfig {
     pub arch: String,
     pub hidden: usize,
+    /// MoE expert intermediate width `I` (`exp_gate`/`exp_up`: `[E, I, H]`, `exp_down`: `[E, H, I]`).
+    /// Defaults to `hidden` when omitted or zero for backward compatibility.
+    #[serde(default)]
+    pub moe_intermediate_size: usize,
     pub n_heads: usize,
     pub n_kv_heads: usize,
     pub head_dim: usize,
@@ -31,6 +35,7 @@ impl GptOssConfig {
         GptOssConfig {
             arch: "gpt-oss".to_string(),
             hidden: 2880,
+            moe_intermediate_size: 2880,
             n_heads: 64,
             n_kv_heads: 8,
             head_dim: 64,
@@ -51,11 +56,31 @@ impl GptOssConfig {
         }
     }
 
+    /// `gpt-oss-20b`: 24 layers alternating sliding-128 / full, H=2880, 64/8 heads (hd=64), 32 top-4 MXFP4 experts (I=2880).
+    pub fn gpt_oss_20b() -> Self {
+        GptOssConfig {
+            n_experts: 32,
+            n_layers: 24,
+            ..Self::gpt_oss_120b()
+        }
+    }
+
+    /// 12-layer depth-folded wide-expert GPT-OSS body (`12L, H=2880, 64/8 heads, hd=64, E=32, top_k=4, I=3328`).
+    pub fn gpt_oss_12l_wide() -> Self {
+        GptOssConfig {
+            moe_intermediate_size: 3328,
+            n_experts: 32,
+            n_layers: 12,
+            ..Self::gpt_oss_120b()
+        }
+    }
+
     /// Tiny synthetic config (`H=32` multiple of 32 for MXFP4 blocks) for fast CPU + Vulkan end-to-end tests.
     pub fn tiny() -> Self {
         GptOssConfig {
             arch: "gpt-oss".to_string(),
             hidden: 32,
+            moe_intermediate_size: 32,
             n_heads: 4,
             n_kv_heads: 2,
             head_dim: 8,
@@ -73,6 +98,15 @@ impl GptOssConfig {
             gate_max: 7.0,
             up_lim: 7.0,
             swiglu_alpha: 1.702,
+        }
+    }
+
+    /// Effective MoE expert intermediate width `I` (defaults to `hidden` when `moe_intermediate_size == 0`).
+    pub fn moe_inter(&self) -> usize {
+        if self.moe_intermediate_size == 0 {
+            self.hidden
+        } else {
+            self.moe_intermediate_size
         }
     }
 

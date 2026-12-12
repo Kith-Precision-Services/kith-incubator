@@ -433,6 +433,107 @@ impl LoopCtrlDeltas {
     }
 }
 
+/// Zero-initialized trainable F32 delta on `output.weight` rows `[start..end)` (`save(0) == bare`).
+/// Keeps all pretrained vocabulary rows outside `[start..end)` 100% frozen.
+#[derive(Clone)]
+pub struct SpecialHeadDelta {
+    pub start: usize,
+    pub end: usize,
+    pub d_model: usize,
+    /// `[end - start, d_model]` F32 leaf on `Tape<D>` (`None` when disabled / `start >= end`).
+    pub delta: Option<Tensor>,
+}
+
+impl SpecialHeadDelta {
+    pub fn empty() -> Self {
+        Self { start: 0, end: 0, d_model: 0, delta: None }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.delta.is_none()
+    }
+
+    pub fn n_special(&self) -> usize {
+        self.end.saturating_sub(self.start)
+    }
+
+    pub fn init_zero<D: Device + 'static>(
+        tape: &mut Tape<D>,
+        cfg: &RecutConfig,
+        start: usize,
+        end: usize,
+    ) -> Result<Self, String> {
+        if start >= end {
+            return Ok(Self::empty());
+        }
+        if end > cfg.vocab_unpadded {
+            return Err(format!(
+                "special_head range {start}..{end} exceeds vocab_unpadded {}",
+                cfg.vocab_unpadded
+            ));
+        }
+        let n_special = end - start;
+        let d_model = cfg.hidden;
+        let zeros = vec![0.0f64; n_special * d_model];
+        let delta = tape
+            .leaf(gguf::SPECIAL_HEAD_TENSOR_NAME, &[n_special, d_model], DType::F32, &zeros, Life::Persistent, true)
+            .map_err(|e| e.to_string())?;
+        Ok(Self { start, end, d_model, delta: Some(delta) })
+    }
+
+    pub fn param_tensors(&self) -> Vec<Tensor> {
+        match &self.delta {
+            Some(t) => vec![t.clone()],
+            None => Vec::new(),
+        }
+    }
+
+    /// Return `(rms, max_abs)` of the special-head delta values (`(0.0, 0.0)` when disabled).
+    pub fn stats<D: Device + 'static>(&self, tape: &Tape<D>) -> Result<(f64, f64), String> {
+        let Some(t) = self.delta.as_ref() else {
+            return Ok((0.0, 0.0));
+        };
+        let vs = tape.read(t).map_err(|e| e.to_string())?;
+        if vs.is_empty() {
+            return Ok((0.0, 0.0));
+        }
+        let ss: f64 = vs.iter().map(|v| v * v).sum();
+        let mx: f64 = vs.iter().map(|v| v.abs()).fold(0.0, f64::max);
+        Ok(((ss / vs.len() as f64).sqrt(), mx))
+    }
+
+    /// Export trained special-head deltas as an F32 GGUF v3 sidecar (`kps.special_head.{start,end}` +
+    /// `output.weight.special_delta` with GGUF `ne = [d_model, n_special]`).
+    pub fn export_gguf<D: Device + 'static>(&self, tape: &Tape<D>, arch: &str, path: &Path) -> Result<String, String> {
+        let Some(t) = self.delta.as_ref() else {
+            return Err("cannot export empty SpecialHeadDelta".into());
+        };
+        let n_special = self.n_special();
+        let vals: Vec<f32> = tape
+            .read(t)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let kv = vec![
+            ("general.type".to_string(), Value::Str("adapter".into())),
+            ("general.architecture".to_string(), Value::Str(arch.into())),
+            ("adapter.type".to_string(), Value::Str("special_head_delta".into())),
+            (gguf::SPECIAL_HEAD_KV_START.to_string(), Value::U32(self.start as u32)),
+            (gguf::SPECIAL_HEAD_KV_END.to_string(), Value::U32(self.end as u32)),
+        ];
+        let tensor = TypedTensor::from_shape(
+            gguf::SPECIAL_HEAD_TENSOR_NAME,
+            &[n_special, self.d_model],
+            TYPE_F32,
+            vals,
+        )
+        .map_err(|e| e.to_string())?;
+        let bytes = gguf::encode_typed(&kv, &[tensor]);
+        gguf::write_file_atomic(path, &bytes).map_err(|e| e.to_string())
+    }
+}
+
 #[derive(Clone)]
 pub enum LayerInNorm {
     Swa(Tensor),
@@ -624,43 +725,15 @@ impl RecutLora {
 pub type FoldedLora = HashMap<(usize, String), Vec<f32>>;
 
 pub fn load_folded_lora(path: &Path, scale: f32) -> Result<FoldedLora, String> {
-    let bytes = fs::read(path).map_err(|e| format!("read lora {}: {e}", path.display()))?;
-    let info = gguf::decode_any(&bytes).map_err(|e| format!("decode lora {}: {e}", path.display()))?;
-    let alpha = match info.get("adapter.lora.alpha") {
-        Some(Value::F32(v)) => *v,
-        _ => return Err(format!("lora {} missing f32 adapter.lora.alpha", path.display())),
-    };
+    let (deltas, _) = gguf::load_lora_deltas_f32(path, scale).map_err(|e| format!("lora {}: {e}", path.display()))?;
     let mut out: FoldedLora = HashMap::new();
-    for t in &info.tensors {
-        let Some(stem) = t.name.strip_suffix(".lora_a") else { continue };
-        let parts: Vec<&str> = stem.split('.').collect();
+    for (base_name, (_ne, vals)) in deltas {
+        let parts: Vec<&str> = base_name.split('.').collect();
         if parts.len() < 3 || parts[0] != "blk" {
             continue;
         }
         let Ok(il) = parts[1].parse::<usize>() else { continue };
-        let mod_name = parts[2].to_string();
-        let b_name = format!("{stem}.lora_b");
-        let a_vals = info.dequant_f32(&bytes, &t.name).map_err(|e| e.to_string())?;
-        let b_vals = info.dequant_f32(&bytes, &b_name).map_err(|e| e.to_string())?;
-        let b_info = info.tensor(&b_name).ok_or_else(|| format!("missing {b_name}"))?;
-        if t.ne.len() < 2 || b_info.ne.len() < 2 {
-            return Err(format!("lora {stem}: expected 2D tensors"));
-        }
-        let (in_d, rank) = (t.ne[0] as usize, t.ne[1] as usize);
-        let out_d = b_info.ne[1] as usize;
-        if rank == 0 || in_d == 0 || out_d == 0 {
-            return Err(format!("lora {stem}: invalid zero dimension ({in_d}, {rank}, {out_d})"));
-        }
-        let mult = scale * alpha / rank as f32;
-        let entry = out.entry((il, mod_name)).or_insert_with(|| vec![0.0f32; out_d * in_d]);
-        for o in 0..out_d {
-            for r in 0..rank {
-                let bv = b_vals[o * rank + r] * mult;
-                for i in 0..in_d {
-                    entry[o * in_d + i] += bv * a_vals[r * in_d + i];
-                }
-            }
-        }
+        out.insert((il, parts[2].to_string()), vals);
     }
     Ok(out)
 }
@@ -1494,10 +1567,36 @@ impl RecutTail {
         targets: &[u32],
         chunk: usize,
     ) -> CoreResult<Tensor> {
+        self.turn_logprobs_with_special(tape, h_norm, lo, targets, chunk, None)
+    }
+
+    /// Exact chunked per-token log-probs with optional trainable `SpecialHeadDelta` on vocab rows `[start..end)`.
+    pub fn turn_logprobs_with_special<D: Device + 'static>(
+        &self,
+        tape: &mut Tape<D>,
+        h_norm: &Tensor,
+        lo: usize,
+        targets: &[u32],
+        chunk: usize,
+        special_head: Option<&SpecialHeadDelta>,
+    ) -> CoreResult<Tensor> {
         let n_tgt = targets.len();
         let row_ids: Rc<[u32]> = Rc::from(((lo - 1) as u32..(lo - 1 + n_tgt) as u32).collect::<Vec<_>>());
         let h_slice = tape.op(Op::GetRows { ids: row_ids }, &[h_norm])?;
         let cap = (self.cfg.final_logit_softcap > 0.0).then_some(self.cfg.final_logit_softcap);
+        if let Some(sh) = special_head {
+            if let Some(delta_t) = sh.delta.as_ref() {
+                return tape.op(
+                    Op::LeanHeadSpecial {
+                        targets: Rc::from(targets.to_vec()),
+                        chunk,
+                        cap,
+                        special_start: sh.start,
+                    },
+                    &[&h_slice, &self.lm_head, delta_t],
+                );
+            }
+        }
         tape.op(Op::LeanHead { targets: Rc::from(targets.to_vec()), chunk, cap }, &[&h_slice, &self.lm_head])
     }
 }
@@ -2011,6 +2110,15 @@ pub struct RecutSitConfig {
     /// Optional separate peak LR for `LoopCtrlDeltas` (`0.0` = same as `lr`).
     #[serde(default)]
     pub loop_lr: f64,
+    /// Optional inclusive start vocab row for trainable `SpecialHeadDelta` (disabled when `start >= end`).
+    #[serde(default)]
+    pub special_head_start: usize,
+    /// Optional exclusive end vocab row for trainable `SpecialHeadDelta` (`0` = disabled).
+    #[serde(default)]
+    pub special_head_end: usize,
+    /// Optional separate peak LR for `SpecialHeadDelta` (`0.0` = same as `lr`).
+    #[serde(default)]
+    pub special_head_lr: f64,
 }
 
 fn default_ce_weight() -> f64 {
@@ -2031,12 +2139,18 @@ pub struct EpochRecord {
     pub loop_deltas_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_deltas_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_head_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub special_head_sha256: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_metrics<D: Device + 'static>(
     tail: &RecutTail,
     lora: Option<&RecutLora>,
     loop_deltas: Option<&LoopCtrlDeltas>,
+    special_head: Option<&SpecialHeadDelta>,
     tape: &mut Tape<D>,
     rows: &[SitRow],
     cache_dir: &Path,
@@ -2062,7 +2176,9 @@ fn eval_metrics<D: Device + 'static>(
         let h_norm = tail
             .forward_from_boundary_with_loop(tape, &h_t, &b_ts, lora, loop_deltas, true)
             .map_err(|e| e.to_string())?;
-        let lp_t = tail.turn_logprobs(tape, &h_norm, lo, tgt, chunk).map_err(|e| e.to_string())?;
+        let lp_t = tail
+            .turn_logprobs_with_special(tape, &h_norm, lo, tgt, chunk, special_head)
+            .map_err(|e| e.to_string())?;
         let lps = tape.read(&lp_t).map_err(|e| e.to_string())?;
         sum_nll += -lps.iter().sum::<f64>();
         sum_toks += tgt.len();
@@ -2114,23 +2230,49 @@ pub fn run_sit_with_loop<D: Device + 'static>(
     out_dir: &Path,
     cfg: &RecutSitConfig,
 ) -> Result<Vec<EpochRecord>, String> {
+    let empty_special = SpecialHeadDelta::empty();
+    run_sit_all(tail, lora, loop_deltas, &empty_special, tape, train_rows, val_rows, cache_dir, out_dir, cfg)
+}
+
+/// Unified sit driver supporting attention `RecutLora`, native `LoopCtrlDeltas`, trainable
+/// `SpecialHeadDelta` (`output.weight` rows `[start..end)`), and exact clamped-at-zero OPD (`teacher_lp`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_sit_all<D: Device + 'static>(
+    tail: &RecutTail,
+    lora: &RecutLora,
+    loop_deltas: &LoopCtrlDeltas,
+    special_head: &SpecialHeadDelta,
+    tape: &mut Tape<D>,
+    train_rows: &[SitRow],
+    val_rows: &[SitRow],
+    cache_dir: &Path,
+    out_dir: &Path,
+    cfg: &RecutSitConfig,
+) -> Result<Vec<EpochRecord>, String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let lora_params = lora.param_tensors();
     let loop_params = loop_deltas.param_tensors();
+    let special_params = special_head.param_tensors();
     let n_lora_p = lora_params.len();
-    if n_lora_p == 0 && loop_params.is_empty() {
-        return Err("REFUSED run_sit_with_loop: neither LoRA nor LoopCtrlDeltas has trainable parameters".into());
+    let n_loop_p = loop_params.len();
+    let n_special_p = special_params.len();
+    if n_lora_p == 0 && n_loop_p == 0 && n_special_p == 0 {
+        return Err("REFUSED run_sit_all: none of LoRA, LoopCtrlDeltas, or SpecialHeadDelta has trainable parameters".into());
     }
     let lora_sizes: Vec<usize> = lora_params.iter().map(|t| t.numel()).collect();
     let loop_sizes: Vec<usize> = loop_params.iter().map(|t| t.numel()).collect();
+    let special_sizes: Vec<usize> = special_params.iter().map(|t| t.numel()).collect();
     let mut opt_lora = AdamW::new(&lora_sizes);
     opt_lora.b2 = cfg.beta2;
     let mut opt_loop = AdamW::new(&loop_sizes);
     opt_loop.b2 = cfg.beta2;
+    let mut opt_special = AdamW::new(&special_sizes);
+    opt_special.b2 = cfg.beta2;
 
-    let mut params = Vec::with_capacity(n_lora_p + loop_params.len());
+    let mut params = Vec::with_capacity(n_lora_p + n_loop_p + n_special_p);
     params.extend(lora_params);
     params.extend(loop_params);
+    params.extend(special_params);
     let sizes: Vec<usize> = params.iter().map(|t| t.numel()).collect();
 
     let nb = tail.cfg.blocks_before(tail.start);
@@ -2139,19 +2281,22 @@ pub fn run_sit_with_loop<D: Device + 'static>(
     let total_steps = (steps_per_epoch * cfg.epochs as u64).max(1);
     let use_loop = !loop_deltas.is_empty();
     let use_lora = !lora.sites.is_empty();
+    let use_special = !special_head.is_empty();
     let eff_loop_lr = if cfg.loop_lr > 0.0 { cfg.loop_lr } else { cfg.lr };
+    let eff_special_lr = if cfg.special_head_lr > 0.0 { cfg.special_head_lr } else { cfg.lr };
 
     if !cfg.opd_weight.is_finite() || cfg.opd_weight < 0.0 || !cfg.ce_weight.is_finite() || cfg.ce_weight < 0.0 {
         return Err(format!("invalid loss weights: opd_weight={} ce_weight={}", cfg.opd_weight, cfg.ce_weight));
     }
 
-    // 1. Save(0) identity gate: zero-init LoRA + zero-init LoopCtrlDeltas MUST equal bare validation CE bit-for-bit!
+    // 1. Save(0) identity gate: zero-init LoRA + zero-init LoopCtrlDeltas + zero-init SpecialHeadDelta MUST equal bare CE!
     let eval_set = if val_rows.is_empty() { &train_rows[..train_rows.len().min(8)] } else { val_rows };
-    let (bare_ce, bare_adv, _) = eval_metrics(tail, None, None, tape, eval_set, cache_dir, cfg.lean_head_chunk)?;
+    let (bare_ce, bare_adv, _) = eval_metrics(tail, None, None, None, tape, eval_set, cache_dir, cfg.lean_head_chunk)?;
     let (init_ce, init_adv, has_val_opd) = eval_metrics(
         tail,
         use_lora.then_some(lora),
         use_loop.then_some(loop_deltas),
+        use_special.then_some(special_head),
         tape,
         eval_set,
         cache_dir,
@@ -2176,6 +2321,13 @@ pub fn run_sit_with_loop<D: Device + 'static>(
     } else {
         (None, None)
     };
+    let (ck0_sp, ck0_ssha) = if use_special {
+        let p = ck0_dir.join("special_head_deltas.gguf");
+        let s = special_head.export_gguf(tape, &tail.cfg.arch, &p)?;
+        (Some(p.display().to_string()), Some(s))
+    } else {
+        (None, None)
+    };
     let rec0 = EpochRecord {
         epoch: 0,
         opt_step: 0,
@@ -2186,11 +2338,14 @@ pub fn run_sit_with_loop<D: Device + 'static>(
         adapter_sha256: ck0_sha,
         loop_deltas_path: ck0_lp,
         loop_deltas_sha256: ck0_lsha,
+        special_head_path: ck0_sp,
+        special_head_sha256: ck0_ssha,
     };
     eprintln!(
-        "[recut-sit] save(0) PASS: bare_ce={bare_ce:.5} == init_ce={init_ce:.5} (val_opd_adv={bare_adv:.5}), lora_sites={} loop_layers={} opd_w={} ce_w={} total_steps={total_steps}",
+        "[recut-sit] save(0) PASS: bare_ce={bare_ce:.5} == init_ce={init_ce:.5} (val_opd_adv={bare_adv:.5}), lora_sites={} loop_layers={} special_head_rows={} opd_w={} ce_w={} total_steps={total_steps}",
         lora.sites.len(),
         loop_deltas.layers.len(),
+        special_head.n_special(),
         cfg.opd_weight,
         cfg.ce_weight
     );
@@ -2250,7 +2405,16 @@ pub fn run_sit_with_loop<D: Device + 'static>(
                     cfg.checkpoint_layers,
                 )
                 .map_err(|e| e.to_string())?;
-            let lp_t = tail.turn_logprobs(tape, &h_norm, lo, tgt, cfg.lean_head_chunk).map_err(|e| e.to_string())?;
+            let lp_t = tail
+                .turn_logprobs_with_special(
+                    tape,
+                    &h_norm,
+                    lo,
+                    tgt,
+                    cfg.lean_head_chunk,
+                    use_special.then_some(special_head),
+                )
+                .map_err(|e| e.to_string())?;
             let lps = tape.read(&lp_t).map_err(|e| e.to_string())?;
             let row_nll = -lps.iter().sum::<f64>();
             if !row_nll.is_finite() {
@@ -2321,21 +2485,28 @@ pub fn run_sit_with_loop<D: Device + 'static>(
                 opt_step += 1;
                 let lr_lora = if cfg.constant_lr { cfg.lr } else { lr_at(opt_step, cfg.lr, cfg.warmup_steps, total_steps) };
                 let lr_loop = if cfg.constant_lr { eff_loop_lr } else { lr_at(opt_step, eff_loop_lr, cfg.warmup_steps, total_steps) };
+                let lr_special = if cfg.constant_lr { eff_special_lr } else { lr_at(opt_step, eff_special_lr, cfg.warmup_steps, total_steps) };
 
                 let mut ps: Vec<Vec<f32>> = params
                     .iter()
                     .map(|t| Ok(tape.read(t)?.into_iter().map(|v| v as f32).collect()))
                     .collect::<CoreResult<Vec<_>>>()
                     .map_err(|e| e.to_string())?;
+                let loop_end_idx = n_lora_p + n_loop_p;
                 if n_lora_p > 0 {
                     let mut p_refs: Vec<&mut [f32]> = ps[..n_lora_p].iter_mut().map(|v| v.as_mut_slice()).collect();
                     let g_refs: Vec<&[f32]> = acc_g[..n_lora_p].iter().map(|v| v.as_slice()).collect();
                     opt_lora.step(&mut p_refs, &g_refs, lr_lora);
                 }
-                if ps.len() > n_lora_p {
-                    let mut p_refs: Vec<&mut [f32]> = ps[n_lora_p..].iter_mut().map(|v| v.as_mut_slice()).collect();
-                    let g_refs: Vec<&[f32]> = acc_g[n_lora_p..].iter().map(|v| v.as_slice()).collect();
+                if n_loop_p > 0 {
+                    let mut p_refs: Vec<&mut [f32]> = ps[n_lora_p..loop_end_idx].iter_mut().map(|v| v.as_mut_slice()).collect();
+                    let g_refs: Vec<&[f32]> = acc_g[n_lora_p..loop_end_idx].iter().map(|v| v.as_slice()).collect();
                     opt_loop.step(&mut p_refs, &g_refs, lr_loop);
+                }
+                if n_special_p > 0 {
+                    let mut p_refs: Vec<&mut [f32]> = ps[loop_end_idx..].iter_mut().map(|v| v.as_mut_slice()).collect();
+                    let g_refs: Vec<&[f32]> = acc_g[loop_end_idx..].iter().map(|v| v.as_slice()).collect();
+                    opt_special.step(&mut p_refs, &g_refs, lr_special);
                 }
                 if cfg.weight_clip > 0.0 {
                     let lim = cfg.weight_clip;
@@ -2355,17 +2526,21 @@ pub fn run_sit_with_loop<D: Device + 'static>(
                 in_accum = 0;
 
                 let loop_st = if use_loop { Some(loop_deltas.stats(tape)?) } else { None };
+                let (spec_rms, spec_max) = if use_special { special_head.stats(tape)? } else { (0.0, 0.0) };
                 let line = serde_json::json!({
                     "epoch": ep,
                     "row_in_epoch": step_i + 1,
                     "opt_step": opt_step,
                     "lr": lr_lora,
                     "loop_lr": lr_loop,
+                    "special_head_lr": lr_special,
                     "grad_norm": gn,
                     "row_ce": row_nll / tgt.len().max(1) as f64,
                     "row_opd_adv": row_adv / tgt.len().max(1) as f64,
                     "row_opd_lift_frac": (row_lifted as f64) / (tgt.len().max(1) as f64),
                     "loop_stats": loop_st,
+                    "special_head_rms": spec_rms,
+                    "special_head_max": spec_max,
                 });
                 writeln!(log_file, "{line}").map_err(|e| e.to_string())?;
             }
@@ -2376,6 +2551,7 @@ pub fn run_sit_with_loop<D: Device + 'static>(
             tail,
             use_lora.then_some(lora),
             use_loop.then_some(loop_deltas),
+            use_special.then_some(special_head),
             tape,
             eval_set,
             cache_dir,
@@ -2414,6 +2590,17 @@ pub fn run_sit_with_loop<D: Device + 'static>(
         } else {
             (None, None)
         };
+        let (sp_path_s, sp_sha) = if use_special {
+            let sp_path = ck_dir.join("special_head_deltas.gguf");
+            let s = special_head.export_gguf(tape, &tail.cfg.arch, &sp_path)?;
+            let _ = special_head.export_gguf(tape, &tail.cfg.arch, &out_dir.join("latest_special_head_deltas.gguf"))?;
+            if is_best {
+                let _ = special_head.export_gguf(tape, &tail.cfg.arch, &out_dir.join("best_special_head_deltas.gguf"))?;
+            }
+            (Some(sp_path.display().to_string()), Some(s))
+        } else {
+            (None, None)
+        };
         let rec = EpochRecord {
             epoch: ep,
             opt_step,
@@ -2424,6 +2611,8 @@ pub fn run_sit_with_loop<D: Device + 'static>(
             adapter_sha256: sha,
             loop_deltas_path: lp_path_s,
             loop_deltas_sha256: lp_sha,
+            special_head_path: sp_path_s,
+            special_head_sha256: sp_sha,
         };
         fs::write(ck_dir.join("checkpoint.json"), serde_json::to_string_pretty(&rec).unwrap()).map_err(|e| e.to_string())?;
         eprintln!(
@@ -2557,10 +2746,43 @@ pub fn load_loop_deltas_gguf<D: Device + 'static>(tape: &mut Tape<D>, path: &Pat
     Ok(LoopCtrlDeltas { layers })
 }
 
+/// Load a saved `special_head_deltas.gguf` onto `tape`, scaled by `scale`.
+pub fn load_special_head_gguf<D: Device + 'static>(
+    tape: &mut Tape<D>,
+    cfg: &RecutConfig,
+    path: &Path,
+    scale: f64,
+) -> Result<SpecialHeadDelta, String> {
+    let data = gguf::load_special_head_delta_f32(path, scale as f32)
+        .map_err(|e| format!("load special_head {}: {e}", path.display()))?;
+    if data.d_model != cfg.hidden {
+        return Err(format!(
+            "special_head {}: d_model {} != model hidden {}",
+            path.display(),
+            data.d_model,
+            cfg.hidden
+        ));
+    }
+    if data.end > cfg.vocab_unpadded {
+        return Err(format!(
+            "special_head {}: end {} > model vocab_unpadded {}",
+            path.display(),
+            data.end,
+            cfg.vocab_unpadded
+        ));
+    }
+    let seq = INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let n_special = data.end - data.start;
+    let t = upload_f32(tape, &format!("ev{seq}_{}", gguf::SPECIAL_HEAD_TENSOR_NAME), &[n_special, data.d_model], &data.delta)?;
+    Ok(SpecialHeadDelta { start: data.start, end: data.end, d_model: data.d_model, delta: Some(t) })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScaleEvalPoint {
     pub lora_scale: f64,
     pub loop_scale: f64,
+    #[serde(default)]
+    pub special_head_scale: f64,
     pub val_ce: f64,
     pub val_opd_adv: f64,
 }
@@ -2577,8 +2799,25 @@ pub fn eval_scale_sweep<D: Device + 'static>(
     pairs: &[(f64, f64)],
     chunk: usize,
 ) -> Result<Vec<ScaleEvalPoint>, String> {
-    let mut out = Vec::with_capacity(pairs.len());
-    for &(ls, lps) in pairs {
+    let triples: Vec<(f64, f64, f64)> = pairs.iter().map(|&(a, b)| (a, b, 0.0)).collect();
+    eval_scale_sweep_with_special(tail, tape, rows, cache_dir, lora_path, loop_path, None, &triples, chunk)
+}
+
+/// Evaluate held-out rows across `(lora_scale, loop_scale, special_head_scale)` triples loading `RecutTail` once.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_scale_sweep_with_special<D: Device + 'static>(
+    tail: &RecutTail,
+    tape: &mut Tape<D>,
+    rows: &[SitRow],
+    cache_dir: &Path,
+    lora_path: Option<&Path>,
+    loop_path: Option<&Path>,
+    special_head_path: Option<&Path>,
+    triples: &[(f64, f64, f64)],
+    chunk: usize,
+) -> Result<Vec<ScaleEvalPoint>, String> {
+    let mut out = Vec::with_capacity(triples.len());
+    for &(ls, lps, sps) in triples {
         let lora = if ls != 0.0 {
             match lora_path {
                 Some(p) => Some(load_lora_gguf(tape, p, ls)?),
@@ -2595,9 +2834,26 @@ pub fn eval_scale_sweep<D: Device + 'static>(
         } else {
             None
         };
-        let (val_ce, val_opd_adv, _) = eval_metrics(tail, lora.as_ref(), ldelta.as_ref(), tape, rows, cache_dir, chunk)?;
-        eprintln!("[recut-eval] lora={ls:.3} loop={lps:.3} -> val_ce={val_ce:.5} val_opd_adv={val_opd_adv:.5}");
-        out.push(ScaleEvalPoint { lora_scale: ls, loop_scale: lps, val_ce, val_opd_adv });
+        let sdelta = if sps != 0.0 {
+            match special_head_path {
+                Some(p) => Some(load_special_head_gguf(tape, &tail.cfg, p, sps)?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let (val_ce, val_opd_adv, _) =
+            eval_metrics(tail, lora.as_ref(), ldelta.as_ref(), sdelta.as_ref(), tape, rows, cache_dir, chunk)?;
+        eprintln!(
+            "[recut-eval] lora={ls:.3} loop={lps:.3} special_head={sps:.3} -> val_ce={val_ce:.5} val_opd_adv={val_opd_adv:.5}"
+        );
+        out.push(ScaleEvalPoint {
+            lora_scale: ls,
+            loop_scale: lps,
+            special_head_scale: sps,
+            val_ce,
+            val_opd_adv,
+        });
     }
     Ok(out)
 }
@@ -3051,5 +3307,411 @@ mod tests {
             let max_d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
             assert!(max_d < 1e-4, "Looped Metal vs CPU {tag}: max_d={max_d}");
         }
+    }
+
+    #[test]
+    fn recut_sit_lora_only_with_loop_ctrl_disabled_0_0() {
+        let cfg = tiny_looped_cfg();
+        assert!(cfg.is_looped());
+        let tail_start = 4; // strictly after loop_end (4), e.g. L20..L24 on 24L looped body
+        let mut tape = Tape::new(CpuDevice::<f32>::new());
+        let tail = synthetic_tail(&cfg, tail_start, &mut tape, 20261212);
+        let lora = RecutLora::init_zero(
+            &mut tape,
+            &cfg,
+            tail_start,
+            cfg.n_layers,
+            &[LoraProj::Q, LoraProj::K, LoraProj::V, LoraProj::O],
+            2,
+            4.0,
+            123,
+        )
+        .unwrap();
+        let loop_deltas = LoopCtrlDeltas::init_zero(&mut tape, &cfg, 0, 0).unwrap();
+        assert!(loop_deltas.is_empty(), "0..0 must allocate zero loop-controller deltas");
+        assert!(loop_deltas.param_tensors().is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let out_dir = dir.path().join("sit_out");
+        let nb = cfg.blocks_before(tail_start);
+        assert_eq!(nb, 2);
+
+        let mut rng = ChaCha20Rng::seed_from_u64(808);
+        let rows: Vec<SitRow> = (0..3)
+            .map(|i| {
+                let prompt = vec![1u32, 2, 3];
+                let turn = vec![(4 + i) as u32, (7 + i) as u32];
+                let t = prompt.len() + turn.len();
+                let h: Vec<f32> = rand_f64(&mut rng, t * cfg.hidden, 0.3).into_iter().map(|v| v as f32).collect();
+                let blks: Vec<Vec<f32>> = (0..nb)
+                    .map(|_| rand_f64(&mut rng, t * cfg.hidden, 0.3).into_iter().map(|v| v as f32).collect())
+                    .collect();
+                save_boundary_f32(&boundary_cache_path(&cache_dir, i), &h, &blks).unwrap();
+                SitRow {
+                    row: i,
+                    id: format!("r{i}"),
+                    prompt_ids: prompt,
+                    turn_ids: turn,
+                    ids: Vec::new(),
+                    lo: 0,
+                    weight: 1.0,
+                    teacher_lp: None,
+                }
+            })
+            .collect();
+
+        let scfg = RecutSitConfig {
+            tail_start,
+            lora_start: tail_start,
+            lora_end: cfg.n_layers,
+            targets: "q,k,v,o".into(),
+            rank: 2,
+            alpha: 4.0,
+            epochs: 1,
+            grad_accum: 2,
+            lr: 1e-3,
+            beta2: 0.999,
+            constant_lr: true,
+            no_shuffle: true,
+            weight_clip: 0.0,
+            warmup_steps: 0,
+            max_grad_norm: 1.0,
+            lean_head_chunk: 8,
+            seed: 42,
+            checkpoint_layers: true,
+            opd_weight: 0.0,
+            ce_weight: 1.0,
+            loop_ctrl_start: 0,
+            loop_ctrl_end: 0,
+            loop_lr: 0.0,
+            special_head_start: 0,
+            special_head_end: 0,
+            special_head_lr: 0.0,
+        };
+
+        let recs = run_sit_with_loop(
+            &tail,
+            &lora,
+            &loop_deltas,
+            &mut tape,
+            &rows[..2],
+            &rows[2..],
+            &cache_dir,
+            &out_dir,
+            &scfg,
+        )
+        .unwrap();
+        assert_eq!(recs.len(), 2, "epoch 0 + epoch 1");
+        for r in &recs {
+            assert!(r.loop_deltas_path.is_none(), "0..0 must not export loop_deltas.gguf");
+            assert!(r.loop_deltas_sha256.is_none());
+            assert!(Path::new(&r.adapter_path).is_file(), "must export adapter.gguf");
+        }
+        assert!(!out_dir.join("latest_loop_deltas.gguf").exists());
+        assert!(out_dir.join("latest.gguf").is_file());
+    }
+
+    #[test]
+    fn recut_special_head_f64_finite_diff_gradcheck_and_save0() {
+        let mut cfg = tiny_cfg();
+        // Use a tighter softcap so softcap derivative (1 - tanh^2) is strongly non-trivial
+        cfg.final_logit_softcap = 3.0;
+        let mut tape = Tape::new(CpuDevice::<f64>::new());
+        let tail = synthetic_tail(&cfg, 2, &mut tape, 20261212);
+        let lora = RecutLora::init_zero(&mut tape, &cfg, 2, 4, &[LoraProj::O], 2, 4.0, 77).unwrap();
+        let spec_start = 22usize;
+        let spec_end = 29usize;
+        let special = SpecialHeadDelta::init_zero(&mut tape, &cfg, spec_start, spec_end).unwrap();
+
+        let mut rng = ChaCha20Rng::seed_from_u64(404);
+        let t = 6usize;
+        let h0 = rand_f64(&mut rng, t * cfg.hidden, 0.7);
+        let b0 = rand_f64(&mut rng, t * cfg.hidden, 0.7);
+        // Mix of normal tokens (3, 11) and special tokens (23, 27)
+        let tgts = [23u32, 11, 27, 3];
+
+        let eval_lp = |tp: &mut Tape<CpuDevice<f64>>, use_special: bool| -> Vec<f64> {
+            let ht = tp.input("h", &[t, cfg.hidden], DType::F32, &h0).unwrap();
+            let bt = tp.input("b0", &[t, cfg.hidden], DType::F32, &b0).unwrap();
+            let hn = tail.forward_from_boundary(tp, &ht, &[bt], Some(&lora), true).unwrap();
+            let lp = tail
+                .turn_logprobs_with_special(tp, &hn, 2, &tgts, 2, use_special.then_some(&special))
+                .unwrap();
+            let v = tp.read(&lp).unwrap();
+            tp.end_step().unwrap();
+            v
+        };
+
+        // 1. save(0) identity: delta == 0 MUST match bare exactly
+        let lp_bare = eval_lp(&mut tape, false);
+        let lp_zero = eval_lp(&mut tape, true);
+        for (a, b) in lp_bare.iter().zip(&lp_zero) {
+            assert!((a - b).abs() < 1e-12, "special_head save(0) mismatch: {a} vs {b}");
+        }
+
+        // 2. Perturb special_head.delta and LoRA B so both d_delta and d_h (via d_raw_spec @ delta) are active
+        let sp_t = special.delta.as_ref().unwrap().clone();
+        let sp_v = rand_f64(&mut rng, sp_t.numel(), 0.4);
+        tape.dev.upload(&sp_t, &sp_v).unwrap();
+        for s in &lora.sites {
+            let bv = rand_f64(&mut rng, s.b.numel(), 0.08);
+            tape.dev.upload(&s.b, &bv).unwrap();
+        }
+
+        let seed = vec![-1.0 / tgts.len() as f64; tgts.len()];
+        let ht = tape.input("h", &[t, cfg.hidden], DType::F32, &h0).unwrap();
+        let bt = tape.input("b0", &[t, cfg.hidden], DType::F32, &b0).unwrap();
+        let hn = tail.forward_from_boundary(&mut tape, &ht, &[bt], Some(&lora), true).unwrap();
+        let lp = tail.turn_logprobs_with_special(&mut tape, &hn, 2, &tgts, 2, Some(&special)).unwrap();
+        tape.backward(&lp, Some(&seed)).unwrap();
+        let g_spec = tape.read(&tape.grad(&sp_t).unwrap()).unwrap();
+        let g_lora_b = tape.read(&tape.grad(&lora.sites[0].b).unwrap()).unwrap();
+        tape.end_step().unwrap();
+
+        let eps = 1e-6;
+        let mut max_rel_err = 0.0f64;
+        for (label, param, ga, idxs) in [
+            ("special_head.delta", &sp_t, &g_spec, vec![0usize, 17, sp_t.numel() / 2, sp_t.numel() - 1]),
+            ("lora.o.b", &lora.sites[0].b, &g_lora_b, vec![0usize, lora.sites[0].b.numel() - 1]),
+        ] {
+            let mut cur = tape.read(param).unwrap();
+            for idx in idxs {
+                let orig = cur[idx];
+                cur[idx] = orig + eps;
+                tape.dev.upload(param, &cur).unwrap();
+                let loss_p = -eval_lp(&mut tape, true).iter().sum::<f64>() / tgts.len() as f64;
+                cur[idx] = orig - eps;
+                tape.dev.upload(param, &cur).unwrap();
+                let loss_m = -eval_lp(&mut tape, true).iter().sum::<f64>() / tgts.len() as f64;
+                cur[idx] = orig;
+                tape.dev.upload(param, &cur).unwrap();
+                let num = (loss_p - loss_m) / (2.0 * eps);
+                let rel = (ga[idx] - num).abs() / (1e-8 + num.abs().max(ga[idx].abs()));
+                max_rel_err = max_rel_err.max(rel);
+                assert!(
+                    rel < 1e-3,
+                    "gradcheck {label}[{idx}]: analytic={} num={} rel_err={rel}",
+                    ga[idx],
+                    num
+                );
+            }
+        }
+        assert!(max_rel_err < 1e-4, "expected tight f64 finite-diff match, got max_rel_err={max_rel_err}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recut_special_head_metal_matches_cpu_fwd_and_bwd() {
+        let mut cfg = tiny_cfg();
+        cfg.final_logit_softcap = 3.0;
+        let mut tc = Tape::new(CpuDevice::<f32>::new());
+        let mut tm = Tape::new(crate::metal::MetalDevice::new().expect("Metal device"));
+        let tail_c = synthetic_tail(&cfg, 2, &mut tc, 7171);
+        let tail_m = synthetic_tail(&cfg, 2, &mut tm, 7171);
+        let lora_c = RecutLora::init_zero(&mut tc, &cfg, 2, 4, &[LoraProj::O], 2, 4.0, 77).unwrap();
+        let lora_m = RecutLora::init_zero(&mut tm, &cfg, 2, 4, &[LoraProj::O], 2, 4.0, 77).unwrap();
+        let sc = SpecialHeadDelta::init_zero(&mut tc, &cfg, 22, 29).unwrap();
+        let sm = SpecialHeadDelta::init_zero(&mut tm, &cfg, 22, 29).unwrap();
+
+        let mut rng = ChaCha20Rng::seed_from_u64(8181);
+        let sp_v = rand_f64(&mut rng, sc.delta.as_ref().unwrap().numel(), 0.35);
+        tc.dev.upload(sc.delta.as_ref().unwrap(), &sp_v).unwrap();
+        tm.dev.upload(sm.delta.as_ref().unwrap(), &sp_v).unwrap();
+        for (lc, lm) in lora_c.sites.iter().zip(&lora_m.sites) {
+            let bv = rand_f64(&mut rng, lc.b.numel(), 0.08);
+            tc.dev.upload(&lc.b, &bv).unwrap();
+            tm.dev.upload(&lm.b, &bv).unwrap();
+        }
+        let t = 6usize;
+        let h0 = rand_f64(&mut rng, t * cfg.hidden, 0.5);
+        let b0 = rand_f64(&mut rng, t * cfg.hidden, 0.5);
+        let tgts = [23u32, 11, 27, 3];
+        let seed = vec![-1.0 / tgts.len() as f64; tgts.len()];
+
+        fn run_one<D: Device + 'static>(
+            tape: &mut Tape<D>,
+            tail: &RecutTail,
+            lora: &RecutLora,
+            spec: &SpecialHeadDelta,
+            t: usize,
+            hidden: usize,
+            h0: &[f64],
+            b0: &[f64],
+            tgts: &[u32],
+            seed: &[f64],
+        ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+            let ht = tape.input("h", &[t, hidden], DType::F32, h0).unwrap();
+            let bt = tape.input("b0", &[t, hidden], DType::F32, b0).unwrap();
+            let hn = tail.forward_from_boundary(tape, &ht, &[bt], Some(lora), true).unwrap();
+            let lp = tail.turn_logprobs_with_special(tape, &hn, 2, tgts, 2, Some(spec)).unwrap();
+            let lpv = tape.read(&lp).unwrap();
+            tape.backward(&lp, Some(seed)).unwrap();
+            let gsp = tape.read(&tape.grad(spec.delta.as_ref().unwrap()).unwrap()).unwrap();
+            let gb = tape.read(&tape.grad(&lora.sites[0].b).unwrap()).unwrap();
+            tape.end_step().unwrap();
+            (lpv, gsp, gb)
+        }
+
+        let (lpc, gspc, gbc) = run_one(&mut tc, &tail_c, &lora_c, &sc, t, cfg.hidden, &h0, &b0, &tgts, &seed);
+        let (lpm, gspm, gbm) = run_one(&mut tm, &tail_m, &lora_m, &sm, t, cfg.hidden, &h0, &b0, &tgts, &seed);
+        for (tag, a, b) in [("lp", lpc, lpm), ("d_special", gspc, gspm), ("d_lora_b", gbc, gbm)] {
+            let max_d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
+            assert!(max_d < 1e-4, "SpecialHead Metal vs CPU {tag}: max_d={max_d}");
+        }
+    }
+
+    fn run_tiny_special_head_sit_e2e<D: Device + 'static>(dev: D) {
+        let cfg = tiny_cfg();
+        let tail_start = 2;
+        let spec_start = 22;
+        let spec_end = 29;
+        let mut tape = Tape::new(dev);
+        let tail = synthetic_tail(&cfg, tail_start, &mut tape, 20261212);
+        let lora = RecutLora::init_zero(
+            &mut tape,
+            &cfg,
+            tail_start,
+            cfg.n_layers,
+            &[LoraProj::Q, LoraProj::O],
+            2,
+            4.0,
+            123,
+        )
+        .unwrap();
+        let loop_deltas = LoopCtrlDeltas::empty();
+        let special_head = SpecialHeadDelta::init_zero(&mut tape, &cfg, spec_start, spec_end).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let out_dir = dir.path().join("sit_out");
+        let nb = cfg.blocks_before(tail_start);
+
+        let mut rng = ChaCha20Rng::seed_from_u64(909);
+        let rows: Vec<SitRow> = (0..4)
+            .map(|i| {
+                let prompt = vec![1u32, 2, 3];
+                let turn = vec![(22 + (i % 7)) as u32, (24 + (i % 5)) as u32, (5 + i) as u32];
+                let t = prompt.len() + turn.len();
+                let h: Vec<f32> = rand_f64(&mut rng, t * cfg.hidden, 0.4).into_iter().map(|v| v as f32).collect();
+                let blks: Vec<Vec<f32>> = (0..nb)
+                    .map(|_| rand_f64(&mut rng, t * cfg.hidden, 0.4).into_iter().map(|v| v as f32).collect())
+                    .collect();
+                save_boundary_f32(&boundary_cache_path(&cache_dir, i), &h, &blks).unwrap();
+                SitRow {
+                    row: i,
+                    id: format!("r{i}"),
+                    prompt_ids: prompt,
+                    turn_ids: turn,
+                    ids: Vec::new(),
+                    lo: 0,
+                    weight: 1.0,
+                    teacher_lp: None,
+                }
+            })
+            .collect();
+
+        let scfg = RecutSitConfig {
+            tail_start,
+            lora_start: tail_start,
+            lora_end: cfg.n_layers,
+            targets: "q,o".into(),
+            rank: 2,
+            alpha: 4.0,
+            epochs: 4,
+            grad_accum: 2,
+            lr: 5e-3,
+            beta2: 0.999,
+            constant_lr: false,
+            no_shuffle: true,
+            weight_clip: 0.0,
+            warmup_steps: 1,
+            max_grad_norm: 1.0,
+            lean_head_chunk: 4,
+            seed: 42,
+            checkpoint_layers: true,
+            opd_weight: 0.0,
+            ce_weight: 1.0,
+            loop_ctrl_start: 0,
+            loop_ctrl_end: 0,
+            loop_lr: 0.0,
+            special_head_start: spec_start,
+            special_head_end: spec_end,
+            special_head_lr: 2e-2,
+        };
+
+        let recs = run_sit_all(
+            &tail,
+            &lora,
+            &loop_deltas,
+            &special_head,
+            &mut tape,
+            &rows[..3],
+            &rows[..1],
+            &cache_dir,
+            &out_dir,
+            &scfg,
+        )
+        .unwrap();
+        assert_eq!(recs.len(), 5, "epoch 0 + 4 epochs");
+        assert!(
+            recs.last().unwrap().train_ce < recs[0].train_ce,
+            "train_ce must decrease: init={} final={}",
+            recs[0].train_ce,
+            recs.last().unwrap().train_ce
+        );
+        assert!(
+            recs.last().unwrap().val_ce < recs[0].val_ce,
+            "val_ce must decrease so best checkpoint is written"
+        );
+
+        let latest_sp = out_dir.join("latest_special_head_deltas.gguf");
+        let best_sp = out_dir.join("best_special_head_deltas.gguf");
+        assert!(latest_sp.is_file(), "must write latest_special_head_deltas.gguf");
+        assert!(best_sp.is_file(), "must write best_special_head_deltas.gguf");
+        assert!(out_dir.join("ckpt-epoch-00/special_head_deltas.gguf").is_file());
+        assert!(out_dir.join("ckpt-epoch-04/special_head_deltas.gguf").is_file());
+
+        let loaded = gguf::load_special_head_delta_f32(&latest_sp, 1.0).unwrap();
+        assert_eq!(loaded.start, spec_start);
+        assert_eq!(loaded.end, spec_end);
+        assert_eq!(loaded.d_model, cfg.hidden);
+        let rms = (loaded.delta.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            / loaded.delta.len() as f64)
+            .sqrt();
+        assert!(rms > 1e-4, "trained special_head delta must be non-zero, got rms={rms}");
+
+        // Verify train.jsonl logged special_head_rms and special_head_max
+        let log_txt = fs::read_to_string(out_dir.join("train.jsonl")).unwrap();
+        let last_log: serde_json::Value = serde_json::from_str(log_txt.lines().last().unwrap()).unwrap();
+        assert!(last_log["special_head_rms"].as_f64().unwrap() > 0.0);
+        assert!(last_log["special_head_max"].as_f64().unwrap() > 0.0);
+
+        // Verify recut-eval with --special-head reproduces final epoch val_ce
+        let eval_pts = eval_scale_sweep_with_special(
+            &tail,
+            &mut tape,
+            &rows[..1],
+            &cache_dir,
+            Some(&out_dir.join("latest.gguf")),
+            None,
+            Some(&latest_sp),
+            &[(0.0, 0.0, 0.0), (1.0, 0.0, 1.0)],
+            4,
+        )
+        .unwrap();
+        assert!((eval_pts[0].val_ce - recs[0].val_ce).abs() < 1e-4);
+        assert!((eval_pts[1].val_ce - recs.last().unwrap().val_ce).abs() < 1e-4);
+    }
+
+    #[test]
+    fn recut_sit_special_head_e2e_cpu() {
+        run_tiny_special_head_sit_e2e(CpuDevice::<f32>::new());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn recut_sit_special_head_e2e_metal() {
+        run_tiny_special_head_sit_e2e(crate::metal::MetalDevice::new().expect("Metal device"));
     }
 }

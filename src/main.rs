@@ -49,17 +49,29 @@ enum Verb {
     /// Run a GPT-OSS controllers-first loop sit with clamped-at-zero OPD and GGUF LoRA output
     GptOssLoopSit(GptOssLoopSitCli),
     /// Layer-by-layer parity forward on a quantized Inkling GGUF
+    #[command(alias = "recut-parity")]
     MoeRecutParity(RecutParityCli),
     /// Build an Inkling boundary hidden-state cache from GGUF
+    #[command(alias = "recut-cache")]
     MoeRecutCache(RecutCacheCli),
     /// Tokenize rendered text rows into prompt_ids and turn_ids using tokenizer.json
+    #[command(alias = "recut-tokenize")]
     MoeRecutTokenize(RecutTokenizeCli),
     /// Score exact per-token teacher log-probs layer-by-layer for clamped-at-zero OPD
+    #[command(alias = "recut-score-teacher")]
     MoeRecutScoreTeacher(RecutScoreTeacherCli),
     /// Run an Inkling tail LoRA + native loop-controller + OPD sit over a boundary cache (Metal or CPU)
+    #[command(alias = "recut-sit")]
     MoeRecutSit(RecutSitCli),
-    /// Held-out validation CE and OPD advantage scale sweep for saved LoRA and loop-delta sidecars
+    /// Held-out validation CE and OPD advantage scale sweep for saved LoRA, loop-delta, and special-head sidecars
+    #[command(alias = "recut-eval")]
     MoeRecutEval(RecutEvalCli),
+    /// Stream-bake LoRA adapters, direct F32 loop deltas, and/or special-token `lm_head` row-slice deltas into a base GGUF
+    #[command(alias = "moe-recut-bake")]
+    RecutBake(RecutBakeCli),
+    /// Pure-Rust multi-threaded Inkling-2 safetensors -> BF16/F32 GGUF packer
+    #[command(alias = "moe-recut-pack-bf16")]
+    RecutPackBf16(RecutPackBf16Cli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -1132,7 +1144,13 @@ struct RecutEvalCli {
     lora: Option<PathBuf>,
     #[arg(long)]
     loop_deltas: Option<PathBuf>,
-    /// Comma-separated `lora_scale:loop_scale` pairs (e.g. `0:0,1:0,0:1,0:0.25,1:0.25`)
+    /// Optional special-token `lm_head` row-slice delta GGUF (`special_head_deltas.gguf`)
+    #[arg(long)]
+    special_head: Option<PathBuf>,
+    /// Scale multiplier applied to `--special-head` (when `--scales` uses 2-part `lora:loop` pairs)
+    #[arg(long, default_value_t = 1.0)]
+    special_head_scale: f32,
+    /// Comma-separated `lora:loop` or `lora:loop:special` scale tuples (e.g. `0:0,1:0,0:1,1:1`)
     #[arg(long, default_value = "0:0,1:0,0:1,0:0.25,0.5:0.25,1:0.25,1:1")]
     scales: String,
     #[arg(long, default_value_t = 64)]
@@ -1147,29 +1165,43 @@ fn recut_eval(a: RecutEvalCli) -> u8 {
     use incubator::gpt_oss::sit::load_rows_jsonl;
     use incubator::inkling2::recut::{self, RecutTail};
     let run = || -> Result<Vec<recut::ScaleEvalPoint>, String> {
+        if !a.special_head_scale.is_finite() {
+            return Err(format!("--special-head-scale must be finite, got {}", a.special_head_scale));
+        }
         let rows = load_rows_jsonl(&a.rows)?;
         let n_val = a.val_rows.min(rows.len());
         let eval_rows = &rows[rows.len() - n_val..];
-        let mut pairs = Vec::new();
+        let default_spec = if a.special_head.is_some() { a.special_head_scale as f64 } else { 0.0 };
+        let mut triples = Vec::new();
         for tok in a.scales.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            let (ls, lps) = tok.split_once(':').ok_or_else(|| format!("bad scale pair {tok:?}"))?;
-            pairs.push((
-                ls.parse::<f64>().map_err(|e| e.to_string())?,
-                lps.parse::<f64>().map_err(|e| e.to_string())?,
-            ));
+            let parts: Vec<&str> = tok.split(':').collect();
+            match parts.as_slice() {
+                [ls, lps] => triples.push((
+                    ls.parse::<f64>().map_err(|e| e.to_string())?,
+                    lps.parse::<f64>().map_err(|e| e.to_string())?,
+                    default_spec,
+                )),
+                [ls, lps, sps] => triples.push((
+                    ls.parse::<f64>().map_err(|e| e.to_string())?,
+                    lps.parse::<f64>().map_err(|e| e.to_string())?,
+                    sps.parse::<f64>().map_err(|e| e.to_string())?,
+                )),
+                _ => return Err(format!("bad scale tuple {tok:?} (expected lora:loop or lora:loop:special)")),
+            }
         }
         macro_rules! go {
             ($dev:expr) => {{
                 let mut tape = Tape::new($dev);
                 let tail = RecutTail::load(&a.gguf, a.tail_start, None, &mut tape)?;
-                recut::eval_scale_sweep(
+                recut::eval_scale_sweep_with_special(
                     &tail,
                     &mut tape,
                     eval_rows,
                     &a.cache,
                     a.lora.as_deref(),
                     a.loop_deltas.as_deref(),
-                    &pairs,
+                    a.special_head.as_deref(),
+                    &triples,
                     a.lean_head_chunk,
                 )
             }};
@@ -1265,6 +1297,15 @@ struct RecutSitCli {
     /// Optional separate peak LR for LoopCtrlDeltas (`0.0` = same as `--lr`)
     #[arg(long, default_value_t = 0.0)]
     loop_lr: f64,
+    /// Optional inclusive start vocab row index for trainable `output.weight` special-token delta (disabled when `start >= end`)
+    #[arg(long, default_value_t = 0)]
+    special_head_start: usize,
+    /// Optional exclusive end vocab row index for trainable `output.weight` special-token delta (`0` = disabled)
+    #[arg(long, default_value_t = 0)]
+    special_head_end: usize,
+    /// Optional separate peak LR for trainable special-token `lm_head` rows (`0.0` = same as `--lr`)
+    #[arg(long, default_value_t = 0.0)]
+    special_head_lr: f32,
     /// Backend: `metal` (macOS default) or `cpu`
     #[arg(long, default_value = "metal")]
     device: String,
@@ -1274,9 +1315,12 @@ fn recut_sit(a: RecutSitCli) -> u8 {
     use incubator::core::Tape;
     use incubator::cpu::CpuDevice;
     use incubator::gpt_oss::sit::load_rows_jsonl;
-    use incubator::inkling2::recut::{self, LoopCtrlDeltas, LoraProj, RecutLora, RecutSitConfig, RecutTail};
+    use incubator::inkling2::recut::{self, LoopCtrlDeltas, LoraProj, RecutLora, RecutSitConfig, RecutTail, SpecialHeadDelta};
 
     let run = || -> Result<(), String> {
+        if !a.special_head_lr.is_finite() || a.special_head_lr < 0.0 {
+            return Err(format!("--special-head-lr must be finite and >= 0, got {}", a.special_head_lr));
+        }
         let all_rows = load_rows_jsonl(&a.rows)?;
         if a.val_rows >= all_rows.len() {
             return Err(format!("val_rows ({}) must be < total rows ({})", a.val_rows, all_rows.len()));
@@ -1318,34 +1362,32 @@ fn recut_sit(a: RecutSitCli) -> u8 {
             loop_ctrl_start: a.loop_ctrl_start,
             loop_ctrl_end: a.loop_ctrl_end,
             loop_lr: a.loop_lr,
+            special_head_start: a.special_head_start,
+            special_head_end: a.special_head_end,
+            special_head_lr: a.special_head_lr as f64,
         };
+        macro_rules! go {
+            ($dev:expr) => {{
+                let mut tape = Tape::new($dev);
+                let tail = RecutTail::load(&a.gguf, a.tail_start, None, &mut tape)?;
+                if a.lora_start < a.lora_end && a.lora_end > tail.cfg.n_layers {
+                    return Err(format!("lora_end ({}) exceeds model n_layers ({})", a.lora_end, tail.cfg.n_layers));
+                }
+                if a.loop_ctrl_start < a.loop_ctrl_end && !tail.cfg.is_looped() {
+                    return Err("loop_ctrl range enabled on a non-looped model (pass --loop-ctrl-start 0 --loop-ctrl-end 0)".into());
+                }
+                let lora = RecutLora::init_zero(&mut tape, &tail.cfg, a.lora_start, a.lora_end, &projs, a.rank, a.alpha, a.seed)
+                    .map_err(|e| e.to_string())?;
+                let loop_deltas = LoopCtrlDeltas::init_zero(&mut tape, &tail.cfg, a.loop_ctrl_start, a.loop_ctrl_end)
+                    .map_err(|e| e.to_string())?;
+                let special_head = SpecialHeadDelta::init_zero(&mut tape, &tail.cfg, a.special_head_start, a.special_head_end)?;
+                recut::run_sit_all(&tail, &lora, &loop_deltas, &special_head, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
+            }};
+        }
         let recs = match a.device.as_str() {
-            "cpu" => {
-                let mut tape = Tape::new(CpuDevice::<f32>::new());
-                let tail = RecutTail::load(&a.gguf, a.tail_start, None, &mut tape)?;
-                if a.lora_start < a.lora_end && a.lora_end > tail.cfg.n_layers {
-                    return Err(format!("lora_end ({}) exceeds model n_layers ({})", a.lora_end, tail.cfg.n_layers));
-                }
-                let lora = RecutLora::init_zero(&mut tape, &tail.cfg, a.lora_start, a.lora_end, &projs, a.rank, a.alpha, a.seed)
-                    .map_err(|e| e.to_string())?;
-                let loop_deltas = LoopCtrlDeltas::init_zero(&mut tape, &tail.cfg, a.loop_ctrl_start, a.loop_ctrl_end)
-                    .map_err(|e| e.to_string())?;
-                recut::run_sit_with_loop(&tail, &lora, &loop_deltas, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
-            }
+            "cpu" => go!(CpuDevice::<f32>::new()),
             #[cfg(target_os = "macos")]
-            "metal" => {
-                let dev = incubator::metal::MetalDevice::new().map_err(|e| e.to_string())?;
-                let mut tape = Tape::new(dev);
-                let tail = RecutTail::load(&a.gguf, a.tail_start, None, &mut tape)?;
-                if a.lora_start < a.lora_end && a.lora_end > tail.cfg.n_layers {
-                    return Err(format!("lora_end ({}) exceeds model n_layers ({})", a.lora_end, tail.cfg.n_layers));
-                }
-                let lora = RecutLora::init_zero(&mut tape, &tail.cfg, a.lora_start, a.lora_end, &projs, a.rank, a.alpha, a.seed)
-                    .map_err(|e| e.to_string())?;
-                let loop_deltas = LoopCtrlDeltas::init_zero(&mut tape, &tail.cfg, a.loop_ctrl_start, a.loop_ctrl_end)
-                    .map_err(|e| e.to_string())?;
-                recut::run_sit_with_loop(&tail, &lora, &loop_deltas, &mut tape, train_rows, val_rows, &a.cache, &a.out, &scfg)?
-            }
+            "metal" => go!(incubator::metal::MetalDevice::new().map_err(|e| e.to_string())?),
             d => return Err(format!("device {d:?}: unsupported on this platform")),
         };
         println!("{}", serde_json::to_string_pretty(&recs).unwrap());
@@ -1355,6 +1397,142 @@ fn recut_sit(a: RecutSitCli) -> u8 {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("recut-sit: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct RecutBakeCli {
+    /// Base GGUF file (untouched tensors are copied byte-for-byte verbatim with 32-byte alignment)
+    #[arg(long)]
+    base: PathBuf,
+    /// Optional LoRA adapter GGUF (`*.lora_a` / `*.lora_b` with `adapter.lora.alpha`)
+    #[arg(long, alias = "lora")]
+    adapter: Option<PathBuf>,
+    /// Scale multiplier applied to `--adapter` LoRA deltas
+    #[arg(long, default_value_t = 1.0)]
+    scale: f32,
+    /// Optional direct F32 loop-controller delta GGUF (`*.delta`)
+    #[arg(long)]
+    loop_deltas: Option<PathBuf>,
+    /// Scale multiplier applied to `--loop-deltas`
+    #[arg(long, default_value_t = 1.0)]
+    loop_scale: f32,
+    /// Optional special-token `lm_head` row-slice delta GGUF (`special_head_deltas.gguf`)
+    #[arg(long)]
+    special_head: Option<PathBuf>,
+    /// Scale multiplier applied to `--special-head`
+    #[arg(long, default_value_t = 1.0)]
+    special_head_scale: f32,
+    /// Output baked GGUF path (written atomically; must differ from `--base`)
+    #[arg(long)]
+    out: PathBuf,
+    /// Optional MERGE.json provenance manifest path (base/adapter/out SHA-256, folded tensors, max abs delta, scale)
+    #[arg(long)]
+    merge_json: Option<PathBuf>,
+    /// Optional release name metadata string (`kps.release.name`)
+    #[arg(long)]
+    name: Option<String>,
+    /// Optional bake note metadata string (`kps.bake.note`)
+    #[arg(long)]
+    note: Option<String>,
+}
+
+fn recut_bake(a: RecutBakeCli) -> u8 {
+    use incubator::inkling2::bake::{bake_gguf, BakeOptions};
+    let opts = BakeOptions {
+        base: a.base,
+        adapter: a.adapter,
+        scale: a.scale,
+        loop_deltas: a.loop_deltas,
+        loop_scale: a.loop_scale,
+        special_head: a.special_head,
+        special_head_scale: a.special_head_scale,
+        out: a.out,
+        merge_json: a.merge_json.clone(),
+        name: a.name,
+        note: a.note,
+    };
+    match bake_gguf(&opts) {
+        Ok(m) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "BAKED_OK",
+                    "out": m.out.path,
+                    "out_sha256": m.out.sha256,
+                    "out_bytes": m.out.bytes,
+                    "touched": m.touched_count,
+                    "max_abs_delta": m.max_abs_delta,
+                    "merge_json": a.merge_json.map(|p| p.display().to_string()),
+                })
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("recut-bake: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct RecutPackBf16Cli {
+    /// Input `.safetensors` file(s) (repeatable; optional when `--model-dir` is given)
+    #[arg(long)]
+    safetensors: Vec<PathBuf>,
+    /// Model directory containing `model*.safetensors` and optional `config.json`
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+    /// Template GGUF v3 file whose metadata and tokenizer KVs are copied verbatim
+    #[arg(long)]
+    template_gguf: PathBuf,
+    /// Output BF16/F32 GGUF path (written atomically via temp file + fsync + rename)
+    #[arg(long)]
+    out: PathBuf,
+    /// Optional `general.name` override string
+    #[arg(long)]
+    name: Option<String>,
+    /// Number of worker threads (default: available CPU parallelism)
+    #[arg(long)]
+    threads: Option<usize>,
+}
+
+fn recut_pack_bf16(a: RecutPackBf16Cli) -> u8 {
+    use incubator::inkling2::pack_bf16::{pack_bf16_gguf, PackBf16Options};
+    let opts = PackBf16Options {
+        safetensors: a.safetensors,
+        model_dir: a.model_dir,
+        template_gguf: a.template_gguf,
+        out: a.out,
+        name: a.name,
+        threads: a.threads,
+    };
+    match pack_bf16_gguf(&opts) {
+        Ok(m) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "status": "PACKED_OK",
+                    "out": m.out,
+                    "out_sha256": m.out_sha256,
+                    "out_bytes": m.out_bytes,
+                    "tensor_count": m.tensor_count,
+                    "bf16_tensors": m.bf16_tensors,
+                    "f32_tensors": m.f32_tensors,
+                    "nvfp4_expert_tensors": m.nvfp4_expert_tensors,
+                    "mxfp8_expert_tensors": m.mxfp8_expert_tensors,
+                    "skipped_non_text": m.skipped_non_text,
+                    "threads": m.threads,
+                    "elapsed_secs": m.elapsed_secs,
+                    "throughput_mb_s": m.throughput_mb_s,
+                })
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("recut-pack-bf16: FAILED: {e}");
             1
         }
     }
@@ -1759,6 +1937,8 @@ fn main() -> ExitCode {
         Verb::MoeRecutScoreTeacher(a) => recut_score_teacher(a),
         Verb::MoeRecutSit(a) => recut_sit(a),
         Verb::MoeRecutEval(a) => recut_eval(a),
+        Verb::RecutBake(a) => recut_bake(a),
+        Verb::RecutPackBf16(a) => recut_pack_bf16(a),
     };
     ExitCode::from(code)
 }

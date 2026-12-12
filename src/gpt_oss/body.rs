@@ -35,7 +35,7 @@ pub struct GptOssLayer {
     pub sinks: Tensor,
     pub router: Tensor,
     pub router_b: Tensor,
-    /// Packed reference MXFP4 bytes (`DType::U8`) for `[E, H, H]` experts
+    /// Packed block-32 MXFP4 bytes (`DType::U8`) for `[E, I, H]` gate/up and `[E, H, I]` down experts (`I = cfg.moe_inter()`)
     pub exp_gate: Tensor,
     pub exp_up: Tensor,
     pub exp_down: Tensor,
@@ -80,7 +80,7 @@ fn rand_mxfp4_rng(rng: &mut ChaCha20Rng, e: usize, rows: usize, cols: usize) -> 
 /// Build a tiny synthetic `GptOssBody` with real packed MXFP4 blocks for deterministic CPU/Vulkan tests.
 pub fn synthetic_tiny<D: Device + 'static>(cfg: &GptOssConfig, lo: usize, hi: usize, tape: &mut Tape<D>, seed: u64) -> Result<GptOssBody> {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
-    let (h, nh, nkv, hd, ne) = (cfg.hidden, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.n_experts);
+    let (h, inter, nh, nkv, hd, ne) = (cfg.hidden, cfg.moe_inter(), cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.n_experts);
     let ones = vec![1.0f64; h];
     let emb_v = rand_f64_rng(&mut rng, cfg.vocab * h, 0.2);
     let embed = Some(tape.leaf("token_embd.weight", &[cfg.vocab, h], DType::F32, &emb_v, Life::Persistent, false)?);
@@ -99,11 +99,11 @@ pub fn synthetic_tiny<D: Device + 'static>(cfg: &GptOssConfig, lo: usize, hi: us
         let sk = rand_f64_rng(&mut rng, nh, 0.5);
         let rt = rand_f64_rng(&mut rng, ne * h, sc);
         let rb = rand_f64_rng(&mut rng, ne, 0.05);
-        let eg = rand_mxfp4_rng(&mut rng, ne, h, h);
-        let eu = rand_mxfp4_rng(&mut rng, ne, h, h);
-        let ed = rand_mxfp4_rng(&mut rng, ne, h, h);
-        let ebg = rand_f64_rng(&mut rng, ne * h, 0.02);
-        let ebu = rand_f64_rng(&mut rng, ne * h, 0.02);
+        let eg = rand_mxfp4_rng(&mut rng, ne, inter, h);
+        let eu = rand_mxfp4_rng(&mut rng, ne, inter, h);
+        let ed = rand_mxfp4_rng(&mut rng, ne, h, inter);
+        let ebg = rand_f64_rng(&mut rng, ne * inter, 0.02);
+        let ebu = rand_f64_rng(&mut rng, ne * inter, 0.02);
         let ebd = rand_f64_rng(&mut rng, ne * h, 0.02);
         layers.insert(
             il,
@@ -126,8 +126,8 @@ pub fn synthetic_tiny<D: Device + 'static>(cfg: &GptOssConfig, lo: usize, hi: us
                 exp_gate: tape.leaf_bytes(&p("ffn_gate_exps.weight"), &eg, Life::Persistent)?,
                 exp_up: tape.leaf_bytes(&p("ffn_up_exps.weight"), &eu, Life::Persistent)?,
                 exp_down: tape.leaf_bytes(&p("ffn_down_exps.weight"), &ed, Life::Persistent)?,
-                exp_b_gate: tape.leaf(&p("ffn_gate_exps.bias"), &[ne, h], DType::F32, &ebg, Life::Persistent, false)?,
-                exp_b_up: tape.leaf(&p("ffn_up_exps.bias"), &[ne, h], DType::F32, &ebu, Life::Persistent, false)?,
+                exp_b_gate: tape.leaf(&p("ffn_gate_exps.bias"), &[ne, inter], DType::F32, &ebg, Life::Persistent, false)?,
+                exp_b_up: tape.leaf(&p("ffn_up_exps.bias"), &[ne, inter], DType::F32, &ebu, Life::Persistent, false)?,
                 exp_b_down: tape.leaf(&p("ffn_down_exps.bias"), &[ne, h], DType::F32, &ebd, Life::Persistent, false)?,
             },
         );
@@ -195,7 +195,8 @@ impl GptOssLayer {
         states: Option<&Tensor>,
     ) -> Result<Tensor> {
         let t_len = x.shape[0];
-        let (h, nh, nkv, hd, ne, topk) = (cfg.hidden, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.n_experts, cfg.top_k);
+        let (h, inter, nh, nkv, hd, ne, topk) =
+            (cfg.hidden, cfg.moe_inter(), cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, cfg.n_experts, cfg.top_k);
         let rep = nh / nkv;
 
         // 1. Optional loop controllers for Q, K, V inputs (and message mix computed inside this visit)
@@ -291,13 +292,13 @@ impl GptOssLayer {
         let w_tk = tape.op(Op::SoftmaxSink, &[&r_tk])?; // [T, topk]
         let w_scale = tape.op(Op::Reshape { shape: Rc::from(vec![t_len * topk, 1, 1]) }, &[&w_tk])?;
 
-        // Gather routed token activations [T*K, H] -> packed MXFP4 gate & up -> ClampSwiGlu -> packed MXFP4 down
+        // Gather routed token activations [T*K, H] -> packed MXFP4 gate & up [E, I, H] -> ClampSwiGlu -> packed MXFP4 down [E, H, I]
         let x_exp = tape.op(Op::GetRows { ids: tok_rc.clone() }, &[&nf])?;
-        let g_mm = tape.op(Op::GroupedMatmulMxfp4 { ids: exp_rc.clone(), e: ne, n: h, k: h }, &[&x_exp, &self.exp_gate])?;
+        let g_mm = tape.op(Op::GroupedMatmulMxfp4 { ids: exp_rc.clone(), e: ne, n: inter, k: h }, &[&x_exp, &self.exp_gate])?;
         let gb = tape.op(Op::GetRows { ids: exp_rc.clone() }, &[&self.exp_b_gate])?;
         let g_pre = tape.op(Op::Add, &[&g_mm, &gb])?;
 
-        let u_mm = tape.op(Op::GroupedMatmulMxfp4 { ids: exp_rc.clone(), e: ne, n: h, k: h }, &[&x_exp, &self.exp_up])?;
+        let u_mm = tape.op(Op::GroupedMatmulMxfp4 { ids: exp_rc.clone(), e: ne, n: inter, k: h }, &[&x_exp, &self.exp_up])?;
         let ub = tape.op(Op::GetRows { ids: exp_rc.clone() }, &[&self.exp_b_up])?;
         let u_pre = tape.op(Op::Add, &[&u_mm, &ub])?;
 
@@ -305,7 +306,7 @@ impl GptOssLayer {
             Op::ClampSwiGlu { gate_max: cfg.gate_max, up_lim: cfg.up_lim, alpha: cfg.swiglu_alpha },
             &[&g_pre, &u_pre],
         )?;
-        let d_mm = tape.op(Op::GroupedMatmulMxfp4 { ids: exp_rc.clone(), e: ne, n: h, k: h }, &[&act, &self.exp_down])?;
+        let d_mm = tape.op(Op::GroupedMatmulMxfp4 { ids: exp_rc.clone(), e: ne, n: h, k: inter }, &[&act, &self.exp_down])?;
         let db = tape.op(Op::GetRows { ids: exp_rc }, &[&self.exp_b_down])?;
         let d_out = tape.op(Op::Add, &[&d_mm, &db])?; // [T*K, H]
 
@@ -470,6 +471,49 @@ mod tests {
     #[test]
     fn gpt_oss_tiny_cpu_closed_identity_and_checkpointed_grads() {
         let _ = run_tiny_e2e(Tape::new(CpuDevice::<f32>::new()));
+    }
+
+    #[test]
+    fn gpt_oss_wide_intermediate_i_ne_h_forward_and_checkpointed_backward() {
+        // Verify preset dimensions for 20B and 12L wide-expert configs
+        let c20 = GptOssConfig::gpt_oss_20b();
+        assert_eq!((c20.n_layers, c20.hidden, c20.n_experts, c20.moe_inter()), (24, 2880, 32, 2880));
+        let c12 = GptOssConfig::gpt_oss_12l_wide();
+        assert_eq!((c12.n_layers, c12.hidden, c12.n_experts, c12.moe_inter()), (12, 2880, 32, 3328));
+
+        // H=32, I=64 (I != H, block-32 aligned MXFP4) full forward + checkpointed backward on CpuDevice
+        let mut cfg = GptOssConfig::tiny();
+        cfg.moe_intermediate_size = 64;
+        assert_eq!(cfg.moe_inter(), 64);
+
+        let mut tape = Tape::new(CpuDevice::<f32>::new());
+        let body = synthetic_tiny(&cfg, 0, cfg.n_layers, &mut tape, 2027).unwrap();
+        assert_eq!(body.layers[&0].exp_b_gate.shape, vec![cfg.n_experts, 64]);
+        assert_eq!(body.layers[&0].exp_b_up.shape, vec![cfg.n_experts, 64]);
+        assert_eq!(body.layers[&0].exp_b_down.shape, vec![cfg.n_experts, 32]);
+
+        let ctrls = LoopCtrls::init_closed(&mut tape, 2, 4, 8, cfg.hidden, 99).unwrap();
+        let ids: Vec<u32> = vec![1, 9, 3, 14, 22, 6, 18, 2];
+        let prelude_v = body.forward_prelude(&mut tape, &ids, 2).unwrap();
+        tape.end_step().unwrap();
+
+        let prelude_f64: Vec<f64> = prelude_v.iter().map(|&v| v as f64).collect();
+        let p_in = tape.input("prelude_wide", &[ids.len(), cfg.hidden], DType::F32, &prelude_f64).unwrap();
+        let fins = body.forward_from_prelude(&mut tape, &p_in, 2, 4, 2, Some(&ctrls), true, true).unwrap();
+        assert_eq!(fins[1].1.shape, vec![ids.len(), cfg.hidden]);
+
+        let tgt = &ids[4..];
+        let lp = body.turn_logprobs(&mut tape, &fins[1].1, 4, tgt, 4).unwrap();
+        let lp_vals = tape.read(&lp).unwrap();
+        assert!(lp_vals.iter().all(|v| v.is_finite()), "wide-expert logprobs must be finite");
+
+        let seed = vec![-1.0 / tgt.len() as f64; tgt.len()];
+        tape.backward(&lp, Some(&seed)).unwrap();
+        let dg = tape.read(&tape.grad(&ctrls.layers[&2].gain[0]).unwrap()).unwrap();
+        let df = tape.read(&tape.grad(&ctrls.layers[&2].forget[0]).unwrap()).unwrap();
+        assert!(dg.iter().all(|v| v.is_finite()) && dg.iter().map(|v| v.abs()).sum::<f64>() > 1e-5);
+        assert!(df.iter().all(|v| v.is_finite()) && df.iter().map(|v| v.abs()).sum::<f64>() > 1e-5);
+        tape.end_step().unwrap();
     }
 
     #[test]

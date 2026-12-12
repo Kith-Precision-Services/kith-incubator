@@ -366,9 +366,58 @@ fn permute<R: Real>(x: &[R], shape: &[usize], perm: &[usize], inverse: bool) -> 
     y
 }
 
+/// Additive F32 delta over a contiguous slice of `lm_head` rows (`start..start + rows`), applied before softcap.
+#[derive(Clone, Copy)]
+pub(crate) struct SpecialHeadSlice<'a, R> {
+    pub start: usize,
+    pub rows: usize,
+    pub delta: &'a [R],
+}
+
 /// Its capped logits for the positions `rows` of `h [T,d]` into `z [rows.len(),V]`: `h . w[v]`, then its softcap
 /// `cap * tanh(x / cap)` when it has one. The one definition of the head's logits, read by the lean head's one
-/// chunk walk below (the tape's `LeanHead` op and `loss::head` both compose it).
+/// chunk walk below (the tape's `LeanHead` / `LeanHeadSpecial` ops and `loss::head` all compose it).
+#[allow(clippy::too_many_arguments)]
+fn head_logits_with_special<R: Real>(
+    h: &[R],
+    w: &[R],
+    d: usize,
+    v: usize,
+    rows: std::ops::Range<usize>,
+    cap: Option<f64>,
+    special: Option<SpecialHeadSlice<'_, R>>,
+    z: &mut [R],
+) {
+    let s_end = special.as_ref().map_or(0, |s| s.start + s.rows);
+    for (r, t) in rows.enumerate() {
+        let hr = &h[t * d..(t + 1) * d];
+        for (vi, zv) in z[r * v..(r + 1) * v].iter_mut().enumerate() {
+            let wr = &w[vi * d..(vi + 1) * d];
+            let mut a = R::zero();
+            for k in 0..d {
+                a += hr[k] * wr[k];
+            }
+            if let Some(sp) = special.as_ref() {
+                if vi >= sp.start && vi < s_end {
+                    let sr = &sp.delta[(vi - sp.start) * d..(vi - sp.start + 1) * d];
+                    let mut da = R::zero();
+                    for k in 0..d {
+                        da += hr[k] * sr[k];
+                    }
+                    a += da;
+                }
+            }
+            if let Some(c) = cap {
+                let c = R::from_f64(c);
+                a = c * (a / c).tanh();
+            }
+            *zv = a;
+        }
+    }
+}
+
+/// `cap * tanh(x / cap)` when it has one.
+#[allow(dead_code)]
 pub(crate) fn head_logits<R: Real>(
     h: &[R],
     w: &[R],
@@ -378,21 +427,7 @@ pub(crate) fn head_logits<R: Real>(
     cap: Option<f64>,
     z: &mut [R],
 ) {
-    for (r, t) in rows.enumerate() {
-        let hr = &h[t * d..(t + 1) * d];
-        for (vi, zv) in z[r * v..(r + 1) * v].iter_mut().enumerate() {
-            let wr = &w[vi * d..(vi + 1) * d];
-            let mut a = R::zero();
-            for k in 0..d {
-                a += hr[k] * wr[k];
-            }
-            if let Some(c) = cap {
-                let c = R::from_f64(c);
-                a = c * (a / c).tanh();
-            }
-            *zv = a;
-        }
-    }
+    head_logits_with_special(h, w, d, v, rows, cap, None, z);
 }
 
 /// The one softcap derivative: d(cap * tanh(x / cap))/dx read from `t = tanh(x / cap)`, the capped value over its
@@ -441,6 +476,7 @@ fn walk_chunks<R: Real>(
     (t, d, v): (usize, usize, usize),
     step: usize,
     cap: Option<f64>,
+    special: Option<SpecialHeadSlice<'_, R>>,
     z: &mut [R],
     mut bare: Option<Bare<'_, R>>,
     live: impl Fn(std::ops::Range<usize>) -> (bool, bool),
@@ -454,11 +490,11 @@ fn walk_chunks<R: Real>(
             continue;
         }
         let n = rows.len();
-        head_logits(h, w, d, v, rows.clone(), cap, z);
+        head_logits_with_special(h, w, d, v, rows.clone(), cap, special, z);
         let lse = lse_of(z, n);
         let bare = match bare.as_mut().filter(|_| with_bare) {
             Some(b) => {
-                head_logits(b.h, w, d, v, rows.clone(), cap, b.z);
+                head_logits_with_special(b.h, w, d, v, rows.clone(), cap, None, b.z);
                 Some((&*b.z, lse_of(b.z, n)))
             }
             None => None,
@@ -482,6 +518,23 @@ pub(crate) fn lean_head_forward<R: Real>(
     terms: bool,
     bare: Option<Bare<'_, R>>,
 ) -> LeanRead<R> {
+    lean_head_forward_special(h, hs, w, ws, targets, step, cap, None, z, terms, bare)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lean_head_forward_special<R: Real>(
+    h: &[R],
+    hs: &[usize],
+    w: &[R],
+    ws: &[usize],
+    targets: &[u32],
+    step: usize,
+    cap: Option<f64>,
+    special: Option<SpecialHeadSlice<'_, R>>,
+    z: &mut [R],
+    terms: bool,
+    bare: Option<Bare<'_, R>>,
+) -> LeanRead<R> {
     let (t, d, v) = (hs[0], hs[1], ws[0]);
     let with_bare = terms && bare.is_some();
     let mut out = LeanRead {
@@ -489,7 +542,7 @@ pub(crate) fn lean_head_forward<R: Real>(
         entropy: Vec::new(),
         kl: Vec::new(),
     };
-    walk_chunks(h, w, (t, d, v), step, cap, z, bare, |_| (true, with_bare), |c| {
+    walk_chunks(h, w, (t, d, v), step, cap, special, z, bare, |_| (true, with_bare), |c| {
         for (r, ti) in c.rows.enumerate() {
             let zr = &c.z[r * v..(r + 1) * v];
             let lse = c.lse[r];
@@ -537,8 +590,28 @@ pub(crate) fn lean_head_backward<R: Real>(
     cap: Option<f64>,
     g: &[R],
     kl: Option<KlCoef<'_, R>>,
+    dh: Option<&mut [R]>,
+    dw: Option<&mut [R]>,
+    z: &mut [R],
+) {
+    lean_head_backward_special(h, hs, w, ws, targets, step, cap, None, g, kl, dh, dw, None, z);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lean_head_backward_special<R: Real>(
+    h: &[R],
+    hs: &[usize],
+    w: &[R],
+    ws: &[usize],
+    targets: &[u32],
+    step: usize,
+    cap: Option<f64>,
+    special: Option<SpecialHeadSlice<'_, R>>,
+    g: &[R],
+    kl: Option<KlCoef<'_, R>>,
     mut dh: Option<&mut [R]>,
     mut dw: Option<&mut [R]>,
+    mut d_special: Option<&mut [R]>,
     z: &mut [R],
 ) {
     let (t, d, v) = (hs[0], hs[1], ws[0]);
@@ -552,7 +625,7 @@ pub(crate) fn lean_head_backward<R: Real>(
         let wants_kl = rows.clone().any(|ti| ckf(ti) != 0.0);
         (wants_kl || rows.into_iter().any(|ti| g[ti].to_f64() != 0.0), wants_kl)
     };
-    walk_chunks(h, w, (t, d, v), step, cap, z, bare, live, |c| {
+    walk_chunks(h, w, (t, d, v), step, cap, special, z, bare, live, |c| {
         for (r, ti) in c.rows.clone().enumerate() {
             let (ca, cc) = (g[ti].to_f64(), ckf(ti));
             let zr = &mut c.z[r * v..(r + 1) * v];
@@ -601,6 +674,18 @@ pub(crate) fn lean_head_backward<R: Real>(
                         dr[k] += da * wr[k];
                     }
                 }
+                if let Some(sp) = special.as_ref() {
+                    for si in 0..sp.rows {
+                        let da = zr[sp.start + si];
+                        if da == R::zero() {
+                            continue;
+                        }
+                        let sr = &sp.delta[si * d..(si + 1) * d];
+                        for k in 0..d {
+                            dr[k] += da * sr[k];
+                        }
+                    }
+                }
             }
             if let Some(dw) = dw.as_deref_mut() {
                 let hr = &h[ti * d..(ti + 1) * d];
@@ -614,6 +699,19 @@ pub(crate) fn lean_head_backward<R: Real>(
                     }
                 }
             }
+            if let (Some(sp), Some(dsp)) = (special.as_ref(), d_special.as_deref_mut()) {
+                let hr = &h[ti * d..(ti + 1) * d];
+                for si in 0..sp.rows {
+                    let da = zr[sp.start + si];
+                    if da == R::zero() {
+                        continue;
+                    }
+                    let dr = &mut dsp[si * d..(si + 1) * d];
+                    for k in 0..d {
+                        dr[k] += da * hr[k];
+                    }
+                }
+            }
         }
     });
 }
@@ -622,7 +720,9 @@ pub(crate) fn lean_head_backward<R: Real>(
 /// [`forward`] and [`backward`] a scratch of this length from its arena.
 pub fn scratch_len(op: &Op, in_shapes: &[&[usize]]) -> usize {
     match op {
-        Op::LeanHead { chunk, .. } => (*chunk).min(in_shapes[0][0]) * in_shapes[1][0],
+        Op::LeanHead { chunk, .. } | Op::LeanHeadSpecial { chunk, .. } => {
+            (*chunk).min(in_shapes[0][0]) * in_shapes[1][0]
+        }
         _ => 0,
     }
 }
@@ -864,6 +964,31 @@ pub fn forward<R: Real>(
             let mut local = Vec::new();
             let z = scratch_or(scratch, &mut local, scratch_len(op, &[xs, ws]));
             lean_head_forward(x, xs, w, ws, targets, *chunk, *cap, z, false, None).lp
+        }
+        Op::LeanHeadSpecial {
+            targets,
+            chunk,
+            cap,
+            special_start,
+        } => {
+            let (w, ws) = ins[1];
+            let (sp, sps) = ins[2];
+            let mut local = Vec::new();
+            let z = scratch_or(scratch, &mut local, scratch_len(op, &[xs, ws]));
+            lean_head_forward_special(
+                x,
+                xs,
+                w,
+                ws,
+                targets,
+                *chunk,
+                *cap,
+                Some(SpecialHeadSlice { start: *special_start, rows: sps[0], delta: sp }),
+                z,
+                false,
+                None,
+            )
+            .lp
         }
         Op::ClampSwiGlu { gate_max, up_lim, alpha } => {
             let (u, _) = ins[1];
@@ -1307,6 +1432,38 @@ pub fn backward<R: Real>(
                 z,
             );
             vec![dh, dw]
+        }
+        Op::LeanHeadSpecial {
+            targets,
+            chunk,
+            cap,
+            special_start,
+        } => {
+            let (w, ws) = ins[1];
+            let (sp, sps) = ins[2];
+            let w2 = want.get(2).copied().unwrap_or(false);
+            let mut local = Vec::new();
+            let z = scratch_or(scratch, &mut local, scratch_len(op, &[xs, ws]));
+            let mut dh = w0.then(|| vec![R::zero(); x.len()]);
+            let mut dw = w1.then(|| vec![R::zero(); w.len()]);
+            let mut dsp = w2.then(|| vec![R::zero(); sp.len()]);
+            lean_head_backward_special(
+                x,
+                xs,
+                w,
+                ws,
+                targets,
+                *chunk,
+                *cap,
+                Some(SpecialHeadSlice { start: *special_start, rows: sps[0], delta: sp }),
+                g,
+                None,
+                dh.as_deref_mut(),
+                dw.as_deref_mut(),
+                dsp.as_deref_mut(),
+                z,
+            );
+            vec![dh, dw, dsp]
         }
         Op::ClampSwiGlu { gate_max, up_lim, alpha } => {
             let (u, _) = ins[1];
