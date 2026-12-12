@@ -1841,22 +1841,88 @@ impl VkDevice {
     }
 }
 
+/// Decrement the alias holder count for `key`. Returns `true` iff this was the last
+/// holder and the caller must release the underlying device buffer.
+fn release_ref<K: Eq + std::hash::Hash>(held: &mut HashMap<K, usize>, key: &K) -> bool {
+    match held.get_mut(key) {
+        Some(n) if *n > 2 => {
+            *n -= 1;
+            false
+        }
+        Some(_) => {
+            held.remove(key);
+            false
+        }
+        None => true,
+    }
+}
+
+/// Drain `bufs` and clear `held`, returning each unique underlying buffer at most once
+/// (keyed by `key_of`, tracking already-freed keys in `freed`). Prevents `VkDevice::drop`
+/// from double-freeing `reshape_view` aliases when dropping after an early error or unwind.
+fn drain_unique_handles<Id, B, K, F>(
+    bufs: &mut HashMap<Id, (B, Life)>,
+    held: &mut HashMap<vk::Buffer, usize>,
+    freed: &mut std::collections::HashSet<K>,
+    mut key_of: F,
+) -> Vec<(B, Life)>
+where
+    K: Eq + std::hash::Hash,
+    F: FnMut(&B) -> K,
+{
+    held.clear();
+    let mut out = Vec::with_capacity(bufs.len());
+    for (_, (b, life)) in bufs.drain() {
+        if freed.insert(key_of(&b)) {
+            out.push((b, life));
+        }
+    }
+    out
+}
+
 impl Drop for VkDevice {
     fn drop(&mut self) {
-        let _ = self.settle();
-        // the buffers go back to their blocks; the arenas, kernels and then the Gpu itself drop after (field order)
-        for (_, (b, life)) in self.bufs.drain() {
+        let mut freed: std::collections::HashSet<vk::Buffer> = std::collections::HashSet::new();
+        if self.settle().is_err() {
+            // If flush failed (e.g. device lost), wait idle before releasing remaining deferred
+            // buffers so nothing stays pending for DeviceArena::drop.
+            unsafe { let _ = self.gpu.device.device_wait_idle(); }
+            self.deferred_bytes = 0;
+            for (b, life) in std::mem::take(&mut self.deferred) {
+                if freed.insert(b.buffer) {
+                    let _ = match life {
+                        Life::Persistent => self.persist.free(b),
+                        Life::Step => self.step.free(b),
+                    };
+                }
+            }
+        }
+        // the buffers go back to their blocks once per unique underlying handle (deduplicating
+        // live `reshape_view` aliases); the arenas, kernels and then the Gpu drop after (field order)
+        for (b, life) in drain_unique_handles(&mut self.bufs, &mut self.held, &mut freed, |b| b.buffer) {
             let _ = match life {
                 Life::Persistent => self.persist.free(b),
                 Life::Step => self.step.free(b),
             };
         }
+        self.attn_out.clear();
+        for (_, (_, st)) in std::mem::take(&mut self.attn_cache) {
+            if freed.insert(st.buffer) {
+                let _ = self.step.free(st);
+            }
+        }
         if let Some(d) = self.dummy.take() {
-            let _ = self.persist.free(d);
+            if freed.insert(d.buffer) {
+                let _ = self.persist.free(d);
+            }
         }
         for (_, (w16, wt16, _, _)) in std::mem::take(&mut self.shadows) {
-            let _ = self.persist.free(w16);
-            let _ = self.persist.free(wt16);
+            if freed.insert(w16.buffer) {
+                let _ = self.persist.free(w16);
+            }
+            if freed.insert(wt16.buffer) {
+                let _ = self.persist.free(wt16);
+            }
         }
     }
 }
@@ -1910,12 +1976,8 @@ impl Device for VkDevice {
         }
         if let Some((b, life)) = self.bufs.remove(&id) {
             // a buffer another tensor still holds (a reshape's view) waits for its last holder
-            match self.held.get_mut(&b.buffer) {
-                Some(n) if *n > 2 => *n -= 1,
-                Some(_) => {
-                    self.held.remove(&b.buffer);
-                }
-                None => self.release(b, life)?,
+            if release_ref(&mut self.held, &b.buffer) {
+                self.release(b, life)?;
             }
         }
         Ok(())
@@ -2396,11 +2458,17 @@ impl VkDevice {
     /// Reshape as a view: `out` gives back the buffer it was made with and holds `x`'s (x's owed zero paid first), so nothing is
     /// dispatched and the two read the same bytes. `held` counts the buffer's holders; `free` releases it with the last.
     fn reshape_view(&mut self, x: &Tensor, out: &Tensor) -> Result<()> {
+        if x.id == out.id {
+            self.buf(x)?;
+            return Ok(());
+        }
         let xb = self.buf(x)?.clone();
         let xlife = self.bufs.get(&x.id).map(|b| b.1).ok_or_else(|| err(format!("no device buffer {}", x.id)))?;
         let (own, life) = self.bufs.remove(&out.id).ok_or_else(|| err(format!("no device buffer {}", out.id)))?;
         self.owed.remove(&out.id);
-        self.release(own, life)?;
+        if release_ref(&mut self.held, &own.buffer) {
+            self.release(own, life)?;
+        }
         *self.held.entry(xb.buffer).or_insert(1) += 1;
         self.bufs.insert(out.id, (xb, xlife));
         Ok(())

@@ -1054,6 +1054,87 @@ fn devtape_reshape_views_hold_their_bytes() {
     assert_eq!(d.step.plan.top, 0, "the step block empties after them all");
 }
 
+/// Pure unit test (runs without a Vulkan device): proves `drain_unique_handles` and `release_ref`
+/// deduplicate live `reshape_view` aliases so teardown/rebind never double-frees a shared handle.
+#[test]
+fn devtape_alias_drop_dedup_and_release_ref_never_double_free() {
+    use std::collections::{HashMap, HashSet};
+    use ash::vk::{self, Handle};
+    use super::{drain_unique_handles, release_ref};
+    use crate::core::BufId;
+
+    // 1. Multi-hop reshape_view aliases (base + view + view-of-view) + persistent alias + unique buf
+    let mut bufs: HashMap<BufId, (vk::Buffer, Life)> = HashMap::new();
+    let mut held: HashMap<vk::Buffer, usize> = HashMap::new();
+    let shared_step = vk::Buffer::from_raw(0x10);
+    let shared_persist = vk::Buffer::from_raw(0x20);
+    let unique_step = vk::Buffer::from_raw(0x30);
+
+    // Three tensor IDs aliasing shared_step (base -> view1 -> view2)
+    bufs.insert(100, (shared_step, Life::Step));
+    bufs.insert(101, (shared_step, Life::Step));
+    bufs.insert(102, (shared_step, Life::Step));
+    held.insert(shared_step, 3);
+
+    // Two tensor IDs aliasing shared_persist
+    bufs.insert(200, (shared_persist, Life::Persistent));
+    bufs.insert(201, (shared_persist, Life::Persistent));
+    held.insert(shared_persist, 2);
+
+    // One unaliased buffer
+    bufs.insert(300, (unique_step, Life::Step));
+
+    // Pre-mark an already-freed deferred handle to ensure cross-collection dedup holds too
+    let already_deferred = vk::Buffer::from_raw(0x40);
+    bufs.insert(400, (already_deferred, Life::Step));
+    let mut freed: HashSet<vk::Buffer> = HashSet::from([already_deferred]);
+
+    let drained = drain_unique_handles(&mut bufs, &mut held, &mut freed, |b| *b);
+    assert!(bufs.is_empty(), "all bufs entries drained");
+    assert!(held.is_empty(), "held map cleared on drop");
+    assert_eq!(drained.len(), 3, "each unique live underlying handle freed exactly once");
+
+    let mut seen = HashSet::new();
+    for (handle, _) in &drained {
+        assert!(seen.insert(*handle), "duplicate free detected for {handle:?}");
+    }
+    assert!(seen.contains(&shared_step));
+    assert!(seen.contains(&shared_persist));
+    assert!(seen.contains(&unique_step));
+    assert!(!seen.contains(&already_deferred), "already-freed deferred handle skipped");
+
+    // 2. release_ref tracks 3 -> 2 -> 1 -> free, and handles view rebind without premature free
+    let mut refs: HashMap<u64, usize> = HashMap::new();
+    refs.insert(0xAA, 3);
+    assert!(!release_ref(&mut refs, &0xAA), "3 -> 2 holders: must not free");
+    assert_eq!(refs.get(&0xAA), Some(&2));
+    assert!(!release_ref(&mut refs, &0xAA), "2 -> 1 holder: removes entry, must not free");
+    assert_eq!(refs.get(&0xAA), None);
+    assert!(release_ref(&mut refs, &0xAA), "last holder: must free exactly once");
+
+    // Unaliased single holder frees immediately
+    assert!(release_ref(&mut refs, &0xBB), "unaliased buffer frees on first release");
+}
+
+/// Vulkan regression test: dropping a `VkDevice` while live `reshape_view` aliases exist
+/// (e.g. after an early step `Err`) must cleanly deduplicate and never panic with "buffer used after free".
+#[test]
+#[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
+fn devtape_drop_with_live_reshape_views_does_not_double_free() {
+    let Some(mut dev) = VkDevice::for_test("devtape_drop_with_live_reshape_views", 1 << 22, 1 << 24) else { return };
+    dev.record = true;
+    let x = dev.alloc("x", &[4, 6], DType::F32, Life::Step).unwrap();
+    let v1 = dev.alloc("v1", &[2, 12], DType::F32, Life::Step).unwrap();
+    let v2 = dev.alloc("v2", &[24], DType::F32, Life::Step).unwrap();
+    dev.forward(&Op::Reshape { shape: Rc::from(vec![2usize, 12]) }, &[&x], &v1).unwrap();
+    dev.forward(&Op::Reshape { shape: Rc::from(vec![24usize]) }, &[&v1], &v2).unwrap();
+    // Rebind v2 onto x (re-aliasing an already-aliased target) and in-place self-reshape x -> x
+    dev.forward(&Op::Reshape { shape: Rc::from(vec![24usize]) }, &[&x], &v2).unwrap();
+    dev.forward(&Op::Reshape { shape: Rc::from(vec![4usize, 6]) }, &[&x], &x).unwrap();
+    // Drop `dev` directly with x, v1, v2 all still live in `dev.bufs` (simulates early Err unwind)
+    drop(dev);
+}
+
 /// E3's L3: the backward that reads its forward's kept lse and output (DELTA) and the one that recomputes the stats (STATS,
 /// attn_keep off) are one sum: values and every grad bit for bit, at T 1, a tile seam and past a block; and the cache is empty
 /// after each step (an entry goes with its backward, or with its output where no backward came).
