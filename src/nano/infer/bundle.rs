@@ -17,6 +17,8 @@ use safetensors::{Dtype as StDtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 use tokenizers::{Tokenizer, TruncationDirection, TruncationParams, TruncationStrategy};
 
+use super::super::loop_block::LoopConfig;
+
 /// Trunk transformer hyperparameters (`config.json -> trunk`).
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct TrunkConfig {
@@ -244,6 +246,8 @@ pub struct BundleConfig {
     #[serde(default = "default_fmt_ver")]
     pub format_version: u32,
     pub trunk: TrunkConfig,
+    #[serde(rename = "loop", default)]
+    pub loop_cfg: Option<LoopConfig>,
     #[serde(default)]
     pub active_heads: Vec<String>,
     #[serde(default)]
@@ -274,6 +278,9 @@ impl BundleConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.trunk.validate()?;
+        if let Some(ref lc) = self.loop_cfg {
+            lc.validate(self.trunk.n_layers)?;
+        }
         self.default_temps.validate()?;
         if let Some(tilt) = self.score_trim_tilt {
             if !tilt.is_finite() {

@@ -10,6 +10,7 @@ use anyhow::{bail, Result};
 use super::bundle::{MmapArchive, NanoBundle, TrunkConfig};
 use super::{InferCtx, InferScope};
 use crate::core::{Device, MaskKind, Op, Tensor};
+use crate::nano::loop_block::LoopInferWeights;
 use crate::nano::rope::{rotate_half_matrix, Dtype as RopeDtype, Tables};
 
 /// Adapter bank active during a trunk encode call.
@@ -56,6 +57,7 @@ pub struct TrunkInfer<D: Device> {
     final_norm: Tensor,
     lora_well: Option<LoraBank>,
     lora_route: Option<LoraBank>,
+    loop_weights: Option<LoopInferWeights>,
     tables: Tables,
     rot_mat: Tensor,
     pub choice_pair_mean_pool: bool,
@@ -101,6 +103,10 @@ impl<D: Device> TrunkInfer<D> {
         } else {
             None
         };
+        let loop_weights = match &bundle.config.loop_cfg {
+            Some(lc) => Some(LoopInferWeights::load(ctx, &bundle.model, &cfg, lc)?),
+            None => None,
+        };
 
         let tables = Tables::new(cfg.max_seq, cfg.head_dim, cfg.rope_theta, RopeDtype::F32);
         let rot_f32: Vec<f32> = rotate_half_matrix(cfg.head_dim).into_iter().map(|v| v as f32).collect();
@@ -115,6 +121,7 @@ impl<D: Device> TrunkInfer<D> {
             final_norm,
             lora_well,
             lora_route,
+            loop_weights,
             tables,
             rot_mat,
             choice_pair_mean_pool,
@@ -134,13 +141,35 @@ impl<D: Device> TrunkInfer<D> {
         self.lora_route.as_ref().is_some_and(|l| l.active)
     }
 
-    /// Encode token IDs `[T]` -> `[T, hidden]` hidden states (f32), freeing all temporary buffers before return.
+    pub fn has_loop(&self) -> bool {
+        self.loop_weights.is_some()
+    }
+
+    /// Encode token IDs `[T]` -> `[T, hidden]` hidden states (f32) using 1 pass (v2.0 compatibility).
     pub fn encode_ids(
         &self,
         ctx: &mut InferCtx<D>,
         archive: &MmapArchive,
         ids: &[u32],
         adapter: AdapterMode,
+    ) -> Result<Vec<f32>> {
+        self.encode_ids_with_passes(ctx, archive, ids, adapter, 1)
+    }
+
+    /// Encode token IDs `[T]` -> `[T, hidden]` hidden states (f32) with `passes` loop iterations.
+    ///
+    /// - When `passes == 1` and not `control_single_pass`, executes the exact single-pass v2.0 trunk
+    ///   (bit-identical, zero loop ops).
+    /// - When `passes >= 2` (or `control_single_pass`), caches prelude `0..prelude_layers` once,
+    ///   iterates `prelude_layers..loop_end_layer` with prelude anchor + global context bridge + tied
+    ///   loop LoRA on passes `k >= 2`, then runs coda `loop_end_layer..n_layers` + `final_norm` once.
+    pub fn encode_ids_with_passes(
+        &self,
+        ctx: &mut InferCtx<D>,
+        archive: &MmapArchive,
+        ids: &[u32],
+        adapter: AdapterMode,
+        passes: usize,
     ) -> Result<Vec<f32>> {
         let t = ids.len();
         if t == 0 {
@@ -149,6 +178,26 @@ impl<D: Device> TrunkInfer<D> {
         if t > self.cfg.max_seq {
             bail!("trunk encode_ids: sequence length {t} exceeds max_seq {}", self.cfg.max_seq);
         }
+        if passes == 0 {
+            bail!("trunk encode_ids: passes must be >= 1");
+        }
+        let lw_active = match &self.loop_weights {
+            Some(lw) => {
+                lw.cfg.resolve_passes(Some(passes))?;
+                if passes >= 2 || lw.cfg.control_single_pass {
+                    Some(lw)
+                } else {
+                    None
+                }
+            }
+            None => {
+                if passes > 1 {
+                    bail!("trunk encode_ids: passes={passes} requested on a bundle with no loop weights");
+                }
+                None
+            }
+        };
+
         let (h, n, d) = (self.cfg.hidden_size, self.cfg.n_heads, self.cfg.head_dim);
         let (cols, emb_rows) = archive.gather_rows_f32("embed.weight", ids)?;
         if cols != h {
@@ -171,52 +220,83 @@ impl<D: Device> TrunkInfer<D> {
         let mut x = scope.input(&[t, h], &emb_rows)?;
         let scale = (d as f64).powf(-0.5);
 
-        for (layer_idx, blk) in self.blocks.iter().enumerate() {
-            let a = scope.rms_norm(&x, &blk.attn_norm, self.cfg.rms_eps)?;
-            let qkv = apply_lin(&mut scope, &a, &blk.qkv, bank, layer_idx, "qkv")?;
-            let qkv = scope.op(Op::Reshape { shape: Rc::from(vec![t, 3, n, d]) }, &[&qkv])?;
-            let qkv = scope.op(Op::Permute { perm: Rc::from(vec![1usize, 2, 0, 3]) }, &[&qkv])?;
-            let qkv = scope.op(Op::Reshape { shape: Rc::from(vec![3, n * t * d]) }, &[&qkv])?;
+        let run_range = |scope: &mut InferScope<'_, D>,
+                         mut x: Tensor,
+                         range: std::ops::Range<usize>,
+                         loop_lora: Option<&LoopInferWeights>|
+         -> Result<Tensor> {
+            for layer_idx in range {
+                let blk = &self.blocks[layer_idx];
+                let a = scope.rms_norm(&x, &blk.attn_norm, self.cfg.rms_eps)?;
+                let qkv = apply_lin(scope, &a, &blk.qkv, bank, loop_lora, layer_idx, "qkv")?;
+                let qkv = scope.op(Op::Reshape { shape: Rc::from(vec![t, 3, n, d]) }, &[&qkv])?;
+                let qkv = scope.op(Op::Permute { perm: Rc::from(vec![1usize, 2, 0, 3]) }, &[&qkv])?;
+                let qkv = scope.op(Op::Reshape { shape: Rc::from(vec![3, n * t * d]) }, &[&qkv])?;
 
-            let q = {
-                let p = scope.op(Op::GetRows { ids: Rc::from(vec![0u32]) }, &[&qkv])?;
-                scope.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&p])?
-            };
-            let k = {
-                let p = scope.op(Op::GetRows { ids: Rc::from(vec![1u32]) }, &[&qkv])?;
-                scope.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&p])?
-            };
-            let v = {
-                let p = scope.op(Op::GetRows { ids: Rc::from(vec![2u32]) }, &[&qkv])?;
-                scope.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&p])?
-            };
+                let q = {
+                    let p = scope.op(Op::GetRows { ids: Rc::from(vec![0u32]) }, &[&qkv])?;
+                    scope.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&p])?
+                };
+                let k = {
+                    let p = scope.op(Op::GetRows { ids: Rc::from(vec![1u32]) }, &[&qkv])?;
+                    scope.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&p])?
+                };
+                let v = {
+                    let p = scope.op(Op::GetRows { ids: Rc::from(vec![2u32]) }, &[&qkv])?;
+                    scope.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&p])?
+                };
 
-            let q = apply_rope(&mut scope, &q, &cos, &sin, &self.rot_mat, n, t, d)?;
-            let k = apply_rope(&mut scope, &k, &cos, &sin, &self.rot_mat, n, t, d)?;
+                let q = apply_rope(scope, &q, &cos, &sin, &self.rot_mat, n, t, d)?;
+                let k = apply_rope(scope, &k, &cos, &sin, &self.rot_mat, n, t, d)?;
 
-            let scores = scope.op(Op::Bmm { ta: false, tb: true }, &[&q, &k])?;
-            let scores = scope.op(Op::Scale(scale), &[&scores])?;
-            let scores = scope.op(Op::Mask { kind: MaskKind::Causal { offset: 0 } }, &[&scores])?;
-            let att = scope.op(Op::SoftmaxSink, &[&scores])?;
-            let y = scope.op(Op::Bmm { ta: false, tb: false }, &[&att, &v])?;
-            let y = scope.op(Op::Permute { perm: Rc::from(vec![1usize, 0, 2]) }, &[&y])?;
-            let y = scope.op(Op::Reshape { shape: Rc::from(vec![t, n * d]) }, &[&y])?;
-            let o = apply_lin(&mut scope, &y, &blk.o, bank, layer_idx, "o")?;
-            x = scope.op(Op::Add, &[&x, &o])?;
+                let scores = scope.op(Op::Bmm { ta: false, tb: true }, &[&q, &k])?;
+                let scores = scope.op(Op::Scale(scale), &[&scores])?;
+                let scores = scope.op(Op::Mask { kind: MaskKind::Causal { offset: 0 } }, &[&scores])?;
+                let att = scope.op(Op::SoftmaxSink, &[&scores])?;
+                let y = scope.op(Op::Bmm { ta: false, tb: false }, &[&att, &v])?;
+                let y = scope.op(Op::Permute { perm: Rc::from(vec![1usize, 0, 2]) }, &[&y])?;
+                let y = scope.op(Op::Reshape { shape: Rc::from(vec![t, n * d]) }, &[&y])?;
+                let o = apply_lin(scope, &y, &blk.o, bank, loop_lora, layer_idx, "o")?;
+                x = scope.op(Op::Add, &[&x, &o])?;
 
-            let m = scope.rms_norm(&x, &blk.mlp_norm, self.cfg.rms_eps)?;
-            let g = apply_lin(&mut scope, &m, &blk.gate, bank, layer_idx, "gate")?;
-            let g = scope.op(Op::Silu, &[&g])?;
-            let u = apply_lin(&mut scope, &m, &blk.up, bank, layer_idx, "up")?;
-            let gu = scope.op(Op::Mul, &[&g, &u])?;
-            let dn = apply_lin(&mut scope, &gu, &blk.down, bank, layer_idx, "down")?;
-            x = scope.op(Op::Add, &[&x, &dn])?;
-        }
+                let m = scope.rms_norm(&x, &blk.mlp_norm, self.cfg.rms_eps)?;
+                let g = apply_lin(scope, &m, &blk.gate, bank, loop_lora, layer_idx, "gate")?;
+                let g = scope.op(Op::Silu, &[&g])?;
+                let u = apply_lin(scope, &m, &blk.up, bank, loop_lora, layer_idx, "up")?;
+                let gu = scope.op(Op::Mul, &[&g, &u])?;
+                let dn = apply_lin(scope, &gu, &blk.down, bank, loop_lora, layer_idx, "down")?;
+                x = scope.op(Op::Add, &[&x, &dn])?;
+            }
+            Ok(x)
+        };
+
+        x = match lw_active {
+            None => run_range(&mut scope, x, 0..self.blocks.len(), None)?,
+            Some(lw) => {
+                let pre_end = lw.cfg.prelude_layers;
+                let loop_end = lw.cfg.loop_end_layer;
+                // Prelude runs ONCE and is cached across passes
+                let prelude = run_range(&mut scope, x, 0..pre_end, None)?;
+                let h_core = if lw.cfg.control_single_pass {
+                    let h_in = lw.mix_pass_input(&mut scope, &prelude, &prelude)?;
+                    run_range(&mut scope, h_in, pre_end..loop_end, Some(lw))?
+                } else {
+                    let mut h_prev = run_range(&mut scope, prelude.clone(), pre_end..loop_end, None)?;
+                    for _pass in 2..=passes {
+                        let h_in = lw.mix_pass_input(&mut scope, &prelude, &h_prev)?;
+                        h_prev = run_range(&mut scope, h_in, pre_end..loop_end, Some(lw))?;
+                    }
+                    h_prev
+                };
+                run_range(&mut scope, h_core, loop_end..self.blocks.len(), None)?
+            }
+        };
+
         let out = scope.rms_norm(&x, &self.final_norm, self.cfg.rms_eps)?;
         scope.download_f32(&out)
     }
 
-    /// Encode `ids` and return `(mean_pool, last_pool)`.
+    /// Encode `ids` and return `(mean_pool, last_pool)` using 1 pass.
     pub fn encode_pooled(
         &self,
         ctx: &mut InferCtx<D>,
@@ -224,7 +304,19 @@ impl<D: Device> TrunkInfer<D> {
         ids: &[u32],
         adapter: AdapterMode,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
-        let hidden = self.encode_ids(ctx, archive, ids, adapter)?;
+        self.encode_pooled_with_passes(ctx, archive, ids, adapter, 1)
+    }
+
+    /// Encode `ids` with `passes` loop iterations and return `(mean_pool, last_pool)`.
+    pub fn encode_pooled_with_passes(
+        &self,
+        ctx: &mut InferCtx<D>,
+        archive: &MmapArchive,
+        ids: &[u32],
+        adapter: AdapterMode,
+        passes: usize,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let hidden = self.encode_ids_with_passes(ctx, archive, ids, adapter, passes)?;
         Ok((
             mean_pool(&hidden, ids.len(), self.cfg.hidden_size)?,
             last_pool(&hidden, ids.len(), self.cfg.hidden_size)?,
@@ -305,21 +397,31 @@ fn load_optional_lora<D: Device>(
     Ok(Some(LoraBank { pairs, scale: WELL_LORA_ALPHA / r, active }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_lin<D: Device>(
     scope: &mut InferScope<'_, D>,
     x: &Tensor,
     w: &Tensor,
     bank: Option<&LoraBank>,
+    loop_lora: Option<&LoopInferWeights>,
     layer: usize,
     module: &'static str,
 ) -> Result<Tensor> {
-    let y = scope.op(Op::Matmul { ta: false, tb: true }, &[x, w])?;
+    let mut y = scope.op(Op::Matmul { ta: false, tb: true }, &[x, w])?;
     if let Some(b) = bank {
         if let Some((la, lb)) = b.pairs.get(&(layer, module)) {
             let xa = scope.op(Op::Matmul { ta: false, tb: true }, &[x, la])?;
             let xab = scope.op(Op::Matmul { ta: false, tb: true }, &[&xa, lb])?;
             let dl = scope.op(Op::Scale(b.scale), &[&xab])?;
-            return scope.op(Op::Add, &[&y, &dl]);
+            y = scope.op(Op::Add, &[&y, &dl])?;
+        }
+    }
+    if let Some(lw) = loop_lora {
+        if let Some((la, lb)) = lw.lora_pair(layer, module) {
+            let xa = scope.op(Op::Matmul { ta: false, tb: true }, &[x, la])?;
+            let xab = scope.op(Op::Matmul { ta: false, tb: true }, &[&xa, lb])?;
+            let dl = scope.op(Op::Scale(lw.cfg.lora_scale()), &[&xab])?;
+            y = scope.op(Op::Add, &[&y, &dl])?;
         }
     }
     Ok(y)
@@ -517,7 +619,7 @@ impl EncodeCache {
         self.entries.is_empty()
     }
 
-    /// Encode with cache hit reuse via `bundle` + `trunk`.
+    /// Encode with cache hit reuse via `bundle` + `trunk` (1 pass).
     pub fn get_or_encode<D: Device>(
         &mut self,
         ctx: &mut InferCtx<D>,
@@ -526,13 +628,31 @@ impl EncodeCache {
         text: &str,
         mode: AdapterMode,
     ) -> Result<PooledEncode> {
-        if let Some(hit) = self.get(mode, text) {
+        self.get_or_encode_with_passes(ctx, bundle, trunk, text, mode, 1)
+    }
+
+    /// Encode with cache hit reuse via `bundle` + `trunk` at `passes` loop iterations.
+    pub fn get_or_encode_with_passes<D: Device>(
+        &mut self,
+        ctx: &mut InferCtx<D>,
+        bundle: &NanoBundle,
+        trunk: &TrunkInfer<D>,
+        text: &str,
+        mode: AdapterMode,
+        passes: usize,
+    ) -> Result<PooledEncode> {
+        let cache_text = if passes == 1 {
+            text.to_string()
+        } else {
+            format!("\0p{passes}\0{text}")
+        };
+        if let Some(hit) = self.get(mode, &cache_text) {
             return Ok(hit.clone());
         }
         let ids = bundle.encode_trunk_ids(text)?;
-        let (mean, last) = trunk.encode_pooled(ctx, &bundle.model, &ids, mode)?;
+        let (mean, last) = trunk.encode_pooled_with_passes(ctx, &bundle.model, &ids, mode, passes)?;
         let val = PooledEncode { ids, mean, last };
-        self.insert(mode, text, val.clone());
+        self.insert(mode, &cache_text, val.clone());
         Ok(val)
     }
 

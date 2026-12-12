@@ -133,6 +133,11 @@ pub fn estimate_vk_arena_bytes(bundle_dir: &Path, load_ns_organ: bool) -> (u64, 
         .saturating_add(2u64.saturating_mul(h));
     let trunk_bytes = nl.saturating_mul(per_layer_elems).saturating_mul(4);
     let lora_headroom = trunk_bytes / 6;
+    let loop_headroom = if cfg.loop_cfg.is_some() {
+        128 * 1024 * 1024
+    } else {
+        0
+    };
     let ns_bytes = if load_ns_organ && cfg.ns_enc.is_some() {
         512u64 * 1024 * 1024
     } else {
@@ -140,6 +145,7 @@ pub fn estimate_vk_arena_bytes(bundle_dir: &Path, load_ns_organ: bool) -> (u64, 
     };
     let persist = trunk_bytes
         .saturating_add(lora_headroom)
+        .saturating_add(loop_headroom)
         .saturating_add(ns_bytes)
         .saturating_add(128 * 1024 * 1024)
         .clamp(64 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
@@ -498,6 +504,9 @@ fn accept_loop(
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _peer)) => {
+                // BSD/macOS inherits O_NONBLOCK from the nonblocking listener; clear it so
+                // blocking read/write timeouts govern the accepted connection instead of EAGAIN.
+                let _ = stream.set_nonblocking(false);
                 if !stats.try_acquire_thread() {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
                     let _ = send_json_opts(
@@ -1197,6 +1206,7 @@ mod tests {
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
             },
+            loop_cfg: None,
             active_heads: vec!["choice_head".into(), "noul_pairm".into(), "score_pairm".into()],
             default_temps: DefaultTemps::default(),
             score_trim_tilt: None,
@@ -1287,7 +1297,7 @@ mod tests {
         assert_eq!(dec["answers"]["n"]["type"], "noul");
         assert!(dec["answers"]["c"].get("why").is_none());
 
-        // 4) POST /v1/advise -> 200 (with why + single question shorthand)
+        // 4) POST /v1/advise -> 200 (with why + single question shorthand; no journal_facts on clean text)
         let adv_body = serde_json::to_string(&json!({
             "state": "hello world",
             "question": {"type": "noul", "ask": "yes?"}
@@ -1296,6 +1306,27 @@ mod tests {
         let (code, adv) = http_post(addr, "/v1/advise", &adv_body);
         assert_eq!(code, 200);
         assert!(adv["answers"]["q"]["why"].as_str().unwrap().contains("closed head"));
+        assert!(adv.get("journal_facts").is_none());
+
+        // 4b) POST /v1/advise with systemd failure emits optional journal_facts; /v1/decide omits it
+        let j_state = "api.service: Main process exited, code=killed, status=11/SEGV";
+        let j_adv_body = serde_json::to_string(&json!({
+            "state": j_state,
+            "question": {"type": "noul", "ask": "yes?"}
+        }))
+        .unwrap();
+        let (code, j_adv) = http_post(addr, "/v1/advise", &j_adv_body);
+        assert_eq!(code, 200);
+        assert_eq!(j_adv["journal_facts"]["journal_state"], "down");
+        assert_eq!(j_adv["journal_facts"]["service_exited_fail"], true);
+        let j_dec_body = serde_json::to_string(&json!({
+            "state": j_state,
+            "questions": {"q": {"type": "noul", "ask": "yes?"}}
+        }))
+        .unwrap();
+        let (code, j_dec) = http_post(addr, "/v1/decide", &j_dec_body);
+        assert_eq!(code, 200);
+        assert!(j_dec.get("journal_facts").is_none());
 
         // 5) 400 bad JSON, empty questions, invalid temp, chunked TE
         let (code, _) = http_post(addr, "/v1/advise", "{not json");
@@ -1368,6 +1399,24 @@ mod tests {
             s.read_to_end(&mut resp).unwrap();
             let txt = String::from_utf8(resp).unwrap();
             assert!(txt.starts_with("HTTP/1.1 400 "), "expected 400, got: {txt:?}");
+        }
+
+        // Connect-before-write (50ms delay) must wait up to read timeout and return 200, never
+        // spurious EAGAIN -> 408 from inherited O_NONBLOCK on macOS/BSD.
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            let txt = String::from_utf8(resp).unwrap();
+            assert!(
+                txt.starts_with("HTTP/1.1 200 "),
+                "connect-before-write must return 200, got: {txt:?}"
+            );
         }
 
         // 10) Clean shutdown

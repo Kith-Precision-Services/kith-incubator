@@ -153,6 +153,75 @@ impl Body {
         self.encode_ckpt(tape, ids, tables, tag, well, Ckpt::OFF)
     }
 
+    /// Embed `ids` and stage RoPE `(cos, sin, rot)` inputs on `tape`, returning `(x0, cos, sin, rot)`.
+    pub fn embed_and_rope<D: Device + 'static>(
+        &self,
+        tape: &mut Tape<D>,
+        ids: &[u32],
+        tables: &Tables,
+        tag: &str,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let c = &self.cfg;
+        let (t, d) = (ids.len(), c.head_dim);
+        if t == 0 {
+            bail!("an empty run");
+        }
+        if let Some(&bad) = ids.iter().find(|&&i| i as usize >= c.vocab) {
+            bail!("id {bad} past vocab {}", c.vocab);
+        }
+        let dt = self.p("embed.weight").dtype;
+        let (cos, sin) = tables.head(t);
+        let cos = tape.input(&format!("nano.cos.{tag}"), &[t, d], dt, &cos)?;
+        let sin = tape.input(&format!("nano.sin.{tag}"), &[t, d], dt, &sin)?;
+        let rot = tape.input(&format!("nano.rot.{tag}"), &[d, d], dt, &rotate_half_matrix(d))?;
+        let x = tape.op(Op::GetRows { ids: Rc::from(ids.to_vec()) }, &[self.p("embed.weight")])?;
+        Ok((x, cos, sin, rot))
+    }
+
+    /// Run transformer blocks in `range` over `x`, with optional LoRA parameter map (`b{i}_{m}_{A,B}`) and scale `lora_ar`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_range<D: Device + 'static>(
+        &self,
+        tape: &mut Tape<D>,
+        mut x: Tensor,
+        range: std::ops::Range<usize>,
+        cos: &Tensor,
+        sin: &Tensor,
+        rot: &Tensor,
+        lora_params: Option<&BTreeMap<String, Tensor>>,
+        lora_ar: f64,
+        ckpt: Ckpt,
+    ) -> Result<Tensor> {
+        let t = x.shape[0];
+        for i in range {
+            let bw = self.block_w_from_map(i, lora_params, lora_ar);
+            let x_needs_grad = tape.needs_grad(&x);
+            let held = if bw.lora.is_empty() && !x_needs_grad {
+                ckpt.frozen
+            } else {
+                t >= ckpt.upper_from_t
+            };
+            if !held {
+                x = block(tape, &bw, &x, cos, sin, rot)?;
+                continue;
+            }
+            let mut ins = vec![x.clone(), cos.clone(), sin.clone(), rot.clone()];
+            ins.extend(bw.lora.values().flat_map(|(a, b)| [a.clone(), b.clone()]));
+            let outs = tape.checkpoint(&ins, move |tape, ins| {
+                block(tape, &bw, &ins[0], &ins[1], &ins[2], &ins[3])
+                    .map(|y| vec![y])
+                    .map_err(|e| crate::core::CoreError::Tape(format!("{e:#}")))
+            })?;
+            x = outs.into_iter().next().context("a block region returned nothing")?;
+        }
+        Ok(x)
+    }
+
+    /// Apply `final_norm.weight` RMSNorm to hidden states `[T, h]`.
+    pub fn apply_final_norm<D: Device + 'static>(&self, tape: &mut Tape<D>, x: &Tensor) -> Result<Tensor> {
+        rms(tape, x, self.p("final_norm.weight"), self.cfg.eps)
+    }
+
     /// `encode_well` with blocks held as the tape's checkpoint regions (`Ckpt`): the same ops in the same order, so the same
     /// sums; what the step keeps between them is what changes (a long row's step fits).
     pub fn encode_ckpt<D: Device + 'static>(
@@ -164,49 +233,25 @@ impl Body {
         well: Option<&WellLora>,
         ckpt: Ckpt,
     ) -> Result<Tensor> {
-        let c = &self.cfg;
-        let (t, d) = (ids.len(), c.head_dim);
-        if t == 0 {
-            bail!("an empty run");
-        }
-        if let Some(&bad) = ids.iter().find(|&&i| i as usize >= c.vocab) {
-            bail!("id {bad} past its vocab {}", c.vocab);
-        }
-        let dt = self.p("embed.weight").dtype;
-        let (cos, sin) = tables.head(t);
-        let cos = tape.input(&format!("nano.cos.{tag}"), &[t, d], dt, &cos)?;
-        let sin = tape.input(&format!("nano.sin.{tag}"), &[t, d], dt, &sin)?;
-        let rot = tape.input(&format!("nano.rot.{tag}"), &[d, d], dt, &rotate_half_matrix(d))?;
-        let mut x = tape.op(Op::GetRows { ids: Rc::from(ids.to_vec()) }, &[self.p("embed.weight")])?;
-        for i in 0..c.layers {
-            let bw = self.block_w(i, well);
-            let held = if bw.lora.is_empty() { ckpt.frozen } else { t >= ckpt.upper_from_t };
-            if !held {
-                x = block(tape, &bw, &x, &cos, &sin, &rot)?;
-                continue;
-            }
-            let mut ins = vec![x.clone(), cos.clone(), sin.clone(), rot.clone()];
-            ins.extend(bw.lora.values().flat_map(|(a, b)| [a.clone(), b.clone()]));
-            let outs = tape.checkpoint(&ins, move |tape, ins| {
-                block(tape, &bw, &ins[0], &ins[1], &ins[2], &ins[3]).map(|y| vec![y]).map_err(|e| crate::core::CoreError::Tape(format!("{e:#}")))
-            })?;
-            x = outs.into_iter().next().context("a block region returned nothing")?;
-        }
-        rms(tape, &x, self.p("final_norm.weight"), c.eps)
+        let (x, cos, sin, rot) = self.embed_and_rope(tape, ids, tables, tag)?;
+        let (lmap, ar) = match well {
+            Some(l) => (Some(&l.params), l.alpha / l.r as f64),
+            None => (None, 0.0),
+        };
+        let x = self.encode_range(tape, x, 0..self.cfg.layers, &cos, &sin, &rot, lmap, ar, ckpt)?;
+        self.apply_final_norm(tape, &x)
     }
 
     /// Block `i`'s weights and its adapter rooms, owned, so a checkpoint region can hold them
-    fn block_w(&self, i: usize, well: Option<&WellLora>) -> BlockW {
+    fn block_w_from_map(&self, i: usize, lora_params: Option<&BTreeMap<String, Tensor>>, ar: f64) -> BlockW {
         let mut w = BTreeMap::new();
         let mut lora = BTreeMap::new();
         for m in ["attn_norm", "qkv", "o", "mlp_norm", "gate", "up", "down"] {
             w.insert(m, self.p(&format!("blocks.{i}.{m}.weight")).clone());
         }
-        let mut ar = 0.0;
-        if let Some(l) = well {
-            ar = l.alpha / l.r as f64;
+        if let Some(params) = lora_params {
             for m in ["qkv", "o", "gate", "up", "down"] {
-                if let (Some(a), Some(b)) = (l.params.get(&format!("b{i}_{m}_A")), l.params.get(&format!("b{i}_{m}_B"))) {
+                if let (Some(a), Some(b)) = (params.get(&format!("b{i}_{m}_A")), params.get(&format!("b{i}_{m}_B"))) {
                     lora.insert(m, (a.clone(), b.clone()));
                 }
             }

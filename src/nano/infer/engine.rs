@@ -23,7 +23,8 @@ use super::substrates::{
     noul_segments, noul_text, ns_route, parse_finite_f64, parse_task_kind, resolve_route_options,
     retrieval_route_sign, round6, route_profile_model_probs, route_substitutes, routes_to_urgency,
     softmax_f64, split_score_state, stamp_temp, trim_order, validate_criteria, with_facts,
-    RouteProfile, TriggerMatcher, ATTR_GROUPS, LEVELS_5, ORGANS, ROUTE_ASK, WT_ASK, WT_KEYS,
+    JournalFacts, RouteProfile, TriggerMatcher, ATTR_GROUPS, LEVELS_5, ORGANS, ROUTE_ASK, WT_ASK,
+    WT_KEYS,
 };
 use super::trunk::{AdapterMode, EncodeCache, PooledEncode, TrunkInfer};
 use super::InferCtx;
@@ -51,6 +52,8 @@ pub struct EngineOptions {
     pub room_neg_gate: Option<bool>,
     /// Maximum number of `(adapter, text)` trunk encodings retained in the LRU cache.
     pub encode_cache_cap: usize,
+    /// Pre-serve configurable loop passes (`1`, `2`, or `3`; `None` -> `config.loop.default_passes` or `1`).
+    pub loop_passes: Option<usize>,
 }
 
 impl Default for EngineOptions {
@@ -66,6 +69,7 @@ impl Default for EngineOptions {
             choice_pair_enabled: false,
             room_neg_gate: None,
             encode_cache_cap: 2048,
+            loop_passes: None,
         }
     }
 }
@@ -81,11 +85,15 @@ pub struct AdviseRequest {
     pub want_why: Option<bool>,
 }
 
-/// Token usage report returned alongside answers.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+/// Token usage and latency telemetry returned alongside answers.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct UsageStats {
     pub input_tokens: usize,
     pub output_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub loop_passes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub latency_ms: Option<f64>,
 }
 
 /// Response payload matching `/v1/decide` and `/v1/advise`.
@@ -93,6 +101,10 @@ pub struct UsageStats {
 pub struct AdviseResponse {
     pub answers: Map<String, Value>,
     pub usage: UsageStats,
+    /// Optional structured systemd/kernel journal diagnostics emitted by `/v1/advise`
+    /// only when explicit lifecycle signals are detected in `state`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_facts: Option<JournalFacts>,
 }
 
 /// Stateful pure-Rust Nano v2 inference engine over any `core::Device`.
@@ -111,6 +123,7 @@ pub struct NanoEngine<D: Device> {
     pub route_substitutes: Option<String>,
     pub choice_pair_enabled: bool,
     pub room_neg_gate: bool,
+    pub loop_passes: usize,
 }
 
 impl<D: Device> NanoEngine<D> {
@@ -160,6 +173,15 @@ impl<D: Device> NanoEngine<D> {
             },
         };
 
+        let loop_passes = match &bundle.config.loop_cfg {
+            Some(lc) => lc.resolve_passes(opts.loop_passes)?,
+            None => match opts.loop_passes {
+                None | Some(1) => 1,
+                Some(0) => bail!("--loop-passes must be >= 1"),
+                Some(p) => bail!("--loop-passes {p} requires a bundle with loop weights in config.json"),
+            },
+        };
+
         let cache = EncodeCache::new(opts.encode_cache_cap.max(1));
 
         Ok(Self {
@@ -177,6 +199,7 @@ impl<D: Device> NanoEngine<D> {
             route_substitutes: opts.route_substitutes,
             choice_pair_enabled: opts.choice_pair_enabled,
             room_neg_gate,
+            loop_passes,
         })
     }
 
@@ -191,6 +214,13 @@ impl<D: Device> NanoEngine<D> {
             .model_name
             .as_deref()
             .unwrap_or("nano-v2");
+        let loop_max_passes = self
+            .bundle
+            .config
+            .loop_cfg
+            .as_ref()
+            .map(|c| c.max_passes)
+            .unwrap_or(1);
         json!({
             "status": "ok",
             "form": "nano",
@@ -199,6 +229,8 @@ impl<D: Device> NanoEngine<D> {
             "device": device_name,
             "active_heads": active,
             "ns_organ": if self.deberta.is_some() { "on" } else { "off" },
+            "loop_passes": self.loop_passes,
+            "loop_max_passes": loop_max_passes,
             "max_seq": self.bundle.config.trunk.max_seq,
             "lanes": lanes,
         })
@@ -229,6 +261,7 @@ impl<D: Device> NanoEngine<D> {
     /// Answer a batch of `choice` / `noul` / `score` / `route_model` / `urgency` questions
     /// (`/v1/decide` contract).
     pub fn decide(&mut self, req: &AdviseRequest) -> Result<AdviseResponse> {
+        let t0 = std::time::Instant::now();
         let temps_ref = req.temps.as_ref();
         // Validate top-level request temps even when req.questions is empty
         if let Some(tm) = temps_ref {
@@ -295,16 +328,21 @@ impl<D: Device> NanoEngine<D> {
         }
 
         let ntok = self.bundle.encode_trunk_ids(&req.state)?.len();
+        let latency_ms = (t0.elapsed().as_secs_f64() * 1e3 * 1000.0).round() / 1000.0;
         Ok(AdviseResponse {
             answers,
             usage: UsageStats {
                 input_tokens: ntok,
                 output_tokens: 0,
+                loop_passes: Some(self.loop_passes),
+                latency_ms: Some(latency_ms),
             },
+            journal_facts: None,
         })
     }
 
-    /// Answer a batch under `/v1/advise` semantics (adds `why` line when `want_why.unwrap_or(true)`).
+    /// Answer a batch under `/v1/advise` semantics (adds `why` line when `want_why.unwrap_or(true)`
+    /// and optional `journal_facts` diagnostics when explicit journal signals are present).
     pub fn advise(&mut self, req: &AdviseRequest) -> Result<AdviseResponse> {
         let mut resp = self.decide(req)?;
         if req.want_why.unwrap_or(true) {
@@ -321,6 +359,10 @@ impl<D: Device> NanoEngine<D> {
                 }
             }
         }
+        let jf = self.triggers.extract_journal_facts(&req.state);
+        if jf.has_signals() {
+            resp.journal_facts = Some(jf);
+        }
         Ok(resp)
     }
 
@@ -335,8 +377,14 @@ impl<D: Device> NanoEngine<D> {
             AdapterMode::Route if self.trunk.route_lora_open() => AdapterMode::Route,
             _ => AdapterMode::None,
         };
-        self.cache
-            .get_or_encode(&mut self.ctx, &self.bundle, &self.trunk, text, eff)
+        self.cache.get_or_encode_with_passes(
+            &mut self.ctx,
+            &self.bundle,
+            &self.trunk,
+            text,
+            eff,
+            self.loop_passes,
+        )
     }
 
     fn choice_pair_feat<'a>(&self, enc: &'a PooledEncode) -> &'a [f32] {

@@ -595,6 +595,7 @@ mod tests {
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
             },
+            loop_cfg: None,
             active_heads: vec![
                 "choice_head".into(),
                 "choice_pair".into(),
@@ -734,6 +735,7 @@ mod tests {
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
             },
+            loop_cfg: None,
             active_heads: vec!["choice_head".into()],
             default_temps: DefaultTemps::default(),
             score_trim_tilt: None,
@@ -859,6 +861,7 @@ mod tests {
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
             },
+            loop_cfg: None,
             active_heads,
             default_temps: temps,
             score_trim_tilt: tilt,
@@ -1405,6 +1408,7 @@ mod tests {
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
             },
+            loop_cfg: None,
             active_heads: vec![
                 "choice_head".into(), "choice_pair".into(), "which_tool".into(),
                 "route_attr".into(), "route_pair".into(), "noul_pairm".into(),
@@ -1456,7 +1460,13 @@ mod tests {
         assert!(eng.room_neg_gate);
         assert_eq!(eng.health("cpu", 4)["ns_organ"], "on");
         assert_eq!(eng.health("cpu", 4)["form"], "nano");
+        assert_eq!(eng.health("cpu", 4)["loop_passes"], 1);
         assert_eq!(eng.health("cpu", 4)["model"], "nano-v2");
+
+        // v2.0 bundle with no loop config must refuse loop_passes > 1
+        let mut opts_bad_loop = EngineOptions::default();
+        opts_bad_loop.loop_passes = Some(2);
+        assert!(NanoEngine::open(CpuDevice::<f32>::new(), td.path(), opts_bad_loop).is_err());
 
         // MEDIUM-3: invalid req.temps fails closed even when questions is empty
         let bad_temps_req: AdviseRequest = serde_json::from_value(json!({
@@ -1691,5 +1701,228 @@ mod tests {
             println!("Running 36/36 golden canary on CPU (CpuDevice<f32>)...");
             run_canary(CpuDevice::<f32>::new(), &bdir, &rows, max_tol);
         }
+    }
+
+    #[test]
+    fn nano_v3_loop_trunk_and_engine_parity_and_serve_passes() {
+        use safetensors::Dtype;
+        use serde_json::json;
+        use super::engine::{AdviseRequest, EngineOptions, NanoEngine};
+        use crate::core::{DType, Tape};
+        use crate::nano::attr_body::BodyExport;
+        use crate::nano::body::{Body, Ckpt};
+        use crate::nano::loop_block::{encode_looped, LoopConfig, LoopParams};
+        use crate::nano::loop_sit::{
+            merge_into_model_safetensors, sit_loop_seq, LoopHeadKind, LoopPick, LoopSeqExport,
+            LoopSitCfg, SeqRow,
+        };
+        use crate::nano::lora::Pool;
+        use crate::nano::rope::{Dtype as RopeDtype, Tables};
+        use crate::nano::tensors;
+
+        let td = tempfile::tempdir().unwrap();
+        let (v, h, nl, nh, hd, ffn) = (24usize, 16usize, 4usize, 2usize, 8usize, 32usize);
+        let mut raw: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+        let push_bf16 = |dst: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>, name: &str, sh: &[usize], seed: u32| {
+            let n: usize = sh.iter().product();
+            let vals = det_vec(n, seed, 0.2);
+            dst.push((name.to_string(), Dtype::BF16, sh.to_vec(), bf16_bytes(&vals)));
+        };
+        let push_f32 = |dst: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>, name: &str, sh: &[usize], vals: &[f32]| {
+            dst.push((name.to_string(), Dtype::F32, sh.to_vec(), f32_bytes(vals)));
+        };
+        push_bf16(&mut raw, "embed.weight", &[v, h], 11);
+        for i in 0..nl {
+            let s = (i as u32 + 1) * 100;
+            push_f32(&mut raw, &format!("blocks.{i}.attn_norm.weight"), &[h], &vec![1.0; h]);
+            push_bf16(&mut raw, &format!("blocks.{i}.qkv.weight"), &[3 * h, h], s + 1);
+            push_bf16(&mut raw, &format!("blocks.{i}.o.weight"), &[h, h], s + 2);
+            push_f32(&mut raw, &format!("blocks.{i}.mlp_norm.weight"), &[h], &vec![1.0; h]);
+            push_bf16(&mut raw, &format!("blocks.{i}.gate.weight"), &[ffn, h], s + 3);
+            push_bf16(&mut raw, &format!("blocks.{i}.up.weight"), &[ffn, h], s + 4);
+            push_bf16(&mut raw, &format!("blocks.{i}.down.weight"), &[h, ffn], s + 5);
+        }
+        push_f32(&mut raw, "final_norm.weight", &[h], &vec![1.0; h]);
+        push_f32(&mut raw, "choice_head.weight", &[1, h], &det_vec(h, 501, 0.1));
+        push_f32(&mut raw, "choice_head.bias", &[1], &[0.0]);
+        // Minimal required core head tensors for NanoHeads::load
+        push_f32(&mut raw, "noul_pairm_mu", &[h], &vec![0.0; h]);
+        push_f32(&mut raw, "noul_pairm_sd", &[h], &vec![1.0; h]);
+        push_f32(&mut raw, "noul_pairm_temp", &[1], &[1.0]);
+        push_f32(&mut raw, "noul_pairm_mmu", &[8], &vec![0.0; 8]);
+        push_f32(&mut raw, "noul_pairm_msd", &[8], &vec![1.0; 8]);
+        push_f32(&mut raw, "noul_pairm_idf", &[v], &vec![1.0; v]);
+        push_f32(&mut raw, "noul_pairm_x.qatt.weight", &[1, h], &vec![0.1; h]);
+        push_f32(&mut raw, "noul_pairm_x.qatt.bias", &[1], &[0.0]);
+        push_f32(&mut raw, "noul_pairm_x.qproj.weight", &[64, h], &vec![0.05; 64 * h]);
+        push_f32(&mut raw, "noul_pairm_x.qproj.bias", &[64], &vec![0.0; 64]);
+        push_f32(&mut raw, "noul_pairm_x.sproj.weight", &[64, h], &vec![0.05; 64 * h]);
+        push_f32(&mut raw, "noul_pairm_x.sproj.bias", &[64], &vec![0.0; 64]);
+        push_f32(&mut raw, "noul_pairm_x.aproj.weight", &[64, h], &vec![0.05; 64 * h]);
+        push_f32(&mut raw, "noul_pairm_x.aproj.bias", &[64], &vec![0.0; 64]);
+        push_f32(&mut raw, "score_pairm.match.0.weight", &[64, 4], &vec![0.05; 64 * 4]);
+        push_f32(&mut raw, "score_pairm.match.0.bias", &[64], &vec![0.0; 64]);
+        push_f32(&mut raw, "score_pairm.match.2.weight", &[128, 64], &vec![0.05; 128 * 64]);
+        push_f32(&mut raw, "score_pairm.match.2.bias", &[128], &vec![0.0; 128]);
+        push_f32(&mut raw, "score_pairm_idf", &[v], &vec![1.0; v]);
+        push_f32(&mut raw, "score_pairm_mu", &[h], &vec![0.0; h]);
+        push_f32(&mut raw, "score_pairm_sd", &[h], &vec![1.0; h]);
+        push_f32(&mut raw, "score_pairm_mmu", &[4], &vec![0.0; 4]);
+        push_f32(&mut raw, "score_pairm_msd", &[4], &vec![1.0; 4]);
+        let push_mlp = |dst: &mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>, pfx: &str, id: usize, hd_d: usize, od: usize| {
+            push_f32(dst, &format!("{pfx}.0.weight"), &[id], &vec![1.0; id]);
+            push_f32(dst, &format!("{pfx}.0.bias"), &[id], &vec![0.0; id]);
+            push_f32(dst, &format!("{pfx}.1.weight"), &[hd_d, id], &vec![0.05; hd_d * id]);
+            push_f32(dst, &format!("{pfx}.1.bias"), &[hd_d], &vec![0.0; hd_d]);
+            push_f32(dst, &format!("{pfx}.3.weight"), &[od, hd_d], &vec![0.05; od * hd_d]);
+            push_f32(dst, &format!("{pfx}.3.bias"), &[od], &vec![0.0; od]);
+        };
+        push_mlp(&mut raw, "noul_pairm", 3 * h, 256, 1);
+        push_mlp(&mut raw, "noul_pairm_x.j", 8 + 3 * 64 + 1, 128, 1);
+        push_mlp(&mut raw, "noul_pairm_x.neg", 2 * h, 64, 1);
+        push_mlp(&mut raw, "score_pairm.ctx", 5 * h, 256, 128);
+        push_mlp(&mut raw, "score_pairm.rung", 3 * h, 256, 128);
+        let views: Vec<(String, TensorView<'_>)> = raw
+            .iter()
+            .map(|(k, dt, sh, b)| (k.clone(), TensorView::new(*dt, sh.clone(), b).unwrap()))
+            .collect();
+        let base_model = td.path().join("base.safetensors");
+        std::fs::write(&base_model, safetensors::serialize(views, None).unwrap()).unwrap();
+
+        let base_t64 = tensors::read(&base_model).unwrap();
+        let trunk_cfg = TrunkConfig {
+            vocab_size: v,
+            hidden_size: h,
+            n_layers: nl,
+            n_heads: nh,
+            head_dim: hd,
+            intermediate_size: ffn,
+            rms_eps: 1e-5,
+            max_seq: 32,
+            rope_theta: 10000.0,
+            dtype: "bfloat16".into(),
+        };
+        let body_cfg = trunk_cfg.to_body_cfg();
+        let lc = LoopConfig {
+            prelude_layers: 1,
+            loop_end_layer: 3,
+            max_passes: 6,
+            default_passes: 2,
+            rank: 4,
+            alpha: 8.0,
+            global_bridge: true,
+            bridge_rank: 6,
+            control_single_pass: false,
+        };
+        let ex = LoopSeqExport {
+            body: BodyExport { cfg: body_cfg.clone(), weights: base_t64, pool: Pool::Mean },
+            n_classes: 2,
+            rows: vec![
+                SeqRow { id: "a".into(), ids: vec![1, 2, 3, 4], y: 1.0, probs: None, row_w: 1.0, fit: true },
+                SeqRow { id: "b".into(), ids: vec![5, 6, 7, 8], y: 0.0, probs: None, row_w: 1.0, fit: true },
+                SeqRow { id: "c".into(), ids: vec![2, 4, 6, 8], y: 1.0, probs: None, row_w: 1.0, fit: false },
+            ],
+            mu: None,
+            sd: None,
+            keep_head: None,
+            meta: json!({}),
+        };
+        let mut sit_cfg = LoopSitCfg {
+            head: LoopHeadKind::Binary,
+            loop_cfg: lc.clone(),
+            train_passes: 3,
+            kl_w: 0.05,
+            head_hidden: 8,
+            head_prefix: "ns_loop_head".into(),
+            epochs: 4,
+            accumulate: 1,
+            drop: 0.0,
+            seed: 5,
+            pick: LoopPick::Last,
+            ..LoopSitCfg::default()
+        };
+        sit_cfg.step.lr = 5e-2;
+        let sat = sit_loop_seq(CpuDevice::<f32>::new(), &ex, &sit_cfg, None, &mut |_| {}).unwrap();
+        let merged_model = td.path().join("model.safetensors");
+        merge_into_model_safetensors(&base_model, &sat, &merged_model).unwrap();
+
+        let vocab_owned: Vec<String> = (0..v).map(|i| if i == 0 { "[UNK]".to_string() } else { format!("tok{i}") }).collect();
+        let vocab_refs: Vec<&str> = vocab_owned.iter().map(|s| s.as_str()).collect();
+        write_wordlevel_tokenizer(&td.path().join("tokenizers/trunk"), &vocab_refs);
+        let bcfg = BundleConfig {
+            format: "nano-v3-safetensors".into(),
+            model_name: Some("nano-v3-loop-test".into()),
+            format_version: 1,
+            trunk: trunk_cfg,
+            loop_cfg: Some(lc.clone()),
+            active_heads: vec!["choice_head".into()],
+            default_temps: DefaultTemps::default(),
+            score_trim_tilt: None,
+            noul_room_neg_gate: None,
+            weights: WeightsConfig { model: "model.safetensors".into(), ns_enc: None },
+            ns_enc: None,
+            uns: None,
+            rh: None,
+            tokenizers: TokenizersConfig { trunk: Some("tokenizers/trunk".into()), ns_enc: None },
+            profiles: ProfilesConfig::default(),
+        };
+        std::fs::write(td.path().join("config.json"), serde_json::to_string_pretty(&bcfg).unwrap()).unwrap();
+
+        let bundle = NanoBundle::open_with_options(td.path(), false).unwrap();
+        let mut ctx = InferCtx::new(CpuDevice::<f32>::new());
+        let trunk = TrunkInfer::load(&mut ctx, &bundle).unwrap();
+        assert!(trunk.has_loop());
+
+        let merged_t64 = tensors::read(&merged_model).unwrap();
+        let mut tape = Tape::new(CpuDevice::<f32>::new());
+        let body = Body::load(&mut tape, body_cfg.clone(), &merged_t64, "", DType::F32, false).unwrap();
+        let lp = LoopParams::load(&mut tape, &body_cfg, lc, &merged_t64, "", false).unwrap();
+        let tables = Tables::new(32, hd, 10000.0, RopeDtype::F32);
+        let ids = [1u32, 3, 5, 7, 9];
+
+        // K=1 must stay bit-close to bare Nano v2.0 Body::encode even AFTER loop training
+        let bare_t = body.encode(&mut tape, &ids, &tables, "bare").unwrap();
+        let bare_ref = tape.read(&bare_t).unwrap();
+        tape.end_step().unwrap();
+        let inf_k1 = trunk.encode_ids_with_passes(&mut ctx, &bundle.model, &ids, AdapterMode::None, 1).unwrap();
+        let max_k1_vs_bare = bare_ref.iter().zip(&inf_k1).map(|(&a, &b)| (a as f32 - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_k1_vs_bare < 1e-5, "K=1 infer vs bare body drift: {max_k1_vs_bare:e}");
+
+        // K=2..=6 must match Tape encode_looped closely AND move away from K=1
+        let mut prev_inf = inf_k1;
+        for passes in [2usize, 3, 4, 5, 6] {
+            let tape_out = encode_looped(&mut tape, &body, &lp, &ids, &tables, "cmp", passes, &[passes], false, Ckpt::OFF).unwrap();
+            let tape_v = tape.read(&tape_out.pass_outs[0].1).unwrap();
+            tape.end_step().unwrap();
+            let inf_v = trunk.encode_ids_with_passes(&mut ctx, &bundle.model, &ids, AdapterMode::None, passes).unwrap();
+            let max_d = tape_v.iter().zip(&inf_v).map(|(&a, &b)| (a as f32 - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_d < 1e-4, "TrunkInfer vs Tape loop parity failed at K={passes}: max_d={max_d:e}");
+            let delta_vs_prev = prev_inf.iter().zip(&inf_v).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(delta_vs_prev > 1e-6, "K={passes} produced identical output to K-1 despite trained gates");
+            prev_inf = inf_v;
+        }
+
+        // Verify NanoEngine respects --loop-passes 1..=6 and reports loop_passes + latency_ms
+        for p in [1usize, 2, 3, 4, 5, 6] {
+            let mut opts = EngineOptions::default();
+            opts.load_ns_organ = false;
+            opts.loop_passes = Some(p);
+            let mut eng = NanoEngine::open(CpuDevice::<f32>::new(), td.path(), opts).unwrap();
+            assert_eq!(eng.health("cpu", 1)["loop_passes"], p);
+            assert_eq!(eng.health("cpu", 1)["loop_max_passes"], 6);
+            let req: AdviseRequest = serde_json::from_value(json!({
+                "state": "tok1 tok2 tok3",
+                "questions": {"c": {"type": "choice", "ask": "pick?", "criteria": {"a": "opt a", "b": "opt b"}}}
+            })).unwrap();
+            let resp = eng.advise(&req).unwrap();
+            assert!(resp.answers.contains_key("c"));
+            assert_eq!(resp.usage.loop_passes, Some(p));
+            assert!(resp.usage.latency_ms.unwrap() >= 0.0);
+        }
+        // Reject out-of-range loop_passes
+        let mut opts_bad = EngineOptions::default();
+        opts_bad.load_ns_organ = false;
+        opts_bad.loop_passes = Some(7);
+        assert!(NanoEngine::open(CpuDevice::<f32>::new(), td.path(), opts_bad).is_err());
     }
 }

@@ -34,7 +34,9 @@ enum Verb {
     },
     /// Composable Nano head sit (`urgency-read`, `urgency-ns`, `score-trim`, `score-pairm`, `noul-flips`, `noul-well`, `which-tool`)
     NanoSit(NanoSitCli),
-    /// Standalone pure-Rust HTTP/1.1 server for a Nano v2 safetensors bundle (Metal / Vulkan / CPU, zero PyTorch)
+    /// Nano v3 weight-shared loop sit (`route-attr`, `binary`, `ladder`) on CPU or Vulkan
+    NanoLoopSit(NanoLoopSitCli),
+    /// Standalone pure-Rust HTTP/1.1 server for a Nano v2/v3 safetensors bundle (Metal / Vulkan / CPU, zero PyTorch)
     ServeNano(ServeNanoCli),
     /// Nano route_attr head/LoRA sit over exported features (CPU or Vulkan)
     NanoAttrSit(NanoAttrSitCli),
@@ -1393,6 +1395,9 @@ struct ServeNanoCli {
     /// Skip loading the optional DeBERTa NLI encoder (ns_enc) and urgency/read heads
     #[arg(long)]
     no_ns_organ: bool,
+    /// Pre-serve loop pass count (`1..=6`) for Nano v3 looped bundles
+    #[arg(long)]
+    loop_passes: Option<usize>,
     /// Maximum accepted HTTP request body size in bytes
     #[arg(long, default_value_t = 1_048_576)]
     max_body_bytes: usize,
@@ -1437,6 +1442,7 @@ fn serve_nano(a: ServeNanoCli) -> u8 {
         opts.triggers_override = triggers_override;
         opts.route_path = a.route_path;
         opts.route_profile_variant = a.route_profile_variant;
+        opts.loop_passes = a.loop_passes;
         if a.no_route_substitutes {
             opts.route_substitutes = Some("off".to_string());
         }
@@ -1459,11 +1465,288 @@ fn serve_nano(a: ServeNanoCli) -> u8 {
     }
 }
 
+#[derive(Args)]
+struct NanoLoopSitCli {
+    /// Task head family: `route-attr` | `binary` | `ladder`
+    #[arg(long, default_value = "route-attr")]
+    head: String,
+    /// Export directory (`export.json` + `body.safetensors`)
+    #[arg(long)]
+    export: PathBuf,
+    /// Output sidecar safetensors path (writes matching `.json` run sheet beside it)
+    #[arg(long)]
+    out: PathBuf,
+    /// Prelude layer count (`0..prelude_layers`, cached once per sequence)
+    #[arg(long, default_value_t = 4)]
+    prelude_layers: usize,
+    /// Exclusive end layer of looped core (`prelude_layers..loop_end_layer`)
+    #[arg(long, default_value_t = 12)]
+    loop_end_layer: usize,
+    /// Maximum supported loop passes stored in `config.json["loop"]` (default 6 for K=1..=6 Pareto sweep)
+    #[arg(long, default_value_t = 6)]
+    max_passes: usize,
+    /// Default serve-time loop passes stored in `config.json["loop"]`
+    #[arg(long, default_value_t = 2)]
+    default_passes: usize,
+    /// Number of loop passes executed during training (`1` for control mode, else `2..=max_passes`)
+    #[arg(long, default_value_t = 3)]
+    train_passes: usize,
+    /// Sample per-row pass count `k in 2..=train_passes` during training (enables K=1..=6 Pareto generalization)
+    #[arg(long)]
+    sample_passes: bool,
+    /// Tied loop LoRA rank (`B=0` init)
+    #[arg(long, default_value_t = 16)]
+    rank: usize,
+    /// Tied loop LoRA alpha
+    #[arg(long, default_value_t = 32.0)]
+    alpha: f64,
+    /// Disable global `[mean, last]` broadcast bridge
+    #[arg(long)]
+    no_global_bridge: bool,
+    /// Bottleneck rank of the global broadcast bridge
+    #[arg(long, default_value_t = 64)]
+    bridge_rank: usize,
+    /// Exact same-parameter-count 1-pass falsifier mode (no recurrence)
+    #[arg(long)]
+    control_single_pass: bool,
+    /// Pass-2 supervision weight when `train_passes >= 3`
+    #[arg(long, default_value_t = 0.35)]
+    p2_weight: f64,
+    /// Final-pass supervision weight when `train_passes >= 3`
+    #[arg(long, default_value_t = 0.65)]
+    p3_weight: f64,
+    /// KL anchor weight against bare pass-1 predictions
+    #[arg(long, default_value_t = 0.10)]
+    kl_w: f64,
+    /// Route profile loss weight (`route-attr` only)
+    #[arg(long, default_value_t = 0.25)]
+    route_w: f64,
+    /// Label smoothing (`ladder` only)
+    #[arg(long, default_value_t = 0.0)]
+    smooth: f64,
+    /// Explicit positive-class weight (`binary` only; omitted = auto class-balanced)
+    #[arg(long)]
+    pos_weight: Option<f64>,
+    /// Hidden width for `binary` / `ladder` MLP heads
+    #[arg(long, default_value_t = 64)]
+    head_hidden: usize,
+    /// Tensor name prefix for `binary` / `ladder` heads
+    #[arg(long, default_value = "loop_head")]
+    head_prefix: String,
+    /// Training epochs
+    #[arg(long, default_value_t = 10)]
+    epochs: usize,
+    /// Rows accumulated per optimizer step
+    #[arg(long, default_value_t = 8)]
+    accumulate: usize,
+    /// Learning rate
+    #[arg(long, default_value_t = 3e-4)]
+    lr: f64,
+    /// Weight decay
+    #[arg(long, default_value_t = 1e-2)]
+    wd: f64,
+    /// Dropout probability
+    #[arg(long, default_value_t = 0.1)]
+    drop: f64,
+    /// Global L2 grad norm clip (0 disables)
+    #[arg(long, default_value_t = 1.0)]
+    max_grad_norm: f64,
+    /// Magnitude mask mode: `off` | `plain` | `kun`
+    #[arg(long, default_value = "off")]
+    mask: String,
+    /// Magnitude mask claim density
+    #[arg(long, default_value_t = 0.5)]
+    mask_density: f32,
+    /// Keep-unless-new release density
+    #[arg(long, default_value_t = 0.25)]
+    new_density: f32,
+    /// Restore claimed coordinates after every step (`plain` mode only)
+    #[arg(long)]
+    restore_masked: bool,
+    /// Checkpoint pick policy: `best-val` | `best-sure` | `avg` | `last`
+    #[arg(long, default_value = "best-val")]
+    pick: String,
+    /// Zero-init head weights instead of loading keep head
+    #[arg(long)]
+    fresh_head: bool,
+    /// Deterministic RNG seed
+    #[arg(long, default_value_t = 0)]
+    seed: i64,
+    /// Maximum sequence length included in sit
+    #[arg(long, default_value_t = 2048)]
+    max_t: usize,
+    /// Sequence length threshold for activation checkpointing
+    #[arg(long, default_value_t = 256)]
+    ckpt_t: usize,
+    /// Optional existing `loop_v3.safetensors` sidecar to resume `loop.*` weights from
+    #[arg(long)]
+    resume_loop: Option<PathBuf>,
+    /// Optional base `model.safetensors` to merge trained `loop.*` and head weights into
+    #[arg(long)]
+    merge_model: Option<PathBuf>,
+    /// Output path for merged `model.safetensors` (requires `--merge-model`)
+    #[arg(long)]
+    merge_out: Option<PathBuf>,
+    /// Compute device: `vk` | `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Vulkan persistent arena GiB
+    #[arg(long, default_value_t = 8)]
+    persist_gib: u64,
+    /// Vulkan step arena GiB
+    #[arg(long, default_value_t = 4)]
+    step_gib: u64,
+}
+
+fn nano_loop_sit(a: NanoLoopSitCli) -> u8 {
+    use incubator::nano::attr::Export as AttrExport;
+    use incubator::nano::attr_body::BodyExport;
+    use incubator::nano::loop_block::LoopConfig;
+    use incubator::nano::loop_sit::{
+        load_resume_loop, merge_into_model_safetensors, sit_loop_route_attr, sit_loop_seq,
+        LoopHeadKind, LoopPick, LoopSeqExport, LoopSitCfg,
+    };
+    use incubator::nano::sit_mask::Mode;
+
+    let run = || -> anyhow::Result<()> {
+        let head = LoopHeadKind::parse(&a.head)?;
+        let pick = LoopPick::parse(&a.pick)?;
+        if !a.mask_density.is_finite() || !(0.0..=1.0).contains(&a.mask_density) {
+            anyhow::bail!("--mask-density must be finite in [0, 1], got {}", a.mask_density);
+        }
+        if !a.new_density.is_finite() || !(0.0..=1.0).contains(&a.new_density) {
+            anyhow::bail!("--new-density must be finite in [0, 1], got {}", a.new_density);
+        }
+        if !a.max_grad_norm.is_finite() || a.max_grad_norm < 0.0 {
+            anyhow::bail!("--max-grad-norm must be finite >= 0, got {}", a.max_grad_norm);
+        }
+        let mode = match a.mask.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Mode::Off,
+            "plain" => Mode::Plain { density: a.mask_density as f64 },
+            "kun" | "keep_unless_new" => Mode::KeepUnlessNew { keep: a.mask_density as f64, new: a.new_density as f64 },
+            other => anyhow::bail!("unknown --mask {other:?}; expected off|plain|kun"),
+        };
+        if a.merge_model.is_some() != a.merge_out.is_some() {
+            anyhow::bail!("--merge-model and --merge-out must be supplied together");
+        }
+        if a.device == "vk" && (a.persist_gib == 0 || a.step_gib == 0) {
+            anyhow::bail!("--persist-gib and --step-gib must both be >= 1 for --device vk");
+        }
+        let persist_bytes = a
+            .persist_gib
+            .checked_shl(30)
+            .ok_or_else(|| anyhow::anyhow!("--persist-gib {} overflows u64 bytes", a.persist_gib))?;
+        let step_bytes = a
+            .step_gib
+            .checked_shl(30)
+            .ok_or_else(|| anyhow::anyhow!("--step-gib {} overflows u64 bytes", a.step_gib))?;
+        let train_passes = if a.control_single_pass { 1 } else { a.train_passes };
+        let default_passes = if a.control_single_pass { 1 } else { a.default_passes };
+        let loop_cfg = LoopConfig {
+            prelude_layers: a.prelude_layers,
+            loop_end_layer: a.loop_end_layer,
+            max_passes: a.max_passes,
+            default_passes,
+            rank: a.rank,
+            alpha: a.alpha,
+            global_bridge: !a.no_global_bridge,
+            bridge_rank: a.bridge_rank,
+            control_single_pass: a.control_single_pass,
+        };
+        let mut cfg = LoopSitCfg {
+            head,
+            loop_cfg,
+            train_passes,
+            sample_passes: a.sample_passes,
+            p2_weight: a.p2_weight,
+            p3_weight: a.p3_weight,
+            kl_w: a.kl_w,
+            route_w: a.route_w,
+            smooth: a.smooth,
+            pos_weight: a.pos_weight,
+            head_hidden: a.head_hidden,
+            head_prefix: a.head_prefix,
+            epochs: a.epochs,
+            accumulate: a.accumulate,
+            drop: a.drop,
+            seed: a.seed,
+            max_t: a.max_t,
+            ckpt_t: a.ckpt_t,
+            pick,
+            fresh_head: a.fresh_head,
+            ..LoopSitCfg::default()
+        };
+        cfg.step.lr = a.lr;
+        cfg.step.wd = a.wd;
+        cfg.step.max_grad_norm = if a.max_grad_norm > 0.0 { Some(a.max_grad_norm) } else { None };
+        cfg.step.mode = mode;
+        cfg.step.restore_masked = a.restore_masked;
+
+        let resume = match &a.resume_loop {
+            Some(p) => Some(load_resume_loop(p)?),
+            None => None,
+        };
+        let mut log = |s: &str| eprintln!("{s}");
+
+        let sat = match head {
+            LoopHeadKind::RouteAttr => {
+                let ex = AttrExport::read(&a.export)?;
+                let be = BodyExport::read(&a.export, &ex.meta)?;
+                match a.device.as_str() {
+                    "cpu" => sit_loop_route_attr(incubator::cpu::CpuDevice::<f32>::new(), &ex, &be, &cfg, resume.as_ref(), &mut log)?,
+                    "vk" => {
+                        let dev = vk::devtape::VkDevice::open_with(
+                            persist_bytes,
+                            step_bytes,
+                            vk::devtape::DeviceLifts::ALL_ON,
+                        )
+                        .map_err(|e| anyhow::anyhow!("vk: {e}"))?;
+                        sit_loop_route_attr(dev, &ex, &be, &cfg, resume.as_ref(), &mut log)?
+                    }
+                    d => anyhow::bail!("device {d:?}: expected vk or cpu"),
+                }
+            }
+            LoopHeadKind::Binary | LoopHeadKind::Ladder => {
+                let ex = LoopSeqExport::read(&a.export)?;
+                match a.device.as_str() {
+                    "cpu" => sit_loop_seq(incubator::cpu::CpuDevice::<f32>::new(), &ex, &cfg, resume.as_ref(), &mut log)?,
+                    "vk" => {
+                        let dev = vk::devtape::VkDevice::open_with(
+                            persist_bytes,
+                            step_bytes,
+                            vk::devtape::DeviceLifts::ALL_ON,
+                        )
+                        .map_err(|e| anyhow::anyhow!("vk: {e}"))?;
+                        sit_loop_seq(dev, &ex, &cfg, resume.as_ref(), &mut log)?
+                    }
+                    d => anyhow::bail!("device {d:?}: expected vk or cpu"),
+                }
+            }
+        };
+
+        sat.write(&a.out)?;
+        eprintln!("nano-loop-sit: wrote {} ({} tensors)", a.out.display(), sat.entries.len());
+        if let (Some(base_m), Some(out_m)) = (&a.merge_model, &a.merge_out) {
+            let n = merge_into_model_safetensors(base_m, &sat, out_m)?;
+            eprintln!("nano-loop-sit: merged {n} tensors into {}", out_m.display());
+        }
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("nano-loop-sit: FAILED: {e:#}");
+            1
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.verb {
         Verb::Probe { margin_gib, dry_run, local_shape } => probe_cmd(margin_gib, dry_run, local_shape),
         Verb::NanoSit(a) => nano_sit(a),
+        Verb::NanoLoopSit(a) => nano_loop_sit(a),
         Verb::ServeNano(a) => serve_nano(a),
         Verb::NanoAttrSit(a) => nano_attr_sit(a),
         Verb::NanoFeats(a) => nano_feats(a),

@@ -26,6 +26,8 @@ pub mod blocks;
 pub mod body;
 pub mod infer;
 pub mod legs;
+pub mod loop_block;
+pub mod loop_sit;
 pub mod lora;
 pub mod losses;
 pub mod pair;

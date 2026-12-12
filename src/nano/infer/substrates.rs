@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 // ---------------------------------------------------------------------------
@@ -556,12 +557,682 @@ pub fn is_tool_picker(keys: &[String]) -> bool {
 // Urgency triggers (`triggers.json`) & structured facts
 // ---------------------------------------------------------------------------
 
+/// Compile a list of literal phrases into a case-insensitive regex with smart ASCII word
+/// boundaries (only adding `\b` on sides that begin/end with an ASCII alphanumeric so phrases
+/// starting with `.` or ending with `_` / `-` / `)` / `:` match prefixes and punctuation cleanly).
+fn compile_phrase_set(phrases: &[String], label: &str) -> Result<Option<Regex>> {
+    let mut parts = Vec::with_capacity(phrases.len());
+    for raw in phrases {
+        let p = raw.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let esc = regex::escape(p);
+        let pre = if p.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            r"\b"
+        } else {
+            ""
+        };
+        let post = if p.chars().last().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            r"\b"
+        } else {
+            ""
+        };
+        parts.push(format!("{pre}{esc}{post}"));
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let pat = format!(r"(?i)(?:{})", parts.join("|"));
+    Ok(Some(Regex::new(&pat).with_context(|| format!("compile {label} regex"))?))
+}
+
+fn parse_str_array_field(obj: &Map<String, Value>, ctx: &str, field: &str) -> Result<Vec<String>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut items = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let s = item.as_str().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{ctx} {field}[{idx}] must be a string, got {}",
+                        json_type_name(item)
+                    )
+                })?;
+                let tr = s.trim();
+                if !tr.is_empty() {
+                    items.push(tr.to_string());
+                }
+            }
+            Ok(items)
+        }
+        Some(other) => bail!(
+            "{ctx} {field} must be an array of strings or null, got {}",
+            json_type_name(other)
+        ),
+    }
+}
+
+fn parse_optional_str_array_field(
+    obj: &Map<String, Value>,
+    ctx: &str,
+    field: &str,
+) -> Result<Option<Vec<String>>> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => Ok(Some(parse_str_array_field(obj, ctx, field)?)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic journal lifecycle substrate (`triggers.json -> journal_rules`)
+// ---------------------------------------------------------------------------
+
+/// High-level net lifecycle state derived deterministically from systemd/kernel journal lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalState {
+    #[default]
+    None,
+    Recovered,
+    Warn,
+    Down,
+}
+
+/// Compact structured summary of explicit systemd/kernel/service lifecycle signals in input text.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalFacts {
+    pub journal_state: JournalState,
+    pub service_exited_fail: bool,
+    pub service_recovered: bool,
+    pub gpu_fatal: bool,
+    pub oom_service: bool,
+    pub oom_worker: bool,
+    pub watchdog_kill: bool,
+    pub hung_task_warn: bool,
+    pub worker_crash: bool,
+    pub fail_count: usize,
+    pub recovery_count: usize,
+    pub warn_count: usize,
+}
+
+impl JournalFacts {
+    /// True when any explicit journal failure, warning, or post-fault recovery signal was detected.
+    pub fn has_signals(&self) -> bool {
+        self.journal_state != JournalState::None
+    }
+
+    /// Deterministic 8-element feature slice for downstream urgency heads:
+    /// - `[0]` `service_exited_fail` (1.0 if a service exit/failure occurred)
+    /// - `[1]` `service_recovered`   (1.0 if a fault was followed by confirmed recovery)
+    /// - `[2]` `gpu_fatal`           (1.0 if an unrecovered GPU fatal fault is active)
+    /// - `[3]` `oom_service`         (1.0 if a service-level OOM kill occurred)
+    /// - `[4]` `oom_worker`          (1.0 if a transient worker/test OOM kill occurred)
+    /// - `[5]` `watchdog_kill`       (1.0 if a watchdog timeout/kill occurred)
+    /// - `[6]` `hung_task_warn`      (1.0 if a non-fatal hung-task / soft-lockup warning occurred)
+    /// - `[7]` `net_severity`        (1.0 = down, 0.5 = warn, 0.25 = recovered, 0.0 = none)
+    pub fn fact_vec(&self) -> [f32; 8] {
+        let severity = match self.journal_state {
+            JournalState::Down => 1.0,
+            JournalState::Warn => 0.5,
+            JournalState::Recovered => 0.25,
+            JournalState::None => 0.0,
+        };
+        [
+            if self.service_exited_fail { 1.0 } else { 0.0 },
+            if self.service_recovered { 1.0 } else { 0.0 },
+            if self.gpu_fatal { 1.0 } else { 0.0 },
+            if self.oom_service { 1.0 } else { 0.0 },
+            if self.oom_worker { 1.0 } else { 0.0 },
+            if self.watchdog_kill { 1.0 } else { 0.0 },
+            if self.hung_task_warn { 1.0 } else { 0.0 },
+            severity,
+        ]
+    }
+}
+
+/// Inspectable, operator-editable rule lists for `JournalExtractor` (`triggers.json -> journal_rules`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalRules {
+    pub enabled: bool,
+    pub service_unit_fail: Vec<String>,
+    pub crash_signals: Vec<String>,
+    pub service_recovered: Vec<String>,
+    pub gpu_fatal: Vec<String>,
+    pub gpu_recovered: Vec<String>,
+    pub oom_kill: Vec<String>,
+    pub worker_context: Vec<String>,
+    pub watchdog_kill: Vec<String>,
+    pub hung_task_warn: Vec<String>,
+}
+
+fn svec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+impl Default for JournalRules {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            service_unit_fail: svec(&[
+                "Main process exited, code=exited",
+                "Main process exited, code=killed",
+                "Main process exited, code=dumped",
+                "Main process exited",
+                "Failed with result",
+                "entered failed state",
+                "Active: failed",
+                "Active: inactive (dead)",
+            ]),
+            crash_signals: svec(&[
+                "SIGSEGV",
+                "SIGABRT",
+                "SIGKILL",
+                "SIGBUS",
+                "status=11/SEGV",
+                "status=6/ABRT",
+                "status=9/KILL",
+                "segfault at",
+                "segmentation fault",
+                "dumped core",
+                "core dumped",
+                "terminated by signal",
+            ]),
+            service_recovered: svec(&[
+                "Active: active (running)",
+                "service recovered",
+                "unit recovered",
+                "process recovered",
+                "restarted successfully",
+                "healthy start",
+                "service restored",
+                "restarted and active",
+            ]),
+            gpu_fatal: svec(&[
+                "GPU reset failed",
+                "ErrorDeviceLost",
+                "VK_ERROR_DEVICE_LOST",
+                "ring gfx timeout",
+                "ring sdma timeout",
+                "ring comp timeout",
+                "amdgpu: GPU fault",
+                "GPU fault detected",
+                "unrecoverable gpu",
+                "fatal gpu",
+                "Xid (",
+                "DRM_ERROR",
+                "GPU hang",
+                "device lost",
+            ]),
+            gpu_recovered: svec(&[
+                "GPU reset succeeded",
+                "gpu recovered",
+                "device recovered",
+                "gpu reset complete",
+            ]),
+            oom_kill: svec(&[
+                "Out of memory: Killed process",
+                "Memory cgroup out of memory: Killed process",
+                "oom-kill",
+                "oom-killed",
+                "oom_reaper: reaped process",
+                "killed by the OOM killer",
+                "invoked oom-killer",
+                "Failed with result 'oom-kill'",
+            ]),
+            worker_context: svec(&[
+                "pytest",
+                "cargo test",
+                "cargo-test",
+                "unittest",
+                "vitest",
+                "jest",
+                "test_runner",
+                "test-worker",
+                "test binary",
+                "unit test",
+                "integration test",
+                "test coredump",
+                "worker-",
+                "worker_",
+                "child process",
+                "transient worker",
+                "ephemeral worker",
+                "ephemeral job",
+                "batch worker",
+                "job-worker",
+                "ci-worker",
+                "build-worker",
+                "subproc",
+                "rustc",
+                "cc1plus",
+                "clang",
+                "ld.lld",
+                "oneshot",
+                "one-shot",
+                "benchmark",
+                "fuzz",
+            ]),
+            watchdog_kill: svec(&[
+                "Watchdog timeout",
+                "watchdog killed",
+                "Failed with result 'watchdog'",
+                "watchdog expired",
+                "hard LOCKUP",
+                "killed by watchdog",
+            ]),
+            hung_task_warn: svec(&[
+                "blocked for more than",
+                "hung_task_timeout_secs",
+                "soft lockup",
+                "task_hung",
+                "blocked in uninterruptible sleep",
+            ]),
+        }
+    }
+}
+
+fn re_systemd_started() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:systemd\[\d+\]:\s+Started\s+([A-Za-z0-9_.-]+)|(?:^|;\s+)Started\s+([A-Za-z0-9_.-]+\.(?:service|socket|target))\b)",
+        )
+        .unwrap()
+    })
+}
+
+fn re_clean_zero_exit() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\bstatus=0/success\b|\bcode=exited,\s*status=0(?:/success)?\b)").unwrap()
+    })
+}
+
+fn re_explicit_unit_failure() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\bFailed with result\b|\bentered failed state\b|\bActive:\s*failed\b|\bActive:\s*inactive\s*\(dead\))")
+            .unwrap()
+    })
+}
+
+const KNOWN_JOURNAL_RULE_KEYS: [&str; 11] = [
+    "enabled",
+    "service_exited_fail",
+    "service_unit_fail",
+    "crash_signals",
+    "service_recovered",
+    "gpu_fatal",
+    "gpu_recovered",
+    "oom_kill",
+    "worker_context",
+    "watchdog_kill",
+    "hung_task_warn",
+];
+
+fn re_gpu_reset_numbered_ok() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bgpu\s+reset\(\d+\)\s+succeeded\b").unwrap())
+}
+
+fn is_non_recovery_start_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "failing"
+            | "failed"
+            | "crashing"
+            | "crashed"
+            | "dying"
+            | "hanging"
+            | "throwing"
+            | "returning"
+            | "dropping"
+            | "timing"
+            | "looping"
+            | "spiking"
+            | "to"
+    )
+}
+
+/// Compiled deterministic systemd/kernel journal lifecycle extractor.
+#[derive(Clone, Debug)]
+pub struct JournalExtractor {
+    pub rules: JournalRules,
+    service_unit_fail_re: Option<Regex>,
+    crash_signals_re: Option<Regex>,
+    service_recovered_re: Option<Regex>,
+    gpu_fatal_re: Option<Regex>,
+    gpu_recovered_re: Option<Regex>,
+    oom_kill_re: Option<Regex>,
+    worker_context_re: Option<Regex>,
+    watchdog_kill_re: Option<Regex>,
+    hung_task_warn_re: Option<Regex>,
+    use_default_systemd_start: bool,
+    use_default_gpu_numbered_reset: bool,
+}
+
+impl Default for JournalExtractor {
+    fn default() -> Self {
+        Self::compile(JournalRules::default(), true, true)
+            .expect("built-in JournalRules must compile cleanly")
+    }
+}
+
+impl JournalExtractor {
+    fn compile(
+        rules: JournalRules,
+        use_default_systemd_start: bool,
+        use_default_gpu_numbered_reset: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            service_unit_fail_re: compile_phrase_set(&rules.service_unit_fail, "journal_rules.service_unit_fail")?,
+            crash_signals_re: compile_phrase_set(&rules.crash_signals, "journal_rules.crash_signals")?,
+            service_recovered_re: compile_phrase_set(&rules.service_recovered, "journal_rules.service_recovered")?,
+            gpu_fatal_re: compile_phrase_set(&rules.gpu_fatal, "journal_rules.gpu_fatal")?,
+            gpu_recovered_re: compile_phrase_set(&rules.gpu_recovered, "journal_rules.gpu_recovered")?,
+            oom_kill_re: compile_phrase_set(&rules.oom_kill, "journal_rules.oom_kill")?,
+            worker_context_re: compile_phrase_set(&rules.worker_context, "journal_rules.worker_context")?,
+            watchdog_kill_re: compile_phrase_set(&rules.watchdog_kill, "journal_rules.watchdog_kill")?,
+            hung_task_warn_re: compile_phrase_set(&rules.hung_task_warn, "journal_rules.hung_task_warn")?,
+            rules,
+            use_default_systemd_start,
+            use_default_gpu_numbered_reset,
+        })
+    }
+
+    /// Parse optional `triggers.json -> journal_rules`. Omitted or `null` yields built-in defaults.
+    pub fn from_json(val: Option<&Value>) -> Result<Self> {
+        let Some(v) = val else {
+            return Ok(Self::default());
+        };
+        if v.is_null() {
+            return Ok(Self::default());
+        }
+        let obj = v.as_object().ok_or_else(|| {
+            anyhow::anyhow!(
+                "triggers.json journal_rules must be a JSON object or null, got {}",
+                json_type_name(v)
+            )
+        })?;
+        for k in obj.keys() {
+            if !KNOWN_JOURNAL_RULE_KEYS.contains(&k.as_str()) {
+                bail!("triggers.json journal_rules contains unknown key {k:?}");
+            }
+        }
+        let has_alias = obj.get("service_exited_fail").is_some_and(|v| !v.is_null());
+        let has_canon = obj.get("service_unit_fail").is_some_and(|v| !v.is_null());
+        if has_alias && has_canon {
+            bail!(
+                "triggers.json journal_rules cannot set both 'service_exited_fail' and 'service_unit_fail'"
+            );
+        }
+        let mut rules = JournalRules::default();
+        if let Some(en) = obj.get("enabled") {
+            match en {
+                Value::Bool(b) => rules.enabled = *b,
+                Value::Null => {}
+                other => bail!(
+                    "triggers.json journal_rules.enabled must be a bool or null, got {}",
+                    json_type_name(other)
+                ),
+            }
+        }
+        let ctx = "triggers.json journal_rules";
+        // Support alias "service_exited_fail" -> service_unit_fail for ergonomic operator overrides.
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "service_exited_fail")? {
+            rules.service_unit_fail = xs;
+        }
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "service_unit_fail")? {
+            rules.service_unit_fail = xs;
+        }
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "crash_signals")? {
+            rules.crash_signals = xs;
+        }
+        let mut use_default_systemd_start = true;
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "service_recovered")? {
+            use_default_systemd_start = false;
+            rules.service_recovered = xs;
+        }
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "gpu_fatal")? {
+            rules.gpu_fatal = xs;
+        }
+        let mut use_default_gpu_numbered_reset = true;
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "gpu_recovered")? {
+            use_default_gpu_numbered_reset = false;
+            rules.gpu_recovered = xs;
+        }
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "oom_kill")? {
+            rules.oom_kill = xs;
+        }
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "worker_context")? {
+            rules.worker_context = xs;
+        }
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "watchdog_kill")? {
+            rules.watchdog_kill = xs;
+        }
+        if let Some(xs) = parse_optional_str_array_field(obj, ctx, "hung_task_warn")? {
+            rules.hung_task_warn = xs;
+        }
+        Self::compile(rules, use_default_systemd_start, use_default_gpu_numbered_reset)
+    }
+
+    fn last_match_pos(re: &Option<Regex>, line: &str, base: usize) -> Option<usize> {
+        re.as_ref()
+            .and_then(|r| r.find_iter(line).last())
+            .map(|m| base + m.start())
+    }
+
+    fn last_service_recovery_pos(&self, line: &str, base: usize) -> Option<usize> {
+        let mut best = Self::last_match_pos(&self.service_recovered_re, line, base);
+        if self.use_default_systemd_start {
+            for cap in re_systemd_started().captures_iter(line) {
+                let word = cap
+                    .get(1)
+                    .or_else(|| cap.get(2))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                if !is_non_recovery_start_word(word) {
+                    let pos = base + cap.get(0).map(|m| m.start()).unwrap_or(0);
+                    best = Some(best.map_or(pos, |b| b.max(pos)));
+                }
+            }
+        }
+        best
+    }
+
+    fn last_gpu_recovery_pos(&self, line: &str, base: usize) -> Option<usize> {
+        let mut best = Self::last_match_pos(&self.gpu_recovered_re, line, base);
+        if self.use_default_gpu_numbered_reset {
+            if let Some(m) = re_gpu_reset_numbered_ok().find_iter(line).last() {
+                let pos = base + m.start();
+                best = Some(best.map_or(pos, |b| b.max(pos)));
+            }
+        }
+        best
+    }
+
+    /// Deterministically extract structured journal lifecycle facts from `text`.
+    pub fn extract(&self, text: &str) -> JournalFacts {
+        if !self.rules.enabled || text.trim().is_empty() {
+            return JournalFacts::default();
+        }
+        let mut out = JournalFacts::default();
+
+        let mut last_svc_fail: Option<usize> = None;
+        let mut last_svc_rec: Option<usize> = None;
+        let mut last_gpu_fail: Option<usize> = None;
+        let mut last_gpu_rec: Option<usize> = None;
+        let mut last_oom_svc: Option<usize> = None;
+        let mut last_wd_kill: Option<usize> = None;
+
+        let mut offset = 0usize;
+        for line in text.split('\n') {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                let is_worker_ctx = self
+                    .worker_context_re
+                    .as_ref()
+                    .is_some_and(|r| r.is_match(line));
+                let wd_pos = Self::last_match_pos(&self.watchdog_kill_re, line, offset);
+                let oom_pos = Self::last_match_pos(&self.oom_kill_re, line, offset);
+                let crash_pos = Self::last_match_pos(&self.crash_signals_re, line, offset);
+                let raw_unit_fail_pos = Self::last_match_pos(&self.service_unit_fail_re, line, offset);
+                // Clean zero exits (`status=0/SUCCESS` / `code=exited, status=0`) are healthy
+                // completions unless the line also carries an explicit unit failure or crash signal.
+                let unit_fail_pos = if raw_unit_fail_pos.is_some()
+                    && re_clean_zero_exit().is_match(line)
+                    && !re_explicit_unit_failure().is_match(line)
+                    && crash_pos.is_none()
+                {
+                    None
+                } else {
+                    raw_unit_fail_pos
+                };
+                let gpu_fail_pos = Self::last_match_pos(&self.gpu_fatal_re, line, offset);
+                let gpu_rec_pos = self.last_gpu_recovery_pos(line, offset);
+                let svc_rec_pos = self.last_service_recovery_pos(line, offset);
+                let hung_hit = self
+                    .hung_task_warn_re
+                    .as_ref()
+                    .is_some_and(|r| r.is_match(line));
+
+                let mut line_had_fail = false;
+
+                if let Some(p) = wd_pos {
+                    out.watchdog_kill = true;
+                    last_wd_kill = Some(last_wd_kill.map_or(p, |cur| cur.max(p)));
+                    line_had_fail = true;
+                }
+
+                if let Some(p) = oom_pos {
+                    // Explicit unit failure (`Failed with result 'oom-kill'` / `Main process exited`)
+                    // is always a service OOM; generic kernel OOM lines with worker/test context
+                    // classify as transient `oom_worker`.
+                    let explicit_unit_oom = unit_fail_pos.is_some()
+                        || line.to_ascii_lowercase().contains("this unit has been killed");
+                    if is_worker_ctx && !explicit_unit_oom {
+                        out.oom_worker = true;
+                        out.warn_count += 1;
+                    } else {
+                        out.oom_service = true;
+                        last_oom_svc = Some(last_oom_svc.map_or(p, |cur| cur.max(p)));
+                        line_had_fail = true;
+                    }
+                }
+
+                if let Some(p) = gpu_fail_pos {
+                    last_gpu_fail = Some(last_gpu_fail.map_or(p, |cur| cur.max(p)));
+                    line_had_fail = true;
+                }
+
+                // Service unit exit/fail or crash signal (avoiding double-counting lines whose
+                // sole systemd result is watchdog or oom-kill).
+                if let Some(p) = unit_fail_pos {
+                    if wd_pos.is_none() && oom_pos.is_none() {
+                        out.service_exited_fail = true;
+                        last_svc_fail = Some(last_svc_fail.map_or(p, |cur| cur.max(p)));
+                        line_had_fail = true;
+                    }
+                } else if let Some(p) = crash_pos {
+                    if wd_pos.is_none() && oom_pos.is_none() {
+                        if is_worker_ctx {
+                            out.worker_crash = true;
+                            out.warn_count += 1;
+                        } else {
+                            out.service_exited_fail = true;
+                            last_svc_fail = Some(last_svc_fail.map_or(p, |cur| cur.max(p)));
+                            line_had_fail = true;
+                        }
+                    }
+                }
+
+                if line_had_fail {
+                    out.fail_count += 1;
+                }
+
+                if hung_hit && wd_pos.is_none() {
+                    out.hung_task_warn = true;
+                    out.warn_count += 1;
+                }
+
+                if let Some(p) = gpu_rec_pos {
+                    let gpu_was_down =
+                        last_gpu_fail.is_some_and(|f| p >= f && last_gpu_rec.is_none_or(|r| r < f));
+                    if gpu_was_down {
+                        out.recovery_count += 1;
+                    }
+                    last_gpu_rec = Some(last_gpu_rec.map_or(p, |cur| cur.max(p)));
+                }
+
+                if let Some(p) = svc_rec_pos {
+                    let svc_was_down = last_svc_fail
+                        .is_some_and(|f| p >= f && last_svc_rec.is_none_or(|r| r < f))
+                        || last_oom_svc
+                            .is_some_and(|f| p >= f && last_svc_rec.is_none_or(|r| r < f))
+                        || last_wd_kill
+                            .is_some_and(|f| p >= f && last_svc_rec.is_none_or(|r| r < f));
+                    if svc_was_down {
+                        out.recovery_count += 1;
+                    }
+                    last_svc_rec = Some(last_svc_rec.map_or(p, |cur| cur.max(p)));
+                }
+            }
+            offset += line.len() + 1;
+        }
+
+        let svc_still_down = last_svc_fail.is_some_and(|f| last_svc_rec.is_none_or(|r| r < f));
+        let oom_still_down = last_oom_svc.is_some_and(|f| last_svc_rec.is_none_or(|r| r < f));
+        let wd_still_down = last_wd_kill.is_some_and(|f| last_svc_rec.is_none_or(|r| r < f));
+        let gpu_still_down = last_gpu_fail.is_some_and(|f| last_gpu_rec.is_none_or(|r| r < f));
+
+        let any_still_down = svc_still_down || oom_still_down || wd_still_down || gpu_still_down;
+        let any_track_recovered = (last_svc_fail.is_some() && !svc_still_down)
+            || (last_oom_svc.is_some() && !oom_still_down)
+            || (last_wd_kill.is_some() && !wd_still_down)
+            || (last_gpu_fail.is_some() && !gpu_still_down);
+
+        out.gpu_fatal = gpu_still_down;
+        out.service_recovered = !any_still_down && any_track_recovered;
+        let any_warn = out.oom_worker || out.hung_task_warn || out.worker_crash;
+
+        out.journal_state = if any_still_down {
+            JournalState::Down
+        } else if any_warn {
+            JournalState::Warn
+        } else if out.service_recovered {
+            JournalState::Recovered
+        } else {
+            JournalState::None
+        };
+
+        out
+    }
+}
+
+fn default_journal_extractor() -> &'static JournalExtractor {
+    static EXT: OnceLock<JournalExtractor> = OnceLock::new();
+    EXT.get_or_init(JournalExtractor::default)
+}
+
+/// Extract deterministic journal lifecycle facts using the built-in default `JournalRules`.
+pub fn extract_journal_facts(state: &str) -> JournalFacts {
+    default_journal_extractor().extract(state)
+}
+
+/// Fixed 8-element deterministic journal feature vector using the built-in default `JournalRules`.
+pub fn journal_fact_vec(state: &str) -> [f32; 8] {
+    extract_journal_facts(state).fact_vec()
+}
+
 /// Compiled outage trigger matcher loaded from `triggers.json`.
 #[derive(Clone, Debug, Default)]
 pub struct TriggerMatcher {
     outage_re: Option<Regex>,
     /// Reserved for future calm-override rules; parsed and preserved from `triggers.json`.
     pub calm: Vec<String>,
+    /// Deterministic systemd/kernel journal lifecycle extractor (`triggers.json -> journal_rules`).
+    pub journal: JournalExtractor,
 }
 
 impl TriggerMatcher {
@@ -575,47 +1246,23 @@ impl TriggerMatcher {
         let obj = val
             .as_object()
             .ok_or_else(|| anyhow::anyhow!("triggers.json must be a JSON object"))?;
-        let parse_str_array = |field: &str| -> Result<Vec<String>> {
-            match obj.get(field) {
-                None | Some(Value::Null) => Ok(Vec::new()),
-                Some(Value::Array(arr)) => {
-                    let mut items = Vec::with_capacity(arr.len());
-                    for (idx, item) in arr.iter().enumerate() {
-                        let s = item.as_str().ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "triggers.json {field}[{idx}] must be a string, got {}",
-                                json_type_name(item)
-                            )
-                        })?;
-                        let tr = s.trim();
-                        if !tr.is_empty() {
-                            items.push(tr.to_string());
-                        }
-                    }
-                    Ok(items)
-                }
-                Some(other) => bail!(
-                    "triggers.json {field} must be an array of strings or null, got {}",
-                    json_type_name(other)
-                ),
-            }
-        };
-        let phrases: Vec<String> = parse_str_array("outage")?
-            .into_iter()
-            .map(|p| regex::escape(&p))
-            .collect();
-        let calm = parse_str_array("calm")?;
-        let outage_re = if phrases.is_empty() {
-            None
-        } else {
-            let pat = format!(r"(?i)\b(?:{})\b", phrases.join("|"));
-            Some(Regex::new(&pat).context("compile triggers.json outage regex")?)
-        };
-        Ok(Self { outage_re, calm })
+        let outage_phrases = parse_str_array_field(obj, "triggers.json", "outage")?;
+        let calm = parse_str_array_field(obj, "triggers.json", "calm")?;
+        let outage_re = compile_phrase_set(&outage_phrases, "triggers.json outage")?;
+        let journal = JournalExtractor::from_json(obj.get("journal_rules"))?;
+        Ok(Self {
+            outage_re,
+            calm,
+            journal,
+        })
     }
 
     pub fn matches_outage(&self, text: &str) -> bool {
         self.outage_re.as_ref().is_some_and(|re| re.is_match(text))
+    }
+
+    pub fn extract_journal_facts(&self, text: &str) -> JournalFacts {
+        self.journal.extract(text)
     }
 }
 
@@ -1647,5 +2294,300 @@ mod tests {
         // fold_to_ladder 5->3: i=1 -> 1*2/4 = 0.5 -> rounds to even (0), i=3 -> 1.5 -> rounds to even (2)
         let f = fold_to_ladder(&[0.1, 0.2, 0.4, 0.2, 0.1], 3);
         assert!((f[0] - 0.3).abs() < 1e-12 && (f[1] - 0.4).abs() < 1e-12 && (f[2] - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_journal_facts_oom_service_vs_worker() {
+        let svc_oom = concat!(
+            "Dec 10 04:12:01 host kernel: Out of memory: Killed process 2104 (api-server) total-vm:16384000kB\n",
+            "Dec 10 04:12:01 host systemd[1]: api.service: Failed with result 'oom-kill'."
+        );
+        let f_svc = extract_journal_facts(svc_oom);
+        assert_eq!(f_svc.journal_state, JournalState::Down);
+        assert!(f_svc.oom_service);
+        assert!(!f_svc.oom_worker);
+        assert!(f_svc.fail_count >= 2);
+        let v_svc = f_svc.fact_vec();
+        assert_eq!(v_svc[3], 1.0); // oom_service
+        assert_eq!(v_svc[4], 0.0); // oom_worker
+        assert_eq!(v_svc[7], 1.0); // down severity
+
+        let worker_oom = "Dec 10 04:15:09 host kernel: Out of memory: Killed process 48210 (pytest) total-vm:8192000kB";
+        let f_wk = extract_journal_facts(worker_oom);
+        assert_eq!(f_wk.journal_state, JournalState::Warn);
+        assert!(!f_wk.oom_service);
+        assert!(f_wk.oom_worker);
+        assert_eq!(f_wk.fail_count, 0);
+        assert_eq!(f_wk.warn_count, 1);
+        let v_wk = journal_fact_vec(worker_oom);
+        assert_eq!(v_wk[3], 0.0);
+        assert_eq!(v_wk[4], 1.0);
+        assert_eq!(v_wk[7], 0.5); // warn severity
+    }
+
+    #[test]
+    fn test_journal_facts_daemon_segfault_vs_test_coredump() {
+        let daemon_segv = concat!(
+            "Dec 10 05:01:10 host systemd[1]: gateway.service: Main process exited, code=dumped, status=11/SEGV\n",
+            "Dec 10 05:01:10 host systemd[1]: gateway.service: Failed with result 'core-dump'."
+        );
+        let f_d = extract_journal_facts(daemon_segv);
+        assert_eq!(f_d.journal_state, JournalState::Down);
+        assert!(f_d.service_exited_fail);
+        assert!(!f_d.worker_crash);
+        assert_eq!(f_d.fact_vec()[0], 1.0);
+        assert_eq!(f_d.fact_vec()[7], 1.0);
+
+        let test_core = "Dec 10 05:02:14 host systemd-coredump[9001]: Process 8421 (pytest) of user 1000 dumped core.";
+        let f_t = extract_journal_facts(test_core);
+        assert_eq!(f_t.journal_state, JournalState::Warn);
+        assert!(!f_t.service_exited_fail);
+        assert!(f_t.worker_crash);
+        assert_eq!(f_t.fail_count, 0);
+        assert_eq!(f_t.warn_count, 1);
+        assert_eq!(f_t.fact_vec()[0], 0.0);
+        assert_eq!(f_t.fact_vec()[7], 0.5);
+    }
+
+    #[test]
+    fn test_journal_facts_gpu_fatal_vs_reset_succeeded() {
+        let gpu_dead = concat!(
+            "Dec 10 06:00:01 host kernel: amdgpu 0000:03:00.0: amdgpu: ring gfx timeout\n",
+            "Dec 10 06:00:03 host kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset failed"
+        );
+        let f_dead = extract_journal_facts(gpu_dead);
+        assert_eq!(f_dead.journal_state, JournalState::Down);
+        assert!(f_dead.gpu_fatal);
+        assert!(!f_dead.service_recovered);
+        assert_eq!(f_dead.fact_vec()[2], 1.0);
+        assert_eq!(f_dead.fact_vec()[7], 1.0);
+
+        let gpu_lost = "inference engine aborted: ErrorDeviceLost (VK_ERROR_DEVICE_LOST) on device 0";
+        let f_lost = extract_journal_facts(gpu_lost);
+        assert_eq!(f_lost.journal_state, JournalState::Down);
+        assert!(f_lost.gpu_fatal);
+
+        let gpu_ok = concat!(
+            "Dec 10 06:10:01 host kernel: amdgpu 0000:03:00.0: amdgpu: ring gfx timeout\n",
+            "Dec 10 06:10:03 host kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset(2) succeeded!"
+        );
+        let f_ok = extract_journal_facts(gpu_ok);
+        assert_eq!(f_ok.journal_state, JournalState::Recovered);
+        assert!(!f_ok.gpu_fatal);
+        assert!(f_ok.service_recovered);
+        assert_eq!(f_ok.fail_count, 1);
+        assert_eq!(f_ok.recovery_count, 1);
+        assert_eq!(f_ok.fact_vec()[1], 1.0);
+        assert_eq!(f_ok.fact_vec()[2], 0.0);
+        assert_eq!(f_ok.fact_vec()[7], 0.25);
+
+        // GPU reset succeeded followed later by GPU reset failed -> still Down
+        let gpu_relapse = concat!(
+            "amdgpu: ring gfx timeout\n",
+            "amdgpu: GPU reset succeeded\n",
+            "amdgpu: GPU reset failed"
+        );
+        let f_rel = extract_journal_facts(gpu_relapse);
+        assert_eq!(f_rel.journal_state, JournalState::Down);
+        assert!(f_rel.gpu_fatal);
+    }
+
+    #[test]
+    fn test_journal_facts_service_exit_dead_vs_supervisor_restarted() {
+        let dead = concat!(
+            "Dec 10 07:00:01 host systemd[1]: worker.service: Main process exited, code=exited, status=1/FAILURE\n",
+            "Dec 10 07:00:01 host systemd[1]: worker.service: Failed with result 'exit-code'.\n",
+            "Dec 10 07:00:02 host systemd[1]: worker.service: Scheduled restart job, restart counter is at 1."
+        );
+        // Scheduled restart without confirmed Started/Active stays Down!
+        let f_dead = extract_journal_facts(dead);
+        assert_eq!(f_dead.journal_state, JournalState::Down);
+        assert!(f_dead.service_exited_fail);
+        assert!(!f_dead.service_recovered);
+
+        let restarted = concat!(
+            "Dec 10 07:00:01 host systemd[1]: api.service: Main process exited, code=exited, status=1/FAILURE\n",
+            "Dec 10 07:00:02 host systemd[1]: api.service: Scheduled restart job, restart counter is at 1.\n",
+            "Dec 10 07:00:04 host systemd[1]: Started API Service."
+        );
+        let f_rec = extract_journal_facts(restarted);
+        assert_eq!(f_rec.journal_state, JournalState::Recovered);
+        assert!(f_rec.service_exited_fail);
+        assert!(f_rec.service_recovered);
+        assert_eq!(f_rec.recovery_count, 1);
+        assert_eq!(f_rec.fact_vec()[0], 1.0);
+        assert_eq!(f_rec.fact_vec()[1], 1.0);
+        assert_eq!(f_rec.fact_vec()[7], 0.25);
+
+        // Start followed by later crash -> Down (not Recovered)
+        let started_then_died = concat!(
+            "Dec 10 07:00:01 host systemd[1]: Started API Service.\n",
+            "Dec 10 07:05:00 host systemd[1]: api.service: Main process exited, code=killed, status=11/SEGV"
+        );
+        let f_flip = extract_journal_facts(started_then_died);
+        assert_eq!(f_flip.journal_state, JournalState::Down);
+        assert!(!f_flip.service_recovered);
+    }
+
+    #[test]
+    fn test_journal_facts_watchdog_kill_vs_hung_task_warn() {
+        let wd = concat!(
+            "Dec 10 08:00:01 host systemd[1]: inference.service: Watchdog timeout (limit 30s)!\n",
+            "Dec 10 08:00:01 host systemd[1]: inference.service: Failed with result 'watchdog'."
+        );
+        let f_wd = extract_journal_facts(wd);
+        assert_eq!(f_wd.journal_state, JournalState::Down);
+        assert!(f_wd.watchdog_kill);
+        assert!(!f_wd.hung_task_warn);
+        assert_eq!(f_wd.fact_vec()[5], 1.0);
+        assert_eq!(f_wd.fact_vec()[6], 0.0);
+        assert_eq!(f_wd.fact_vec()[7], 1.0);
+
+        let hung = "Dec 10 08:05:11 host kernel: INFO: task kworker/u32:4:1821 blocked for more than 120 seconds.";
+        let f_hung = extract_journal_facts(hung);
+        assert_eq!(f_hung.journal_state, JournalState::Warn);
+        assert!(!f_hung.watchdog_kill);
+        assert!(f_hung.hung_task_warn);
+        assert_eq!(f_hung.fail_count, 0);
+        assert_eq!(f_hung.warn_count, 1);
+        assert_eq!(f_hung.fact_vec()[5], 0.0);
+        assert_eq!(f_hung.fact_vec()[6], 1.0);
+        assert_eq!(f_hung.fact_vec()[7], 0.5);
+
+        let soft_lockup = "kernel: watchdog: BUG: soft lockup - CPU#3 stuck for 22s!";
+        let f_soft = extract_journal_facts(soft_lockup);
+        assert_eq!(f_soft.journal_state, JournalState::Warn);
+        assert!(!f_soft.watchdog_kill);
+        assert!(f_soft.hung_task_warn);
+    }
+
+    #[test]
+    fn test_journal_facts_empty_non_journal_and_custom_rules() {
+        // Empty, normal prose, and bare healthy startup logs produce clean None
+        for clean in [
+            "",
+            "Queue stalled for 10m. Held 600 s. Announced: no.",
+            "Dec 10 09:00:00 host systemd[1]: Started API Service.",
+            "Active: active (running) since Thu 09:00:00 UTC",
+            "The job started failing on malformed CSV input.",
+        ] {
+            let jf = extract_journal_facts(clean);
+            assert_eq!(jf.journal_state, JournalState::None, "unexpected signal on {clean:?}");
+            assert!(!jf.has_signals());
+            assert_eq!(jf.fact_vec(), [0.0; 8]);
+        }
+
+        // Custom triggers.json journal_rules overrides (operator-editable)
+        let trig_custom = TriggerMatcher::from_json(Some(&json!({
+            "outage": [],
+            "journal_rules": {
+                "service_exited_fail": ["custom-daemon-halt"],
+                "service_recovered": ["custom-daemon-live"]
+            }
+        })))
+        .unwrap();
+        let down = trig_custom.extract_journal_facts("custom-daemon-halt on node-2");
+        assert_eq!(down.journal_state, JournalState::Down);
+        assert!(down.service_exited_fail);
+        let rec = trig_custom.extract_journal_facts("custom-daemon-halt\ncustom-daemon-live");
+        assert_eq!(rec.journal_state, JournalState::Recovered);
+        assert!(rec.service_recovered);
+        // Default systemd failure phrase was replaced by operator override
+        let ignored = trig_custom.extract_journal_facts("api.service: Main process exited, code=exited");
+        assert_eq!(ignored.journal_state, JournalState::None);
+
+        // Disabling journal_rules completely
+        let trig_off = TriggerMatcher::from_json(Some(&json!({
+            "journal_rules": {"enabled": false}
+        })))
+        .unwrap();
+        assert_eq!(
+            trig_off.extract_journal_facts("api.service: Main process exited, code=killed").journal_state,
+            JournalState::None
+        );
+
+        // Strict schema validation fails closed on bad types, unknown keys, and alias conflicts
+        assert!(TriggerMatcher::from_json(Some(&json!({"journal_rules": "bad"}))).is_err());
+        assert!(TriggerMatcher::from_json(Some(&json!({"journal_rules": {"enabled": "yes"}}))).is_err());
+        assert!(TriggerMatcher::from_json(Some(&json!({"journal_rules": {"gpu_fatal": [123]}}))).is_err());
+        assert!(TriggerMatcher::from_json(Some(&json!({"journal_rules": {"gpu_fatals": ["x"]}}))).is_err());
+        assert!(TriggerMatcher::from_json(Some(&json!({
+            "journal_rules": {
+                "service_exited_fail": ["a"],
+                "service_unit_fail": ["b"]
+            }
+        })))
+        .is_err());
+    }
+
+    #[test]
+    fn test_journal_facts_red_team_edge_cases() {
+        // HIGH-1: Clean zero exits (timers / oneshots) must classify as JournalState::None
+        for healthy_exit in [
+            "Dec 10 09:00:01 host systemd[1]: backup.service: Main process exited, code=exited, status=0/SUCCESS",
+            "Dec 10 09:00:01 host systemd[1]: cert-renew.service: Main process exited, code=exited, status=0",
+        ] {
+            let jf = extract_journal_facts(healthy_exit);
+            assert_eq!(jf.journal_state, JournalState::None, "false Down on clean exit: {healthy_exit}");
+            assert!(!jf.service_exited_fail);
+            assert_eq!(jf.fail_count, 0);
+            assert_eq!(jf.fact_vec(), [0.0; 8]);
+        }
+        // Zero exit paired with explicit failure phrase still flags Down
+        let weird_fail = "api.service: Main process exited, code=exited, status=0/SUCCESS; Failed with result 'protocol'";
+        assert_eq!(extract_journal_facts(weird_fail).journal_state, JournalState::Down);
+
+        // HIGH-2: Underscore prefix `worker_` matches worker_1 / worker_pool on OOM & coredump
+        let wk_oom = "kernel: Out of memory: Killed process 5512 (worker_1) total-vm:4GB";
+        let f_wko = extract_journal_facts(wk_oom);
+        assert_eq!(f_wko.journal_state, JournalState::Warn);
+        assert!(f_wko.oom_worker);
+        assert!(!f_wko.oom_service);
+
+        let wk_core = "systemd-coredump[77]: Process 5513 (worker_pool) of user 1000 dumped core.";
+        let f_wkc = extract_journal_facts(wk_core);
+        assert_eq!(f_wkc.journal_state, JournalState::Warn);
+        assert!(f_wkc.worker_crash);
+        assert!(!f_wkc.service_exited_fail);
+
+        // HIGH-3: Earlier recovery on one track (GPU) must NOT set service_recovered when
+        // another track (service OOM/segfault) is actively Down
+        let cross_track = concat!(
+            "amdgpu: ring gfx timeout\n",
+            "amdgpu: GPU reset succeeded\n",
+            "kernel: Out of memory: Killed process 2104 (api-server) total-vm:16GB"
+        );
+        let f_ct = extract_journal_facts(cross_track);
+        assert_eq!(f_ct.journal_state, JournalState::Down);
+        assert!(f_ct.oom_service);
+        assert!(!f_ct.service_recovered);
+        assert_eq!(f_ct.fact_vec()[1], 0.0);
+        assert_eq!(f_ct.fact_vec()[7], 1.0);
+
+        // MEDIUM-1: Narrative prose beginning with `Started ...` must NEVER clear a Down state
+        for prose_after_crash in [
+            "api.service: Main process exited, code=killed, status=11/SEGV\nStarted 15 minutes ago and still down.",
+            "api.service: Main process exited, code=exited, status=1/FAILURE\nStarted PagerDuty incident INC-42.",
+        ] {
+            let jf = extract_journal_facts(prose_after_crash);
+            assert_eq!(jf.journal_state, JournalState::Down, "false recovery on prose: {prose_after_crash}");
+            assert!(!jf.service_recovered);
+        }
+        // Explicit unit syntax (`Started api.service`) still counts as recovery
+        let unit_start = "api.service: Main process exited, code=exited, status=1/FAILURE\nStarted api.service.";
+        let f_us = extract_journal_facts(unit_start);
+        assert_eq!(f_us.journal_state, JournalState::Recovered);
+        assert!(f_us.service_recovered);
+
+        // LOW-1: Repeated healthy lines after one recovery (`Started ...` + `Active: active (running)`)
+        // count as a single down->recovered transition (recovery_count == 1)
+        let multi_ok = concat!(
+            "api.service: Main process exited, code=exited, status=1/FAILURE\n",
+            "systemd[1]: Started API Service.\n",
+            "Active: active (running) since Thu 10:00:00 UTC"
+        );
+        let f_mo = extract_journal_facts(multi_ok);
+        assert_eq!(f_mo.journal_state, JournalState::Recovered);
+        assert_eq!(f_mo.recovery_count, 1);
     }
 }
