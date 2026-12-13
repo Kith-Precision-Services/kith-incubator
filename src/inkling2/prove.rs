@@ -169,3 +169,47 @@ pub fn prove_body(dir: &Path, forms_json: &Path, form: &str) -> Result<Proof, Bo
     }
     Ok(Proof { dir: dir.to_path_buf(), form: form.to_string(), files })
 }
+
+/// Map a standalone Inkling-2 model directory (`config.json` + regular non-symlink `*.safetensors`)
+/// without requiring an external form registry. Rejects symlinks and hashes every mapped shard.
+pub fn map_standalone_dir(dir: &Path) -> Result<Proof, BodyError> {
+    let mut names = vec!["config.json".to_string()];
+    let listed = std::fs::read_dir(dir).map_err(|e| BodyError::Sha(format!("{}: {e}", dir.display())))?;
+    let mut shards = Vec::new();
+    for entry in listed {
+        let entry = entry.map_err(|e| BodyError::Sha(e.to_string()))?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".safetensors") {
+            continue;
+        }
+        let kind = entry.file_type().map_err(|e| BodyError::Sha(format!("{name}: {e}")))?;
+        if !kind.is_file() {
+            return Err(BodyError::Sha(format!("{name}: symlink or non-regular shard refused")));
+        }
+        shards.push(name);
+    }
+    shards.sort();
+    if shards.is_empty() {
+        return Err(BodyError::Sha(format!("{}: no .safetensors shards found", dir.display())));
+    }
+    names.extend(shards);
+    let mut files = Vec::with_capacity(names.len());
+    for name in names {
+        let path = dir.join(&name);
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| BodyError::Sha(format!("{}: {e}", path.display())))?;
+        if !meta.file_type().is_file() {
+            return Err(BodyError::Sha(format!("{name}: symlink or non-regular file refused")));
+        }
+        let file = File::open(&path).map_err(|e| BodyError::Sha(format!("{}: {e}", path.display())))?;
+        // SAFETY: read-only mapping of a validated regular file kept open during mapping.
+        let map = unsafe { Mmap::map(&file) }.map_err(|e| BodyError::Sha(format!("{}: {e}", path.display())))?;
+        let sha256 = sha256_hex(&map);
+        files.push(Proven { name, sha256, map });
+    }
+    Ok(Proof {
+        dir: dir.to_path_buf(),
+        form: "standalone".to_string(),
+        files,
+    })
+}

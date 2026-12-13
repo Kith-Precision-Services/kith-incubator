@@ -27,6 +27,12 @@ pub trait Device {
     /// Write host values into a buffer, rounded to its storage dtype.
     fn upload(&mut self, t: &Tensor, data: &[f64]) -> Result<()>;
 
+    /// Write `f32` host values directly into a `DType::F32` buffer without widening through `Vec<f64>`.
+    fn upload_f32(&mut self, t: &Tensor, data: &[f32]) -> Result<()> {
+        let f64s: Vec<f64> = data.iter().map(|&v| v as f64).collect();
+        self.upload(t, &f64s)
+    }
+
     /// Write raw bytes into a `DType::U8` buffer (e.g. packed MXFP4 expert blocks).
     fn upload_bytes(&mut self, t: &Tensor, _data: &[u8]) -> Result<()> {
         Err(CoreError::Device(format!("upload_bytes not supported for buffer {} ({:?})", t.id, t.dtype)))

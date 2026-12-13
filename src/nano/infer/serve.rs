@@ -71,7 +71,7 @@ impl ServeConfig {
         Ok(())
     }
 
-    fn max_threads(&self) -> usize {
+    pub(crate) fn max_threads(&self) -> usize {
         (self.max_queue.saturating_mul(2)).clamp(16, 256)
     }
 }
@@ -546,19 +546,19 @@ fn accept_loop(
     drop(work_tx);
 }
 
-struct ParsedHttp {
-    method: String,
-    path: String,
-    body: Vec<u8>,
+pub(crate) struct ParsedHttp {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) body: Vec<u8>,
 }
 
-enum HttpParseError {
+pub(crate) enum HttpParseError {
     Status(u16, String, Vec<(&'static str, &'static str)>),
     IoClosed,
 }
 
 #[inline]
-fn remaining_until(deadline: Instant) -> Option<Duration> {
+pub(crate) fn remaining_until(deadline: Instant) -> Option<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
@@ -573,7 +573,7 @@ fn is_http_token_byte(b: u8) -> bool {
         )
 }
 
-fn read_http_request(
+pub(crate) fn read_http_request(
     stream: &mut TcpStream,
     cfg: &ServeConfig,
     deadline: Instant,
@@ -1035,13 +1035,14 @@ fn reason_phrase(code: u16) -> &'static str {
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
     }
 }
 
-fn send_json(
+pub(crate) fn send_json(
     stream: &mut TcpStream,
     code: u16,
     body: &Value,
@@ -1050,7 +1051,7 @@ fn send_json(
     send_json_opts(stream, code, body, extra_headers, true)
 }
 
-fn send_json_opts(
+pub(crate) fn send_json_opts(
     stream: &mut TcpStream,
     code: u16,
     body: &Value,

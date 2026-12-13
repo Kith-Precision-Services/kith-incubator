@@ -127,6 +127,45 @@ impl<D: Device + 'static> Tape<D> {
         Ok(t)
     }
 
+    /// A persistent or step `DType::F32` leaf uploaded directly from `&[f32]` (no `Vec<f64>` staging buffer).
+    pub fn leaf_f32(
+        &mut self,
+        name: &str,
+        shape: &[usize],
+        data: &[f32],
+        life: Life,
+        needs_grad: bool,
+    ) -> Result<Tensor> {
+        if name.contains('#') || name.starts_with("grad:") || name.starts_with("scratch:") {
+            return Err(CoreError::Tape(format!("reserved name: {name}")));
+        }
+        self.claim(name)?;
+        let t = match self.dev.alloc(name, shape, DType::F32, life) {
+            Ok(t) => t,
+            Err(e) => {
+                self.names.remove(name);
+                return Err(e);
+            }
+        };
+        if let Err(e) = self.dev.upload_f32(&t, data) {
+            self.names.remove(name);
+            self.dev.free(t.id)?;
+            return Err(e);
+        }
+        match life {
+            Life::Step => {
+                self.step.insert(t.id, t.clone());
+            }
+            Life::Persistent => {
+                self.params.insert(t.id);
+            }
+        }
+        if needs_grad {
+            self.needs_grad.insert(t.id);
+        }
+        Ok(t)
+    }
+
     /// A persistent trained tensor (an adapter weight): grads flow to it, it outlives the step.
     pub fn param(
         &mut self,

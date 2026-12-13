@@ -9,14 +9,63 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rand_chacha::rand_core::{Rng, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 
-use crate::core::{DType, Device, Life, MaskKind, Op, Result, Tape, Tensor};
+use crate::core::{CoreError, DType, Device, Life, MaskKind, Op, Result, Tape, Tensor};
 use crate::loop_ctrl::{LayerCtrl, LoopCtrls};
 
 use super::config::{yarn_cos_sin, GptOssConfig};
+
+static LOG_SCALE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Prepare `[nh, q_len, hd]` query and `[nkv, q_len, hd]` key tensors from `[q_len, nh/nkv, hd]`:
+/// - Applies YaRN RoPE when `cfg.uses_rope(is_swa)` is true (skipped on Full global layers when
+///   `cfg.nope_full_layers` is enabled for `DroPE` NoPE).
+/// - Applies per-position `log_scaling` (`1 + alpha * ln(max(pos + 1, n_floor) / n_floor)`) on
+///   Full global layers when active and `pos_offset + q_len > log_scaling_n_floor`.
+/// Defined once here and composed by `GptOssLayer::forward`, `depth_fold::forward_layer_adapted_core`,
+/// and `sit::forward_layer_kv` so full forward, checkpointed backward, and KV-cached decode stay bit-aligned.
+pub(crate) fn prepare_qk_htd<D: Device + 'static>(
+    tape: &mut Tape<D>,
+    q3: &Tensor,
+    k3: &Tensor,
+    cos_sin: &Tensor,
+    cfg: &GptOssConfig,
+    is_swa: bool,
+    pos_offset: usize,
+) -> Result<(Tensor, Tensor)> {
+    cfg.validate_long_context().map_err(CoreError::Device)?;
+    let (q_pos, k_pos) = if cfg.uses_rope(is_swa) {
+        (
+            tape.op(Op::RopeTable, &[q3, cos_sin])?,
+            tape.op(Op::RopeTable, &[k3, cos_sin])?,
+        )
+    } else {
+        (q3.clone(), k3.clone())
+    };
+    let q_len = q_pos.shape[0];
+    let q_htd = if cfg.log_scaling_active_for(is_swa) && pos_offset.saturating_add(q_len) > cfg.log_scaling_n_floor {
+        if q_len == 1 {
+            let s0 = cfg.log_scale_at(pos_offset);
+            let q_s = tape.op(Op::Scale(s0), &[&q_pos])?;
+            tape.op(Op::Permute { perm: Rc::from(vec![1, 0, 2]) }, &[&q_s])?
+        } else {
+            let scales = cfg.log_scaling_factors(pos_offset, q_len);
+            let seq = LOG_SCALE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let s_t = tape.input(&format!("attn_log_scale_{seq}"), &[q_len], DType::F32, &scales)?;
+            let q_hdt = tape.op(Op::Permute { perm: Rc::from(vec![1, 2, 0]) }, &[&q_pos])?;
+            let q_s = tape.op(Op::Mul, &[&q_hdt, &s_t])?;
+            tape.op(Op::Permute { perm: Rc::from(vec![0, 2, 1]) }, &[&q_s])?
+        }
+    } else {
+        tape.op(Op::Permute { perm: Rc::from(vec![1, 0, 2]) }, &[&q_pos])?
+    };
+    let k_khtd = tape.op(Op::Permute { perm: Rc::from(vec![1, 0, 2]) }, &[&k_pos])?;
+    Ok((q_htd, k_khtd))
+}
 
 #[derive(Clone)]
 pub struct GptOssLayer {
@@ -220,14 +269,10 @@ impl GptOssLayer {
         let q3 = tape.op(Op::Reshape { shape: Rc::from(vec![t_len, nh, hd]) }, &[&q_lin])?;
         let k3 = tape.op(Op::Reshape { shape: Rc::from(vec![t_len, nkv, hd]) }, &[&k_lin])?;
         let v3 = tape.op(Op::Reshape { shape: Rc::from(vec![t_len, nkv, hd]) }, &[&v_lin])?;
-        let q_rot = tape.op(Op::RopeTable, &[&q3, cos_sin])?;
-        let k_rot = tape.op(Op::RopeTable, &[&k3, cos_sin])?;
 
-        // Permute to [H, T, D], then evaluate attention one KV group (`rep` query heads) at a time inside
-        // nested `Tape::checkpoint` so peak attention VRAM is `O(rep * T^2)` (8x smaller than `[NH, T, T]` on gpt-oss-120b)
-        // and fits cleanly under RADV's 4 GiB maxStorageBufferRange up to T = 8192+.
-        let q_htd = tape.op(Op::Permute { perm: Rc::from(vec![1, 0, 2]) }, &[&q_rot])?;
-        let k_khtd = tape.op(Op::Permute { perm: Rc::from(vec![1, 0, 2]) }, &[&k_rot])?;
+        // Conditional RoPE / DroPE NoPE + global log_scaling -> [H, T, D], then evaluate attention one KV group
+        // (`rep` query heads) at a time inside nested `Tape::checkpoint` so peak attention VRAM is `O(rep * T^2)`.
+        let (q_htd, k_khtd) = prepare_qk_htd(tape, &q3, &k3, cos_sin, cfg, self.swa, 0)?;
         let v_khtd = tape.op(Op::Permute { perm: Rc::from(vec![1, 0, 2]) }, &[&v3])?;
         let q_flat = tape.op(Op::Reshape { shape: Rc::from(vec![nh, t_len * hd]) }, &[&q_htd])?;
         let k_flat = tape.op(Op::Reshape { shape: Rc::from(vec![nkv, t_len * hd]) }, &[&k_khtd])?;
@@ -514,6 +559,134 @@ mod tests {
         assert!(dg.iter().all(|v| v.is_finite()) && dg.iter().map(|v| v.abs()).sum::<f64>() > 1e-5);
         assert!(df.iter().all(|v| v.is_finite()) && df.iter().map(|v| v.abs()).sum::<f64>() > 1e-5);
         tape.end_step().unwrap();
+    }
+
+    #[test]
+    fn drope_full_layer_is_position_invariant_and_log_scaling_matches_checkpointed_backward() {
+        let cfg_drope = GptOssConfig::tiny().with_long_context(4, true, 0, 0.0);
+        let cfg_rope = GptOssConfig::tiny().with_long_context(4, false, 0, 0.0);
+        let mut tape = Tape::new(CpuDevice::<f32>::new());
+        let body = synthetic_tiny(&cfg_drope, 0, cfg_drope.n_layers, &mut tape, 2028).unwrap();
+        let emb = body.embed.as_ref().unwrap();
+
+        // 1. DroPE NoPE on Full layer (il=1, swa=false) ignores cos_sin bit-for-bit;
+        //    SWA layer (il=0, swa=true) still uses local RoPE (changing rope_base changes relative angles)!
+        let ids = vec![3u32, 11, 7, 19, 25, 2];
+        let cs_a = yarn_cos_sin(ids.len(), &cfg_drope);
+        let mut cfg_alt_rope = cfg_drope.clone();
+        cfg_alt_rope.rope_base = 10.0;
+        let cs_b = yarn_cos_sin(ids.len(), &cfg_alt_rope);
+
+        let x = tape.op(Op::GetRows { ids: Rc::from(ids.clone()) }, &[emb]).unwrap();
+        let ta = tape.input("cs_a", &[ids.len(), cfg_drope.head_dim], DType::F32, &cs_a).unwrap();
+        let tb = tape.input("cs_b", &[ids.len(), cfg_drope.head_dim], DType::F32, &cs_b).unwrap();
+
+        let fwd_read = |tape: &mut Tape<CpuDevice<f32>>,
+                        lay: &GptOssLayer,
+                        inp: &Tensor,
+                        cs: &Tensor,
+                        c: &GptOssConfig|
+         -> Vec<f64> {
+            let out = lay.forward(tape, inp, cs, c, None, None).unwrap();
+            tape.read(&out).unwrap()
+        };
+
+        let full_a = fwd_read(&mut tape, &body.layers[&1], &x, &ta, &cfg_drope);
+        let full_b = fwd_read(&mut tape, &body.layers[&1], &x, &tb, &cfg_drope);
+        for (i, (a, b)) in full_a.iter().zip(&full_b).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "DroPE Full layer must ignore RoPE table at {i}");
+        }
+
+        let swa_a = fwd_read(&mut tape, &body.layers[&0], &x, &ta, &cfg_drope);
+        let swa_b = fwd_read(&mut tape, &body.layers[&0], &x, &tb, &cfg_drope);
+        let swa_diff = swa_a.iter().zip(&swa_b).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(swa_diff > 1e-3, "SWA layer must keep local RoPE under DroPE (got diff={swa_diff})");
+        tape.end_step().unwrap();
+
+        // 2. Causal prefix key-permutation invariance proof on Full NoPE layer:
+        //    [A, B, C, Q] vs [B, A, C, Q] yields identical last-token output on Full NoPE, but differs with RoPE!
+        let ids_p1 = vec![5u32, 17, 9, 23];
+        let ids_p2 = vec![17u32, 5, 9, 23];
+        let cs4 = yarn_cos_sin(4, &cfg_drope);
+        let tcs4 = tape.input("cs4", &[4, cfg_drope.head_dim], DType::F32, &cs4).unwrap();
+        let xp1 = tape.op(Op::GetRows { ids: Rc::from(ids_p1) }, &[emb]).unwrap();
+        let xp2 = tape.op(Op::GetRows { ids: Rc::from(ids_p2) }, &[emb]).unwrap();
+
+        let n1 = fwd_read(&mut tape, &body.layers[&1], &xp1, &tcs4, &cfg_drope);
+        let n2 = fwd_read(&mut tape, &body.layers[&1], &xp2, &tcs4, &cfg_drope);
+        let last_off = 3 * cfg_drope.hidden;
+        let nope_perm_diff = n1[last_off..]
+            .iter()
+            .zip(&n2[last_off..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            nope_perm_diff < 1e-6,
+            "Full NoPE layer must be invariant to causal prefix permutation (diff={nope_perm_diff})"
+        );
+
+        let r1 = fwd_read(&mut tape, &body.layers[&1], &xp1, &tcs4, &cfg_rope);
+        let r2 = fwd_read(&mut tape, &body.layers[&1], &xp2, &tcs4, &cfg_rope);
+        let rope_perm_diff = r1[last_off..]
+            .iter()
+            .zip(&r2[last_off..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(rope_perm_diff > 1e-4, "RoPE control must distinguish prefix permutation (diff={rope_perm_diff})");
+        tape.end_step().unwrap();
+
+        // 3. Global log_scaling (n_floor=4, alpha=0.25) on T=10:
+        //    - Positions 0..4 (n <= n_floor) match alpha=0.0 bit-for-bit
+        //    - Positions 4..10 (n > n_floor) change cleanly
+        //    - Checkpointed forward + backward matches uncheckpointed forward + backward!
+        let cfg_ls = GptOssConfig::tiny().with_long_context(4, true, 4, 0.25);
+        let mut body_ls = body.clone();
+        body_ls.cfg = cfg_ls.clone();
+        let ids10 = vec![1u32, 4, 9, 16, 25, 36, 49, 2, 7, 13];
+        let cs10 = yarn_cos_sin(ids10.len(), &cfg_ls);
+        let tcs10 = tape.input("cs10", &[ids10.len(), cfg_ls.head_dim], DType::F32, &cs10).unwrap();
+        let x10 = tape.op(Op::GetRows { ids: Rc::from(ids10.clone()) }, &[emb]).unwrap();
+        let out_noscale = fwd_read(&mut tape, &body.layers[&1], &x10, &tcs10, &cfg_drope);
+        let out_scaled = fwd_read(&mut tape, &body.layers[&1], &x10, &tcs10, &cfg_ls);
+        let h = cfg_ls.hidden;
+        for i in 0..(4 * h) {
+            assert_eq!(out_noscale[i].to_bits(), out_scaled[i].to_bits(), "positions <= n_floor must be bit-identical at {i}");
+        }
+        let tail_diff = out_noscale[4 * h..]
+            .iter()
+            .zip(&out_scaled[4 * h..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(tail_diff > 1e-4, "positions > n_floor must reflect log_scaling (diff={tail_diff})");
+        tape.end_step().unwrap();
+
+        // Checkpointed vs uncheckpointed forward + backward parity with DroPE + log_scaling
+        let ctrls = LoopCtrls::init_closed(&mut tape, 2, 4, 8, cfg_ls.hidden, 77).unwrap();
+        let pre = body_ls.forward_prelude(&mut tape, &ids10, 2).unwrap();
+        let pre_f64: Vec<f64> = pre.iter().map(|&v| v as f64).collect();
+        let tgt = &ids10[5..];
+        let seed = vec![-1.0 / tgt.len() as f64; tgt.len()];
+
+        let p_no = tape.input("pre_no", &[ids10.len(), h], DType::F32, &pre_f64).unwrap();
+        let fins_no = body_ls.forward_from_prelude(&mut tape, &p_no, 2, 4, 2, Some(&ctrls), false, false).unwrap();
+        let lp_no = body_ls.turn_logprobs(&mut tape, &fins_no[0].1, 5, tgt, 4).unwrap();
+        let lp_no_v = tape.read(&lp_no).unwrap();
+        tape.backward(&lp_no, Some(&seed)).unwrap();
+        let dg_no = tape.read(&tape.grad(&ctrls.layers[&2].gain[0]).unwrap()).unwrap();
+        tape.end_step().unwrap();
+
+        let p_ck = tape.input("pre_ck", &[ids10.len(), h], DType::F32, &pre_f64).unwrap();
+        let fins_ck = body_ls.forward_from_prelude(&mut tape, &p_ck, 2, 4, 2, Some(&ctrls), true, false).unwrap();
+        let lp_ck = body_ls.turn_logprobs(&mut tape, &fins_ck[0].1, 5, tgt, 4).unwrap();
+        let lp_ck_v = tape.read(&lp_ck).unwrap();
+        tape.backward(&lp_ck, Some(&seed)).unwrap();
+        let dg_ck = tape.read(&tape.grad(&ctrls.layers[&2].gain[0]).unwrap()).unwrap();
+        tape.end_step().unwrap();
+
+        let lp_diff = lp_no_v.iter().zip(&lp_ck_v).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        let dg_diff = dg_no.iter().zip(&dg_ck).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(lp_diff < 1e-6, "log_scaling ckpt vs non-ckpt lp_diff={lp_diff}");
+        assert!(dg_diff < 1e-5, "log_scaling ckpt vs non-ckpt dg_diff={dg_diff}");
     }
 
     #[test]

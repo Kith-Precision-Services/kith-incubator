@@ -242,13 +242,12 @@ fn devtape_refuses_by_name_and_never_runs_on_the_host() {
     let x = t.leaf("x", &[2, 2, 4], DType::F32, &seeded(16, 1).iter().map(|v| *v as f64).collect::<Vec<_>>(), Life::Step, true).unwrap();
     let e = t.op(Op::Rope { pos: Rc::from(vec![0i64, 1]), theta: 1e4, neox: true }, &[&x]).unwrap_err().to_string();
     assert!(e.contains("rope") && e.contains("no device kernel"), "{e}");
-    // SoftmaxSink forward + dx with per-head sink run on device (tested in devtape_gpt_oss_ops_match_cpu);
-    // backward w.r.t. a trainable sink (d_sink, i == 1) has no device kernel yet and is refused by name
-    let s = t.leaf("s", &[2], DType::F32, &[0.1, 0.2], Life::Step, true).unwrap();
-    let y = t.leaf("y", &[4, 4], DType::F32, &seeded(16, 2).iter().map(|v| *v as f64).collect::<Vec<_>>(), Life::Step, true).unwrap();
-    let sm = t.op(Op::SoftmaxSink, &[&y, &s]).unwrap();
-    let e = t.backward(&sm, Some(&vec![1.0; 16])).unwrap_err().to_string();
-    assert!(e.contains("sink") && e.contains("no device kernel"), "{e}");
+    // RopeTable backward w.r.t. the frozen cos/sin table (i == 1) has no device kernel and is refused by name
+    let rx = t.leaf("rx", &[2, 2, 4], DType::F32, &seeded(16, 2).iter().map(|v| *v as f64).collect::<Vec<_>>(), Life::Step, false).unwrap();
+    let rt = t.leaf("rt", &[2, 4], DType::F32, &seeded(8, 3).iter().map(|v| *v as f64).collect::<Vec<_>>(), Life::Step, true).unwrap();
+    let ry = t.op(Op::RopeTable, &[&rx, &rt]).unwrap();
+    let e = t.backward(&ry, Some(&vec![1.0; 16])).unwrap_err().to_string();
+    assert!(e.contains("rope_table") && e.contains("no device kernel"), "{e}");
     t.end_step().unwrap();
     // SumNorm over a row whose sum reads zero: the CPU refuses it by name; the device writes that row NaN (loud, the step's
     // NaN stop), never a finite share; its refusal by name is OWED (a status word read at the next sync)
@@ -1228,25 +1227,71 @@ fn devtape_gpt_oss_ops_match_cpu() {
     ct.end_step().unwrap();
     vt.end_step().unwrap();
 
-    // 3. SoftmaxSink with per-head sink (fwd + dx)
+    // 3. SoftmaxSink with per-head sink (rph = 6) AND per-row sink (rph = 1) — fwd + dx + ds!
     let sx = sf64(4 * 6 * 6, 705, 2.0);
     let sinks: Vec<f64> = vec![-1.5, 0.4, 2.2, -0.3];
     let sseed = sf64(4 * 6 * 6, 706, 1.0);
     let csx = ct.leaf("sx", &[4, 6, 6], DType::F32, &sx, Life::Step, true).unwrap();
-    let csk = ct.input("sk", &[4], DType::F32, &sinks).unwrap();
+    let csk = ct.leaf("sk", &[4], DType::F32, &sinks, Life::Step, true).unwrap();
     let cy = ct.op(Op::SoftmaxSink, &[&csx, &csk]).unwrap();
     ct.backward(&cy, Some(&sseed)).unwrap();
     let vsx = vt.leaf("sx", &[4, 6, 6], DType::F32, &sx, Life::Step, true).unwrap();
-    let vsk = vt.input("sk", &[4], DType::F32, &sinks).unwrap();
+    let vsk = vt.leaf("sk", &[4], DType::F32, &sinks, Life::Step, true).unwrap();
     let vy = vt.op(Op::SoftmaxSink, &[&vsx, &vsk]).unwrap();
     vt.backward(&vy, Some(&sseed)).unwrap();
     for (tag, a, b) in [
         ("softmax_sink fwd", ct.read(&cy).unwrap(), vt.read(&vy).unwrap()),
         ("softmax_sink dx", ct.read(&ct.grad(&csx).unwrap()).unwrap(), vt.read(&vt.grad(&vsx).unwrap()).unwrap()),
+        ("softmax_sink ds (per-head)", ct.read(&ct.grad(&csk).unwrap()).unwrap(), vt.read(&vt.grad(&vsk).unwrap()).unwrap()),
     ] {
         let max_d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
         assert!(max_d < 1e-5, "{tag}: max |d| = {max_d}");
     }
+    ct.end_step().unwrap();
+    vt.end_step().unwrap();
+
+    // 3b. SoftmaxSink with per-row sink (rph = 1, Inkling-2 attention layout) + all-masked (-inf) row
+    let mut sx_r = sf64(24 * 6, 711, 2.0);
+    for j in 0..6 {
+        sx_r[j] = f64::NEG_INFINITY;
+    }
+    let mut sinks_r = sf64(24, 712, 1.5);
+    sinks_r[0] = f64::NEG_INFINITY;
+    let sseed_r = sf64(24 * 6, 713, 1.0);
+    let csxr = ct.leaf("sxr", &[24, 6], DType::F32, &sx_r, Life::Step, true).unwrap();
+    let cskr = ct.leaf("skr", &[24], DType::F32, &sinks_r, Life::Step, true).unwrap();
+    let cyr = ct.op(Op::SoftmaxSink, &[&csxr, &cskr]).unwrap();
+    ct.backward(&cyr, Some(&sseed_r)).unwrap();
+    let vsxr = vt.leaf("sxr", &[24, 6], DType::F32, &sx_r, Life::Step, true).unwrap();
+    let vskr = vt.leaf("skr", &[24], DType::F32, &sinks_r, Life::Step, true).unwrap();
+    let vyr = vt.op(Op::SoftmaxSink, &[&vsxr, &vskr]).unwrap();
+    vt.backward(&vyr, Some(&sseed_r)).unwrap();
+    for (tag, a, b) in [
+        ("softmax_sink rph=1 fwd", ct.read(&cyr).unwrap(), vt.read(&vyr).unwrap()),
+        ("softmax_sink rph=1 dx", ct.read(&ct.grad(&csxr).unwrap()).unwrap(), vt.read(&vt.grad(&vsxr).unwrap()).unwrap()),
+        ("softmax_sink rph=1 ds", ct.read(&ct.grad(&cskr).unwrap()).unwrap(), vt.read(&vt.grad(&vskr).unwrap()).unwrap()),
+    ] {
+        let max_d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
+        assert!(max_d < 1e-5, "{tag}: max |d| = {max_d}");
+    }
+    ct.end_step().unwrap();
+    vt.end_step().unwrap();
+
+    // 3c. Large-table GetRows backward via CSR index (O(T) instead of O(V*T) — Inkling rel_bias layout)
+    let (gr_v, gr_t, gr_d) = (8192usize, 4096usize, 2usize);
+    let gr_tbl = sf64(gr_v * gr_d, 721, 1.0);
+    let gr_ids: Vec<u32> = (0..gr_t).map(|k| ((k * 37 + 11) % gr_v) as u32).collect();
+    let gr_seed = sf64(gr_t * gr_d, 722, 1.0);
+    let cgt = ct.leaf("grt", &[gr_v, gr_d], DType::F32, &gr_tbl, Life::Step, true).unwrap();
+    let cgy = ct.op(Op::GetRows { ids: ids(&gr_ids) }, &[&cgt]).unwrap();
+    ct.backward(&cgy, Some(&gr_seed)).unwrap();
+    let vgt = vt.leaf("grt", &[gr_v, gr_d], DType::F32, &gr_tbl, Life::Step, true).unwrap();
+    let vgy = vt.op(Op::GetRows { ids: ids(&gr_ids) }, &[&vgt]).unwrap();
+    vt.backward(&vgy, Some(&gr_seed)).unwrap();
+    let cg_dx = ct.read(&ct.grad(&cgt).unwrap()).unwrap();
+    let vg_dx = vt.read(&vt.grad(&vgt).unwrap()).unwrap();
+    let max_gr = cg_dx.iter().zip(&vg_dx).map(|(x, y)| (x - y).abs()).fold(0.0f64, f64::max);
+    assert!(max_gr < 1e-5, "get_rows CSR backward max |d| = {max_gr}");
     ct.end_step().unwrap();
     vt.end_step().unwrap();
 

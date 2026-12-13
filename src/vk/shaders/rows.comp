@@ -21,6 +21,7 @@
 //                      a row whose z reads 0 or not finite writes NaN (the CPU refuses it by name before its kernel; the
 //                      device's refusal by name, a status word read at the next sync, is OWED: NaN is the loud stand-in)
 //   14 SUMNORM_BACK    o_j = g_j / z - (g . x) / z^2
+//   15 SOFTMAX_SINK_BACK d_sink[h] = -sum_{k=0..b-1} ps(row) * sum_j g[row, j] * y[row, j], row = h * b + k; n = n_sinks workgroups
 //                      (modes 10, 11, 13, 14 are row modes as 0-5: a row a workgroup)
 //                      At the clip's edge (thr / (nrm + eps) within an ulp of 1, eps 0 its sharpest) the device's lane-tree sum
 //                      of squares and the CPU's in-order sum can round nrm an ulp apart, so one side clips by a factor an ulp
@@ -31,8 +32,8 @@
 //   6  GATHER          o[t] = x[t * a + ids[t]]                     n = T rows, a = V; n outputs
 //   7  GATHER_BACK     o[t * a + v] = v == ids[t] ? g[t] : 0        n * a outputs
 //   8  GET_ROWS        o[r * a + j] = x[ids[r] * a + j]             n = rows taken, a = D; n * a outputs
-//   9  GET_ROWS_BACK   o[w * a + j] = sum over r = 0..n-1 with ids[r] == w of g[r * a + j], in r's order; b = V table rows;
-//                      b * a outputs
+//   9  GET_ROWS_BACK   o[w * a + j] = sum over q = off[w] .. off[w + 1] - 1 of g[rl[q] * a + j], in q's order;
+//                      y holds CSR words off[b + 1] then rl[n] (same layout as SCATTER_ADD); b = V table rows; b * a outputs
 // Sums run in the reference's order where it is sequential (REDUCE-like), and in a fixed tree where it is a row's (the bar is f32's).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform P { uint mode; uint n; uint a; uint b; uint c; uint d; uint e; uint f; float s; float t; } p;
@@ -76,6 +77,30 @@ float reduce_max(float v, uint lane) {
 float ex(float v, float m) { return is_neg_inf(v) ? 0.0 : exp(v - m); }
 
 void main() {
+    if (p.mode == 15u) {
+        const uint h = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
+        const uint a = p.a;
+        const float sv = y[h];
+        float ds = 0.0;
+        for (uint k = 0u; k < p.b; ++k) {
+            const uint base = (h * p.b + k) * a;
+            float mx = NEG_INF;
+            for (uint j = lane; j < a; j += 64u) { const float v = x[base + j]; if (v > mx) mx = v; }
+            float m = reduce_max(mx, lane);
+            if (sv > m) m = sv;
+            const bool unseen = is_neg_inf(m);
+            float zs = 0.0;
+            if (!unseen) for (uint j = lane; j < a; j += 64u) zs += ex(x[base + j], m);
+            float z = reduce_sum(zs, lane);
+            if (!unseen) z += ex(sv, m);
+            float dl = 0.0;
+            if (!unseen) for (uint j = lane; j < a; j += 64u) dl += g[base + j] * (ex(x[base + j], m) / z);
+            const float dot = reduce_sum(dl, lane);
+            if (lane == 0u && !unseen) ds -= (ex(sv, m) / z) * dot;
+        }
+        if (lane == 0u) o[h] = ds;
+        return;
+    }
     if (p.mode <= 5u || p.mode == 10u || p.mode == 11u || p.mode == 13u || p.mode == 14u) {
         // gl_WorkGroupID.x is the row, each of the 64 lanes a strided slice; every lane reaches every barrier
         const uint row = gl_WorkGroupID.x, lane = gl_LocalInvocationID.x;
@@ -197,7 +222,8 @@ void main() {
         if (i >= p.b * a) return;
         const uint w = i / a, j = i % a;
         float s = 0.0;
-        for (uint r = 0u; r < p.n; ++r) if (floatBitsToUint(y[r]) == w) s += g[r * a + j];
+        const uint q1 = floatBitsToUint(y[w + 1u]);
+        for (uint q = floatBitsToUint(y[w]); q < q1; ++q) s += g[floatBitsToUint(y[p.b + 1u + q]) * a + j];
         o[i] = s;
     }
 }

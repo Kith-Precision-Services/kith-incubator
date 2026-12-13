@@ -26,6 +26,9 @@ success-only RL, and multi-head encoder adaptation without PyTorch, CUDA, or ROC
 - **Clamped on-policy & success-only RL losses (`src/loss/`, `src/loop_ctrl/`)** —
   Success-weighted cross-entropy, clamped-at-zero on-policy distillation (OPD), and warmup-cosine
   loop controllers.
+- **Typed `appropriate_use` contract & reward isolation (`src/contract/`, `incubator contract-check`)** —
+  Compile-time `OutcomeView` reward isolation (excluding private reasoning from graders), `weight_from_outcome`,
+  and mechanical admission, witness non-contamination, resume immutability, and gradient-mass gates.
 - **Layer-streaming MoE cache (`src/slide/`)** — Out-of-core expert streaming and front-layer
   boundary caching for fitting large sparse models into workstation memory.
 

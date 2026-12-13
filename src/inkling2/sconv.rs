@@ -79,6 +79,33 @@ pub fn forward(x: &[f32], w: &[f32], dyn_: Option<&[f32]>, s: &Shape) -> Vec<f32
     y
 }
 
+/// Advance one causal short-conv chunk `x [q_len, C]` against carried ring history `hist [(L-1) * C]`
+/// (oldest row first), updating `hist` in place to hold the last `L-1` input rows after this chunk.
+/// Bit-identical to slicing `forward()` over the full concatenated sequence.
+pub fn forward_step(x: &[f32], hist: &mut [f32], w: &[f32], dyn_: Option<&[f32]>, s: &Shape) -> Vec<f32> {
+    let q_len = x.len() / s.c;
+    assert_eq!(x.len(), q_len * s.c);
+    assert_eq!(w.len(), s.c * s.l);
+    assert_eq!(hist.len(), s.l.saturating_sub(1) * s.c);
+    if let Some(d) = dyn_ {
+        assert_eq!(d.len(), q_len * s.heads * s.l);
+    }
+    let mut y = vec![0.0f32; q_len * s.c];
+    forward_rows(x, hist, w, dyn_, s, &mut y);
+    let h_rows = s.l.saturating_sub(1);
+    if h_rows > 0 && q_len > 0 {
+        let mut next = vec![0.0f32; h_rows * s.c];
+        for r in 0..h_rows {
+            let pos = q_len as isize - h_rows as isize + r as isize;
+            for ch in 0..s.c {
+                next[r * s.c + ch] = at(x, hist, s, pos, ch);
+            }
+        }
+        hist.copy_from_slice(&next);
+    }
+    y
+}
+
 /// In chunks of `chunk` positions, each chunk reading only its own rows and the L-1 rows carried before it.
 pub fn forward_chunked(x: &[f32], w: &[f32], dyn_: Option<&[f32]>, s: &Shape, chunk: usize) -> Vec<f32> {
     let mut y = vec![0.0; s.t * s.c];
@@ -87,20 +114,8 @@ pub fn forward_chunked(x: &[f32], w: &[f32], dyn_: Option<&[f32]>, s: &Shape, ch
     while a < s.t {
         let b = (a + chunk).min(s.t);
         let d = dyn_.map(|d| &d[a * s.heads * s.l..b * s.heads * s.l]);
-        forward_rows(&x[a * s.c..b * s.c], &hist, w, d, s, &mut y[a * s.c..b * s.c]);
-        // carry the last L-1 rows (from this chunk, or older history when the chunk is shorter than L-1)
-        let mut next = vec![0.0f32; (s.l - 1) * s.c];
-        for r in 0..s.l - 1 {
-            let pos = b as isize - (s.l as isize - 1) + r as isize; // absolute position of history row r
-            for ch in 0..s.c {
-                next[r * s.c + ch] = if pos >= a as isize {
-                    x[pos as usize * s.c + ch]
-                } else {
-                    at(&x[a * s.c..b * s.c], &hist, s, pos - a as isize, ch)
-                };
-            }
-        }
-        hist = next;
+        let part = forward_step(&x[a * s.c..b * s.c], &mut hist, w, d, s);
+        y[a * s.c..b * s.c].copy_from_slice(&part);
         a = b;
     }
     y

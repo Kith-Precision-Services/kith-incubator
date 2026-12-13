@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The `incubator` CLI: Vulkan/Metal/CPU probe, Nano head-sit, GPT-OSS, and Inkling recut tools.
+//! The `incubator` CLI: Vulkan/Metal/CPU probe, Nano head-sit, GPT-OSS, Inkling recut, and contract gates.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,6 +38,8 @@ enum Verb {
     NanoLoopSit(NanoLoopSitCli),
     /// Standalone pure-Rust HTTP/1.1 server for a Nano v2/v3 safetensors bundle (Metal / Vulkan / CPU, zero PyTorch)
     ServeNano(ServeNanoCli),
+    /// Standalone pure-Rust HTTP/1.1 server for the Small Harmony Engine (dual-final + declarative graph pack, zero PyTorch)
+    ServeSmall(ServeSmallCli),
     /// Nano route_attr head/LoRA sit over exported features (CPU or Vulkan)
     NanoAttrSit(NanoAttrSitCli),
     /// Extract frozen Nano body features on Vulkan/CPU into an existing export directory
@@ -48,6 +50,32 @@ enum Verb {
     GptOssScoreTeacher(GptOssScoreTeacherCli),
     /// Run a GPT-OSS controllers-first loop sit with clamped-at-zero OPD and GGUF LoRA output
     GptOssLoopSit(GptOssLoopSitCli),
+    /// Rung-0 pure-Rust HF MXFP4 GPT-OSS evaluation (vanilla 24L or depth-folded 12L: NLL/PPL + KV-cached greedy generation)
+    SmallRung0Eval(SmallRung0EvalCli),
+    /// Rung-0 pure-Rust bounded healing sit on depth-folded 12L GPT-OSS (10x LR LoopCtrls + attn_output LoRA + optional wide experts)
+    SmallRung0Sit(SmallRung0SitCli),
+    /// Stage 2 pure-Rust Dual-Final divergence sit (`k in {1, 2}`, disjoint Reasoning/Deterministic branches)
+    SmallDualSit(SmallDualSitCli),
+    /// Pure-Rust Dual-Final evaluation on an Inkling-2 looped Zero-RoPE MoE body (`reasoning` or `deterministic` branch)
+    SmallInklingEval(SmallInklingEvalCli),
+    /// Live autoregressive Dual-Final board evaluator on an Inkling-2 checkpoint (emits grader-ready JSONL)
+    SmallInklingEvalGen(SmallInklingEvalGenCli),
+    /// Zero-re-prefill shared-prefix Final 1 <-> Final 2 switch benchmark with bounded SWA ring & Q8_0/TQ4 KV
+    SmallInklingBenchSwitch(SmallInklingBenchSwitchCli),
+    /// Stage-3 frozen-Nano SmallChord decision-head & probability-space fusion gate fitter (`small_chord.safetensors`)
+    SmallChordSit(SmallChordSitCli),
+    /// Stage-3 Dual-Depth decision board evaluator (standalone vs after long history; Nano vs Small vs Chord)
+    SmallDecideEval(SmallDecideEvalCli),
+    /// Stage 2 pure-Rust Dual-Final divergence sit on an Inkling-2 looped Zero-RoPE MoE body (`k in {1, 2}`)
+    SmallInklingDualSit(SmallInklingDualSitCli),
+    /// Pure-Rust Inkling-2 MoE adaptation (REAP expert pruning & clustered fatter-expert merging + canary eval)
+    SmallInklingAdapt(SmallInklingAdaptCli),
+    /// Cache exact same-vocab Inkling-2 teacher per-token log-probs (+ optional top-K) in O(1) per-visit step VRAM
+    SmallInklingTeacherCache(SmallInklingTeacherCacheCli),
+    /// Stage-1 pure-Rust same-vocab OPD + router calibration + attention LoRA healing sit on adapted Inkling-2
+    SmallInklingHealSit(SmallInklingHealSitCli),
+    /// Fold healed router deltas, calibrated router biases, and attention LoRA into an adapted Inkling-2 checkpoint
+    SmallInklingMergeHeal(SmallInklingMergeHealCli),
     /// Layer-by-layer parity forward on a quantized Inkling GGUF
     #[command(alias = "recut-parity")]
     MoeRecutParity(RecutParityCli),
@@ -72,6 +100,8 @@ enum Verb {
     /// Pure-Rust multi-threaded Inkling-2 safetensors -> BF16/F32 GGUF packer
     #[command(alias = "moe-recut-pack-bf16")]
     RecutPackBf16(RecutPackBf16Cli),
+    /// Run mechanical `appropriate_use` contract gates (admission, witness screening, resume immutability, mass skew)
+    ContractCheck(ContractCheckCli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -923,6 +953,1725 @@ fn gpt_oss_loop_sit(a: GptOssLoopSitCli) -> u8 {
     }
 }
 
+#[derive(Args)]
+struct SmallRung0EvalCli {
+    /// HuggingFace MXFP4 GPT-OSS model directory (`config.json`, `model.safetensors.index.json`, `tokenizer.json`)
+    #[arg(long)]
+    model_dir: PathBuf,
+    /// Board JSONL file (`{id, category, prompt, reference_solution}` per line)
+    #[arg(long)]
+    board: PathBuf,
+    /// Optional JSON output path for the evaluation summary report
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// Optional JSONL output path for greedy completions (`{"id", "response"}` for board grading)
+    #[arg(long)]
+    gen_out: Option<PathBuf>,
+    /// Maximum new tokens per prompt when `--gen-out` is set
+    #[arg(long, default_value_t = 768)]
+    max_new_tokens: usize,
+    /// Open `<|channel|>final<|message|>` directly during generation (skip analysis channel)
+    #[arg(long, default_value_t = false)]
+    direct_final: bool,
+    /// Apply `24L -> 12L` depth-fold surgery (`[0,1,2,3,6,7,10,11,14,15,22,23]`) instead of full 24L
+    #[arg(long, default_value_t = false)]
+    depth_fold: bool,
+    /// Target MoE intermediate width when `--depth-fold` is enabled (0 = keep source width; 3328 = +448 wide)
+    #[arg(long, default_value_t = 3328)]
+    wide_inter: usize,
+    /// Loop start layer (inclusive, used when `--depth-fold` is enabled)
+    #[arg(long, default_value_t = 3)]
+    loop_start: usize,
+    /// Loop end layer (exclusive, used when `--depth-fold` is enabled)
+    #[arg(long, default_value_t = 9)]
+    loop_end: usize,
+    /// Number of loop passes to evaluate (`1..=6`; forced to 1 when not `--depth-fold`)
+    #[arg(long, default_value_t = 3)]
+    passes: usize,
+    /// Loop controller rank (used when loading `--sidecar` or zero-init loop)
+    #[arg(long, default_value_t = 64)]
+    gate_rank: usize,
+    /// Optional GGUF loop controller sidecar to load
+    #[arg(long)]
+    sidecar: Option<PathBuf>,
+    /// Optional `adapters.safetensors` (`AttnOutputLora` / `WideExpertBranch`) to load
+    #[arg(long)]
+    adapters: Option<PathBuf>,
+    /// LoRA rank for `attn_output` when loading `--adapters` (0 = none)
+    #[arg(long, default_value_t = 0)]
+    lora_rank: usize,
+    /// LoRA alpha for `attn_output` when loading `--adapters`
+    #[arg(long, default_value_t = 32.0)]
+    lora_alpha: f64,
+    /// Wide expert delta intermediate width in `--adapters` (0 = none)
+    #[arg(long, default_value_t = 0)]
+    wide_delta: usize,
+    /// Harmony reasoning effort string in prompt header
+    #[arg(long, default_value = "low")]
+    effort: String,
+    /// Maximum sequence length for teacher-forced PPL rows (0 = unlimited)
+    #[arg(long, default_value_t = 1024)]
+    max_seq: usize,
+    /// Optional row cap for quick smoke checks (0 = all rows)
+    #[arg(long, default_value_t = 0)]
+    max_rows: usize,
+    /// Optional SWA window override (e.g. 4096 or 8192; 0 = keep model config)
+    #[arg(long, default_value_t = 0)]
+    swa_window: usize,
+    /// Drop RoPE on Full global layers (`DroPE` NoPE; keeps local RoPE on SWA layers)
+    #[arg(long, default_value_t = false)]
+    nope_full_layers: bool,
+    /// Optional global attention `log_scaling` length floor `n_floor` (0 = keep model config)
+    #[arg(long, default_value_t = 0)]
+    log_scaling_n_floor: usize,
+    /// Optional global attention `log_scaling` slope `alpha` (<= 0 = keep model config)
+    #[arg(long, default_value_t = 0.0)]
+    log_scaling_alpha: f64,
+    /// Device backend: `vk` or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 28)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 16)]
+    step_gib: u64,
+}
+
+#[derive(Args)]
+struct SmallRung0SitCli {
+    /// HuggingFace MXFP4 GPT-OSS model directory (`24L`)
+    #[arg(long)]
+    model_dir: PathBuf,
+    /// Training corpus JSONL (text `{prompt, response}` or pre-tokenized `{prompt_ids, turn_ids}`)
+    #[arg(long)]
+    train: PathBuf,
+    /// Held-out validation board JSONL (`{id, category, prompt, reference_solution}` per line)
+    #[arg(long)]
+    val: PathBuf,
+    /// Output directory for checkpoints, `best/`, `train.jsonl`, and `sit-summary.json`
+    #[arg(long)]
+    out: PathBuf,
+    /// Target MoE intermediate width (0 = keep source 2880; 3328 = +448 zero-init wide)
+    #[arg(long, default_value_t = 3328)]
+    wide_inter: usize,
+    /// Loop start layer (inclusive)
+    #[arg(long, default_value_t = 3)]
+    loop_start: usize,
+    /// Loop end layer (exclusive)
+    #[arg(long, default_value_t = 9)]
+    loop_end: usize,
+    /// Number of loop passes (`1..=6`)
+    #[arg(long, default_value_t = 3)]
+    passes: usize,
+    /// Loop controller rank
+    #[arg(long, default_value_t = 64)]
+    gate_rank: usize,
+    /// `attn_output` LoRA rank across all 12 layers (0 = disabled)
+    #[arg(long, default_value_t = 32)]
+    lora_rank: usize,
+    /// `attn_output` LoRA alpha
+    #[arg(long, default_value_t = 32.0)]
+    lora_alpha: f64,
+    /// Trainable F32 wide expert channels per expert on looped layers `loop_start..loop_end` (0 = disabled)
+    #[arg(long, default_value_t = 0)]
+    wide_train_delta: usize,
+    /// Base learning rate (`AttnOutputLora` + optional wide experts)
+    #[arg(long, default_value_t = 5e-5)]
+    lr_base: f64,
+    /// Learning-rate multiplier on `LoopCtrls` (default `10.0`)
+    #[arg(long, default_value_t = 10.0)]
+    loop_lr_mult: f64,
+    /// AdamW weight decay
+    #[arg(long, default_value_t = 0.01)]
+    wd: f64,
+    /// Gradient accumulation rows per optimizer step
+    #[arg(long, default_value_t = 4)]
+    grad_accum: usize,
+    /// Warmup optimizer steps
+    #[arg(long, default_value_t = 4)]
+    warmup_steps: u64,
+    /// Max optimizer steps (0 = auto from epochs * train_rows / grad_accum)
+    #[arg(long, default_value_t = 0)]
+    total_steps: u64,
+    /// Number of training epochs
+    #[arg(long, default_value_t = 1)]
+    epochs: usize,
+    /// Maximum sequence length per training row
+    #[arg(long, default_value_t = 1024)]
+    max_seq: usize,
+    /// Eval & checkpoint cadence in optimizer steps
+    #[arg(long, default_value_t = 10)]
+    eval_every: u64,
+    /// Harmony reasoning effort string
+    #[arg(long, default_value = "low")]
+    effort: String,
+    /// Random seed
+    #[arg(long, default_value_t = 20261212)]
+    seed: u64,
+    /// Device backend: `vk` or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 28)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 16)]
+    step_gib: u64,
+    /// Optional SWA window override (e.g. 4096 or 8192; 0 = keep model config)
+    #[arg(long, default_value_t = 0)]
+    swa_window: usize,
+    /// Drop RoPE on Full global layers (`DroPE` NoPE; keeps local RoPE on SWA layers)
+    #[arg(long, default_value_t = false)]
+    nope_full_layers: bool,
+    /// Optional global attention `log_scaling` length floor `n_floor` (0 = keep model config)
+    #[arg(long, default_value_t = 0)]
+    log_scaling_n_floor: usize,
+    /// Optional global attention `log_scaling` slope `alpha` (<= 0 = keep model config)
+    #[arg(long, default_value_t = 0.0)]
+    log_scaling_alpha: f64,
+}
+
+fn apply_long_context_overrides(
+    cfg: &mut incubator::gpt_oss::config::GptOssConfig,
+    swa_window: usize,
+    nope_full_layers: bool,
+    log_scaling_n_floor: usize,
+    log_scaling_alpha: f64,
+) -> Result<(), String> {
+    if !log_scaling_alpha.is_finite() || log_scaling_alpha < 0.0 {
+        return Err(format!("--log-scaling-alpha must be finite >= 0.0, got {log_scaling_alpha}"));
+    }
+    if swa_window > 0 {
+        cfg.swa_window = swa_window;
+    }
+    if nope_full_layers {
+        cfg.nope_full_layers = true;
+    }
+    if log_scaling_n_floor > 0 {
+        cfg.log_scaling_n_floor = log_scaling_n_floor;
+    }
+    if log_scaling_alpha > 0.0 {
+        cfg.log_scaling_alpha = log_scaling_alpha;
+    }
+    cfg.validate_long_context()
+}
+
+fn checked_gib(gib: u64, label: &str) -> Result<u64, String> {
+    if gib == 0 {
+        return Err(format!("{label} must be >= 1 GiB"));
+    }
+    gib.checked_shl(30)
+        .ok_or_else(|| format!("{label} ({gib} GiB) overflows u64 bytes"))
+}
+
+fn small_rung0_eval(a: SmallRung0EvalCli) -> u8 {
+    use incubator::small::{depth_fold, hf_mxfp4, sit};
+    let run = || -> Result<(), String> {
+        if a.adapters.is_some() && a.lora_rank == 0 && a.wide_delta == 0 {
+            return Err(
+                "--adapters requires --lora-rank > 0 and/or --wide-delta > 0 (refusing silent no-op load)".into(),
+            );
+        }
+        let mut rows = sit::load_rung0_rows(&a.board).map_err(|e| format!("{e:#}"))?;
+        if a.max_rows > 0 && rows.len() > a.max_rows {
+            rows.truncate(a.max_rows);
+        }
+        let tok_path = a.model_dir.join("tokenizer.json");
+        let tok = if tok_path.is_file() {
+            Some(tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| format!("load {}: {e}", tok_path.display()))?)
+        } else {
+            None
+        };
+        let mut src_cfg = hf_mxfp4::config_from_hf_dir(&a.model_dir).map_err(|e| format!("{e:#}"))?;
+        apply_long_context_overrides(
+            &mut src_cfg,
+            a.swa_window,
+            a.nope_full_layers,
+            a.log_scaling_n_floor,
+            a.log_scaling_alpha,
+        )?;
+        let eval_on = |tape_kind: &str| -> Result<sit::Rung0EvalReport, String> {
+            macro_rules! go {
+                ($tape:expr) => {{
+                    let (mut body, ctrls, l_start, l_end, passes) = if a.depth_fold {
+                        let inter = if a.wide_inter == 0 { src_cfg.moe_inter() } else { a.wide_inter };
+                        let (b, c) = depth_fold::depth_fold_24l_to_12l(
+                            &a.model_dir,
+                            inter,
+                            a.loop_start,
+                            a.loop_end,
+                            a.gate_rank,
+                            20261212,
+                            &mut $tape,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        if let Some(sp) = a.sidecar.as_ref() {
+                            c.load_from_sidecar(&mut $tape, sp)?;
+                        }
+                        (b, Some(c), a.loop_start, a.loop_end, a.passes.max(1))
+                    } else {
+                        let map: Vec<usize> = (0..src_cfg.n_layers).collect();
+                        let b = hf_mxfp4::load_hf_gpt_oss(&a.model_dir, &src_cfg, &map, None, true, true, &mut $tape)
+                            .map_err(|e| e.to_string())?;
+                        (b, None, 0, 0, 1)
+                    };
+                    apply_long_context_overrides(
+                        &mut body.cfg,
+                        a.swa_window,
+                        a.nope_full_layers,
+                        a.log_scaling_n_floor,
+                        a.log_scaling_alpha,
+                    )?;
+                    let lora = if a.lora_rank > 0 {
+                        let ids: Vec<usize> = (0..body.cfg.n_layers).collect();
+                        Some(
+                            depth_fold::AttnOutputLora::init_zero(
+                                &mut $tape,
+                                &ids,
+                                body.cfg.hidden,
+                                body.cfg.n_heads * body.cfg.head_dim,
+                                a.lora_rank,
+                                a.lora_alpha,
+                                20261212,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
+                    let wide = if a.wide_delta > 0 && l_end > l_start {
+                        let ids: Vec<usize> = (l_start..l_end).collect();
+                        Some(
+                            depth_fold::WideExpertBranch::init_zero(
+                                &mut $tape,
+                                &ids,
+                                body.cfg.n_experts,
+                                body.cfg.hidden,
+                                a.wide_delta,
+                                20261213,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(ap) = a.adapters.as_ref() {
+                        depth_fold::load_adapters_safetensors(&mut $tape, lora.as_ref(), wide.as_ref(), ap)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    sit::eval_rung0_board(
+                        &body,
+                        &mut $tape,
+                        &rows,
+                        tok.as_ref(),
+                        &a.effort,
+                        a.max_seq,
+                        l_start,
+                        l_end,
+                        passes,
+                        64,
+                        ctrls.as_ref(),
+                        lora.as_ref(),
+                        wide.as_ref(),
+                        a.gen_out.as_deref(),
+                        a.max_new_tokens,
+                        a.direct_final,
+                    )
+                    .map_err(|e| e.to_string())
+                }};
+            }
+            let eff_layers = if a.depth_fold { depth_fold::DEPTH_FOLD_12L_KEEP.len() } else { src_cfg.n_layers };
+            let eff_inter = if a.depth_fold && a.wide_inter > 0 { a.wide_inter } else { src_cfg.moe_inter() };
+            let cpu_est = sit::estimate_model_cpu_gib(&src_cfg, eff_layers, eff_inter);
+            match tape_kind {
+                "cpu" => {
+                    let pre = sit::preflight_memory_guard("small-rung0-eval", a.persist_gib, a.step_gib, false, cpu_est)
+                        .map_err(|e| format!("{e:#}"))?;
+                    eprintln!("small-rung0-eval preflight OK: {}", serde_json::to_string(&pre).unwrap());
+                    let mut tape = incubator::core::Tape::new(incubator::cpu::CpuDevice::<f32>::new());
+                    go!(tape)
+                }
+                "vk" => {
+                    let pb = checked_gib(a.persist_gib, "--persist-gib")?;
+                    let sb = checked_gib(a.step_gib, "--step-gib")?;
+                    let pre = sit::preflight_memory_guard("small-rung0-eval", a.persist_gib, a.step_gib, true, cpu_est)
+                        .map_err(|e| format!("{e:#}"))?;
+                    eprintln!("small-rung0-eval preflight OK: {}", serde_json::to_string(&pre).unwrap());
+                    let mut dev = vk::devtape::VkDevice::open_with(pb, sb, vk::devtape::DeviceLifts::ALL_ON)
+                        .map_err(|e| format!("vk: {e}"))?;
+                    dev.record = true;
+                    let mut tape = incubator::core::Tape::new(dev);
+                    go!(tape)
+                }
+                d => Err(format!("device {d:?}: vk or cpu")),
+            }
+        };
+        let report = eval_on(&a.device)?;
+        let js = serde_json::to_string_pretty(&report).unwrap();
+        if let Some(op) = a.out.as_ref() {
+            if let Some(p) = op.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(op, &js).map_err(|e| e.to_string())?;
+        }
+        println!("{js}");
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-rung0-eval: FAILED: {e}");
+            1
+        }
+    }
+}
+
+fn small_rung0_sit(a: SmallRung0SitCli) -> u8 {
+    use incubator::small::{depth_fold, hf_mxfp4, sit};
+    let run = || -> Result<(), String> {
+        let train_rows = sit::load_rung0_rows(&a.train).map_err(|e| format!("{e:#}"))?;
+        let val_rows = sit::load_rung0_rows(&a.val).map_err(|e| format!("{e:#}"))?;
+        let tok_path = a.model_dir.join("tokenizer.json");
+        let tok = if tok_path.is_file() {
+            Some(tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| format!("load {}: {e}", tok_path.display()))?)
+        } else {
+            None
+        };
+        let mut src_cfg = hf_mxfp4::config_from_hf_dir(&a.model_dir).map_err(|e| format!("{e:#}"))?;
+        apply_long_context_overrides(
+            &mut src_cfg,
+            a.swa_window,
+            a.nope_full_layers,
+            a.log_scaling_n_floor,
+            a.log_scaling_alpha,
+        )?;
+        let inter = if a.wide_inter == 0 { src_cfg.moe_inter() } else { a.wide_inter };
+        if a.wide_train_delta > 0 && inter > src_cfg.moe_inter() {
+            return Err(format!(
+                "refusing double-widening: --wide-train-delta ({}) cannot be combined with --wide-inter ({inter}) > source intermediate ({}); pass --wide-inter 0 when training a WideExpertBranch",
+                a.wide_train_delta,
+                src_cfg.moe_inter()
+            ));
+        }
+        let scfg = sit::Rung0SitConfig {
+            loop_start: a.loop_start,
+            loop_end: a.loop_end,
+            passes_max: a.passes,
+            gate_rank: a.gate_rank,
+            lr_base: a.lr_base,
+            loop_lr_mult: a.loop_lr_mult,
+            wd: a.wd,
+            grad_accum: a.grad_accum,
+            warmup_steps: a.warmup_steps,
+            total_steps: a.total_steps,
+            epochs: a.epochs,
+            max_grad_norm: 1.0,
+            max_seq: a.max_seq,
+            p1_weight: 0.20,
+            p2_weight: 0.30,
+            p3_weight: 0.50,
+            lean_head_chunk: 64,
+            eval_every_steps: a.eval_every,
+            effort: a.effort.clone(),
+            checkpoint_layers: true,
+        };
+        scfg.validate().map_err(|e| e.to_string())?;
+
+        macro_rules! run_sit_with {
+            ($tape:expr) => {{
+                let (mut body, ctrls) = depth_fold::depth_fold_24l_to_12l(
+                    &a.model_dir,
+                    inter,
+                    a.loop_start,
+                    a.loop_end,
+                    a.gate_rank,
+                    a.seed,
+                    &mut $tape,
+                )
+                .map_err(|e| e.to_string())?;
+                apply_long_context_overrides(
+                    &mut body.cfg,
+                    a.swa_window,
+                    a.nope_full_layers,
+                    a.log_scaling_n_floor,
+                    a.log_scaling_alpha,
+                )?;
+                let lora = if a.lora_rank > 0 {
+                    let ids: Vec<usize> = (0..body.cfg.n_layers).collect();
+                    Some(
+                        depth_fold::AttnOutputLora::init_zero(
+                            &mut $tape,
+                            &ids,
+                            body.cfg.hidden,
+                            body.cfg.n_heads * body.cfg.head_dim,
+                            a.lora_rank,
+                            a.lora_alpha,
+                            a.seed + 1,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                let wide = if a.wide_train_delta > 0 {
+                    let ids: Vec<usize> = (a.loop_start..a.loop_end).collect();
+                    Some(
+                        depth_fold::WideExpertBranch::init_zero(
+                            &mut $tape,
+                            &ids,
+                            body.cfg.n_experts,
+                            body.cfg.hidden,
+                            a.wide_train_delta,
+                            a.seed + 2,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                sit::run_rung0_sit(
+                    &body,
+                    &ctrls,
+                    lora.as_ref(),
+                    wide.as_ref(),
+                    &mut $tape,
+                    &train_rows,
+                    &val_rows,
+                    tok.as_ref(),
+                    &a.out,
+                    &scfg,
+                )
+                .map_err(|e| e.to_string())
+            }};
+        }
+
+        let cpu_est = sit::estimate_model_cpu_gib(&src_cfg, depth_fold::DEPTH_FOLD_12L_KEEP.len(), inter);
+        let summary = match a.device.as_str() {
+            "cpu" => {
+                let pre = sit::preflight_memory_guard("small-rung0-sit", a.persist_gib, a.step_gib, false, cpu_est)
+                    .map_err(|e| format!("{e:#}"))?;
+                eprintln!("small-rung0-sit preflight OK: {}", serde_json::to_string(&pre).unwrap());
+                let mut tape = incubator::core::Tape::new(incubator::cpu::CpuDevice::<f32>::new());
+                run_sit_with!(tape)?
+            }
+            "vk" => {
+                let pb = checked_gib(a.persist_gib, "--persist-gib")?;
+                let sb = checked_gib(a.step_gib, "--step-gib")?;
+                let pre = sit::preflight_memory_guard("small-rung0-sit", a.persist_gib, a.step_gib, true, cpu_est)
+                    .map_err(|e| format!("{e:#}"))?;
+                eprintln!("small-rung0-sit preflight OK: {}", serde_json::to_string(&pre).unwrap());
+                let mut dev = vk::devtape::VkDevice::open_with(pb, sb, vk::devtape::DeviceLifts::ALL_ON)
+                    .map_err(|e| format!("vk: {e}"))?;
+                dev.record = true;
+                let mut tape = incubator::core::Tape::new(dev);
+                run_sit_with!(tape)?
+            }
+            d => return Err(format!("device {d:?}: vk or cpu")),
+        };
+        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-rung0-sit: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(Args)]
+struct SmallInklingAdaptCli {
+    /// Mode: `eval`, `calibrate`, `adapt-reap`, or `adapt-merge`
+    #[arg(long)]
+    mode: String,
+    /// Source Inkling-2 safetensors directory (`config.json` + `model-*.safetensors`)
+    #[arg(long)]
+    model_dir: PathBuf,
+    /// Calibration JSONL path (required for `calibrate`, or when `--saliency-in` is omitted in adapt modes)
+    #[arg(long)]
+    train: Option<PathBuf>,
+    /// Evaluation board JSONL path (required for `eval`, optional for post-adapt eval)
+    #[arg(long)]
+    board: Option<PathBuf>,
+    /// Output JSON path for collected saliency (`calibrate`)
+    #[arg(long)]
+    saliency_out: Option<PathBuf>,
+    /// Existing saliency JSON path to reuse (`adapt-reap` / `adapt-merge`)
+    #[arg(long)]
+    saliency_in: Option<PathBuf>,
+    /// Output directory for adapted checkpoint (`adapt-reap` / `adapt-merge`)
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    /// Optional JSON output path for eval / adapt report
+    #[arg(long)]
+    report_out: Option<PathBuf>,
+    /// Target routed expert count (`adapt-reap`: e.g. 48; `adapt-merge`: e.g. 32)
+    #[arg(long, default_value_t = 48)]
+    target_experts: usize,
+    /// Target active experts per token (`adapt-reap`: e.g. 6; `adapt-merge`: e.g. 4)
+    #[arg(long, default_value_t = 6)]
+    target_top_k: usize,
+    /// Target SwiGLU intermediate width for `adapt-merge` (multiple of 32, e.g. 1728)
+    #[arg(long, default_value_t = 1728)]
+    target_inter: usize,
+    /// Weighted spherical k-means iterations for `adapt-merge`
+    #[arg(long, default_value_t = 20)]
+    kmeans_iters: usize,
+    /// Max calibration / eval rows (0 = all)
+    #[arg(long, default_value_t = 0)]
+    max_rows: usize,
+    /// Max token sequence length per row
+    #[arg(long, default_value_t = 512)]
+    max_seq: usize,
+    /// Inkling reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`)
+    #[arg(long, default_value = "low")]
+    effort: String,
+    /// Pack loaded experts as MXFP4 on device (`true` saves ~3.5x VRAM)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    experts_mxfp4: bool,
+    /// Device backend: `vk` or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 24)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 12)]
+    step_gib: u64,
+}
+
+fn small_inkling_adapt(a: SmallInklingAdaptCli) -> u8 {
+    use incubator::small::{inkling_adapt, sit};
+    let run = || -> Result<(), String> {
+        let tok_path = a.model_dir.join("tokenizer.json");
+        let tok = if tok_path.is_file() {
+            Some(
+                tokenizers::Tokenizer::from_file(&tok_path)
+                    .map_err(|e| format!("load {}: {e}", tok_path.display()))?,
+            )
+        } else {
+            None
+        };
+        let load_rows_capped = |p: &std::path::Path| -> Result<Vec<sit::Rung0Row>, String> {
+            let mut rows = sit::load_rung0_rows(p).map_err(|e| format!("{e:#}"))?;
+            if a.max_rows > 0 && rows.len() > a.max_rows {
+                rows.truncate(a.max_rows);
+            }
+            Ok(rows)
+        };
+        let write_json = |p: &std::path::Path, val: &serde_json::Value| -> Result<(), String> {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                }
+            }
+            std::fs::write(p, serde_json::to_string_pretty(val).unwrap() + "\n")
+                .map_err(|e| format!("write {}: {e}", p.display()))
+        };
+
+        macro_rules! with_device_tape {
+            ($ctx:expr, $body:expr) => {{
+                match a.device.as_str() {
+                    "cpu" => {
+                        let pre = sit::preflight_memory_guard($ctx, a.persist_gib, a.step_gib, false, 4.0)
+                            .map_err(|e| format!("{e:#}"))?;
+                        eprintln!("{} preflight OK: {}", $ctx, serde_json::to_string(&pre).unwrap());
+                        let mut tape = incubator::core::Tape::new(incubator::cpu::CpuDevice::<f32>::new());
+                        $body(&mut tape)
+                    }
+                    "vk" => {
+                        let pb = checked_gib(a.persist_gib, "--persist-gib")?;
+                        let sb = checked_gib(a.step_gib, "--step-gib")?;
+                        let pre = sit::preflight_memory_guard($ctx, a.persist_gib, a.step_gib, true, 4.0)
+                            .map_err(|e| format!("{e:#}"))?;
+                        eprintln!("{} preflight OK: {}", $ctx, serde_json::to_string(&pre).unwrap());
+                        let mut dev = vk::devtape::VkDevice::open_with(pb, sb, vk::devtape::DeviceLifts::ALL_ON)
+                            .map_err(|e| format!("vk: {e}"))?;
+                        dev.record = true;
+                        let mut tape = incubator::core::Tape::new(dev);
+                        $body(&mut tape)
+                    }
+                    d => Err(format!("device {d:?}: vk or cpu")),
+                }
+            }};
+        }
+
+        match a.mode.as_str() {
+            "eval" => {
+                let board_path = a.board.as_deref().ok_or("--mode eval requires --board")?;
+                let rows = load_rows_capped(board_path)?;
+                let report = with_device_tape!("small-inkling-adapt:eval", |tape: &mut _| {
+                    let loaded = inkling_adapt::load_inkling_for_recut(&a.model_dir, a.experts_mxfp4, tape)
+                        .map_err(|e| format!("{e:#}"))?;
+                    inkling_adapt::eval_inkling_board(
+                        &a.model_dir,
+                        &loaded,
+                        &rows,
+                        tok.as_ref(),
+                        &a.effort,
+                        a.max_seq,
+                        tape,
+                    )
+                    .map_err(|e| format!("{e:#}"))
+                })?;
+                let val = serde_json::to_value(&report).unwrap();
+                if let Some(rp) = a.report_out.as_deref() {
+                    write_json(rp, &val)?;
+                }
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                Ok(())
+            }
+            "calibrate" => {
+                let train_path = a.train.as_deref().ok_or("--mode calibrate requires --train")?;
+                let sal_out = a.saliency_out.as_deref().ok_or("--mode calibrate requires --saliency-out")?;
+                let rows = load_rows_capped(train_path)?;
+                let sal = with_device_tape!("small-inkling-adapt:calibrate", |tape: &mut _| {
+                    let loaded = inkling_adapt::load_inkling_for_recut(&a.model_dir, a.experts_mxfp4, tape)
+                        .map_err(|e| format!("{e:#}"))?;
+                    inkling_adapt::collect_expert_channel_saliency(
+                        &a.model_dir,
+                        &loaded,
+                        &rows,
+                        tok.as_ref(),
+                        &a.effort,
+                        a.max_seq,
+                        tape,
+                    )
+                    .map_err(|e| format!("{e:#}"))
+                })?;
+                let val = serde_json::to_value(&sal).unwrap();
+                write_json(sal_out, &val)?;
+                let summary = serde_json::json!({
+                    "model_dir": sal.model_dir,
+                    "rows_used": sal.rows_used,
+                    "tokens_seen": sal.tokens_seen,
+                    "n_layers": sal.n_layers,
+                    "n_experts": sal.n_experts,
+                    "moe_inter": sal.moe_inter,
+                    "saliency_out": sal_out.display().to_string(),
+                });
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+                Ok(())
+            }
+            "adapt-reap" | "adapt-merge" => {
+                let out_dir = a.out_dir.as_deref().ok_or("--mode adapt-* requires --out-dir")?;
+                let sal = if let Some(sp) = a.saliency_in.as_deref() {
+                    let text = std::fs::read_to_string(sp)
+                        .map_err(|e| format!("read {}: {e}", sp.display()))?;
+                    serde_json::from_str::<inkling_adapt::SaliencyDump>(&text)
+                        .map_err(|e| format!("parse {}: {e}", sp.display()))?
+                } else {
+                    let train_path = a.train.as_deref().ok_or("adapt-* requires --saliency-in or --train")?;
+                    let rows = load_rows_capped(train_path)?;
+                    let s = with_device_tape!("small-inkling-adapt:calibrate", |tape: &mut _| {
+                        let loaded = inkling_adapt::load_inkling_for_recut(&a.model_dir, a.experts_mxfp4, tape)
+                            .map_err(|e| format!("{e:#}"))?;
+                        inkling_adapt::collect_expert_channel_saliency(
+                            &a.model_dir,
+                            &loaded,
+                            &rows,
+                            tok.as_ref(),
+                            &a.effort,
+                            a.max_seq,
+                            tape,
+                        )
+                        .map_err(|e| format!("{e:#}"))
+                    })?;
+                    if let Some(so) = a.saliency_out.as_deref() {
+                        write_json(so, &serde_json::to_value(&s).unwrap())?;
+                    }
+                    s
+                };
+                let arm = if a.mode == "adapt-reap" {
+                    inkling_adapt::AdaptArm::ReapPrune {
+                        target_experts: a.target_experts,
+                        target_top_k: a.target_top_k,
+                    }
+                } else {
+                    inkling_adapt::AdaptArm::ClusterMerge {
+                        target_experts: a.target_experts,
+                        target_top_k: a.target_top_k,
+                        target_inter: a.target_inter,
+                        kmeans_iters: a.kmeans_iters,
+                    }
+                };
+                let write_est = inkling_adapt::estimate_adapt_write_gib(&a.model_dir, &arm)
+                    .map_err(|e| format!("{e:#}"))?;
+                let pre = sit::preflight_memory_guard("small-inkling-adapt:write", 0, 0, false, write_est)
+                    .map_err(|e| format!("{e:#}"))?;
+                eprintln!(
+                    "small-inkling-adapt:write preflight OK: {}",
+                    serde_json::to_string(&pre).unwrap()
+                );
+                let adapt_rep = inkling_adapt::write_adapted_checkpoint(&a.model_dir, out_dir, &sal, &arm)
+                    .map_err(|e| format!("{e:#}"))?;
+                let eval_rep = if let Some(board_path) = a.board.as_deref() {
+                    let rows = load_rows_capped(board_path)?;
+                    let out_tok_path = out_dir.join("tokenizer.json");
+                    let out_tok = if out_tok_path.is_file() {
+                        Some(
+                            tokenizers::Tokenizer::from_file(&out_tok_path)
+                                .map_err(|e| format!("load {}: {e}", out_tok_path.display()))?,
+                        )
+                    } else {
+                        tok.clone()
+                    };
+                    Some(with_device_tape!("small-inkling-adapt:eval-adapted", |tape: &mut _| {
+                        let loaded = inkling_adapt::load_inkling_for_recut(out_dir, a.experts_mxfp4, tape)
+                            .map_err(|e| format!("{e:#}"))?;
+                        inkling_adapt::eval_inkling_board(
+                            out_dir,
+                            &loaded,
+                            &rows,
+                            out_tok.as_ref(),
+                            &a.effort,
+                            a.max_seq,
+                            tape,
+                        )
+                        .map_err(|e| format!("{e:#}"))
+                    })?)
+                } else {
+                    None
+                };
+                let val = serde_json::json!({
+                    "adapt": adapt_rep,
+                    "eval": eval_rep,
+                });
+                if let Some(rp) = a.report_out.as_deref() {
+                    write_json(rp, &val)?;
+                }
+                println!("{}", serde_json::to_string_pretty(&val).unwrap());
+                Ok(())
+            }
+            other => Err(format!("unknown --mode {other:?} (want eval|calibrate|adapt-reap|adapt-merge)")),
+        }
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-inkling-adapt: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(Args)]
+struct SmallDualSitCli {
+    /// HuggingFace MXFP4 GPT-OSS model directory
+    #[arg(long)]
+    model_dir: PathBuf,
+    /// Optional Track R (`with_traces`) JSONL for FinalBranch::Reasoning
+    #[arg(long)]
+    track_r: Option<PathBuf>,
+    /// Optional Track D (`no_traces`) JSONL for FinalBranch::Deterministic
+    #[arg(long)]
+    track_d: Option<PathBuf>,
+    /// Output directory for `dual-final.safetensors` and `dual-sit-summary.json`
+    #[arg(long)]
+    out: PathBuf,
+    /// Number of cloned final layers (`1` or `2`)
+    #[arg(long, default_value_t = 1)]
+    k_layers: usize,
+    /// Peak learning rate for `FinalBranch::Reasoning`
+    #[arg(long, default_value_t = 5e-5)]
+    lr_reasoning: f64,
+    /// Peak learning rate for `FinalBranch::Deterministic`
+    #[arg(long, default_value_t = 5e-5)]
+    lr_deterministic: f64,
+    /// AdamW weight decay
+    #[arg(long, default_value_t = 0.01)]
+    wd: f64,
+    /// Microbatches accumulated per optimizer step per branch
+    #[arg(long, default_value_t = 4)]
+    grad_accum: usize,
+    /// Global L2 gradient clipping threshold
+    #[arg(long, default_value_t = 1.0)]
+    max_grad_norm: f64,
+    /// Linear warmup steps per branch
+    #[arg(long, default_value_t = 4)]
+    warmup_steps: u64,
+    /// Optimizer steps per branch (`0` = one pass over each track)
+    #[arg(long, default_value_t = 0)]
+    total_steps: u64,
+    /// Maximum sequence length
+    #[arg(long, default_value_t = 1024)]
+    max_seq: usize,
+    /// Disable `Tape::checkpoint` across exit blocks
+    #[arg(long)]
+    no_checkpoint: bool,
+    /// Device backend: `vk` or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 28)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 16)]
+    step_gib: u64,
+}
+
+fn small_dual_sit(a: SmallDualSitCli) -> u8 {
+    use incubator::small::dual_sit::{run_small_dual_sit_cli, DualFinalSitConfig};
+    let run = || -> anyhow::Result<()> {
+        if a.track_r.is_none() && a.track_d.is_none() {
+            anyhow::bail!("at least one of --track-r or --track-d is required");
+        }
+        let cfg = DualFinalSitConfig {
+            k_layers: a.k_layers,
+            lr_reasoning: a.lr_reasoning,
+            lr_deterministic: a.lr_deterministic,
+            wd: a.wd,
+            grad_accum: a.grad_accum,
+            max_grad_norm: a.max_grad_norm,
+            warmup_steps: a.warmup_steps,
+            total_steps: a.total_steps,
+            max_seq: a.max_seq,
+            checkpoint: !a.no_checkpoint,
+        };
+        let summary = run_small_dual_sit_cli(
+            &a.model_dir,
+            a.track_r.as_deref(),
+            a.track_d.as_deref(),
+            &a.out,
+            &cfg,
+            &a.device,
+            a.persist_gib,
+            a.step_gib,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-dual-sit: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct SmallInklingEvalCli {
+    /// Path to Inkling-2 model directory (`config.json` + `*.safetensors` + optional `tokenizer.json`)
+    #[arg(long)]
+    model_dir: PathBuf,
+    /// Optional form manifest JSON (paired with `--form`)
+    #[arg(long)]
+    forms_json: Option<PathBuf>,
+    /// Optional form name in `--forms-json`
+    #[arg(long)]
+    form: Option<String>,
+    /// Optional saved `dual_final_inkling.safetensors` checkpoint
+    #[arg(long)]
+    dual_ckpt: Option<PathBuf>,
+    /// Board JSONL file (`{prompt, reasoning?, response}` or `{prompt_ids, turn_ids}`)
+    #[arg(long)]
+    board: PathBuf,
+    /// Branch to evaluate: `reasoning` or `deterministic`
+    #[arg(long, default_value = "deterministic")]
+    branch: String,
+    /// Number of duplicated tail exit layers (`1` or `2`)
+    #[arg(long, default_value_t = 2)]
+    k_layers: usize,
+    /// Native middle loop passes (`>= 1`, default 3)
+    #[arg(long, default_value_t = 3)]
+    loop_passes: usize,
+    /// Max sequence length per row
+    #[arg(long, default_value_t = 2048)]
+    max_seq: usize,
+    /// Device: `cpu` or `vk`
+    #[arg(long, default_value = "cpu")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 24)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 12)]
+    step_gib: u64,
+}
+
+fn small_inkling_eval(a: SmallInklingEvalCli) -> u8 {
+    use incubator::small::config::FinalBranch;
+    use incubator::small::inkling_dual::run_small_inkling_eval_cli;
+    let run = || -> anyhow::Result<()> {
+        let branch = match a.branch.trim().to_ascii_lowercase().as_str() {
+            "reasoning" | "r" | "1" => FinalBranch::Reasoning,
+            "deterministic" | "d" | "2" => FinalBranch::Deterministic,
+            other => anyhow::bail!("--branch must be reasoning or deterministic, got {other:?}"),
+        };
+        let rep = run_small_inkling_eval_cli(
+            &a.model_dir,
+            a.forms_json.as_deref(),
+            a.form.as_deref(),
+            a.dual_ckpt.as_deref(),
+            &a.board,
+            branch,
+            a.k_layers,
+            a.loop_passes,
+            a.max_seq,
+            &a.device,
+            a.persist_gib,
+            a.step_gib,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-inkling-eval: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct SmallInklingEvalGenCli {
+    /// Path to Inkling-2 model directory (`config.json` + `*.safetensors` + `tokenizer.json`)
+    #[arg(long, alias = "model-dir")]
+    model: PathBuf,
+    /// Optional form manifest JSON (paired with `--form`)
+    #[arg(long)]
+    forms_json: Option<PathBuf>,
+    /// Optional form name in `--forms-json`
+    #[arg(long)]
+    form: Option<String>,
+    /// Optional saved `dual_final_inkling.safetensors` checkpoint
+    #[arg(long)]
+    dual_ckpt: Option<PathBuf>,
+    /// Frozen board JSONL file (`{id, prompt, category?, system?, explicit_mode?, expected_mode?}`)
+    #[arg(long)]
+    board: PathBuf,
+    /// Output JSONL path directly consumable by board graders
+    #[arg(long)]
+    out: PathBuf,
+    /// Mode policy: `auto` | `reasoning` | `deterministic` | `expected`
+    #[arg(long, default_value = "auto")]
+    mode: String,
+    /// Number of duplicated tail exit layers (`1` or `2`)
+    #[arg(long, default_value_t = 2)]
+    k_layers: usize,
+    /// Optional fixed middle loop passes (`>= 1`); when omitted, uses AutoModeRouter's loop budget
+    #[arg(long)]
+    loop_passes: Option<usize>,
+    /// Maximum generated tokens per prompt
+    #[arg(long, default_value_t = 512)]
+    max_tokens: usize,
+    /// KV cache precision: `f32` | `q8_0` | `tq4`
+    #[arg(long, default_value = "q8_0")]
+    kv_quant: String,
+    /// Streaming prefix prefill chunk size in tokens
+    #[arg(long, default_value_t = 512)]
+    chunk_size: usize,
+    /// Compute device: `auto` | `cpu` | `vk` | `metal`
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Optional max row limit for smoke runs
+    #[arg(long)]
+    limit: Option<usize>,
+}
+
+fn small_inkling_eval_gen(a: SmallInklingEvalGenCli) -> u8 {
+    use incubator::small::inkling_dual::KvQuantMode;
+    use incubator::small::inkling_eval::{run_small_inkling_eval_gen_cli, EvalGenModePolicy};
+    let run = || -> anyhow::Result<()> {
+        let mode = EvalGenModePolicy::parse(&a.mode)?;
+        let kv_quant = KvQuantMode::parse(&a.kv_quant)?;
+        let summary = run_small_inkling_eval_gen_cli(
+            &a.model,
+            a.forms_json.as_deref(),
+            a.form.as_deref(),
+            a.dual_ckpt.as_deref(),
+            &a.board,
+            &a.out,
+            mode,
+            a.k_layers,
+            a.loop_passes,
+            a.max_tokens,
+            kv_quant,
+            a.chunk_size,
+            &a.device,
+            a.limit,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-inkling-eval-gen: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct SmallInklingBenchSwitchCli {
+    /// Path to Inkling-2 model directory (`config.json` + `*.safetensors`)
+    #[arg(long, alias = "model-dir")]
+    model: PathBuf,
+    /// Optional form manifest JSON (paired with `--form`)
+    #[arg(long)]
+    forms_json: Option<PathBuf>,
+    /// Optional form name in `--forms-json`
+    #[arg(long)]
+    form: Option<String>,
+    /// Optional saved `dual_final_inkling.safetensors` checkpoint
+    #[arg(long)]
+    dual_ckpt: Option<PathBuf>,
+    /// Number of duplicated tail exit layers (`1` or `2`)
+    #[arg(long, default_value_t = 2)]
+    k_layers: usize,
+    /// Shared prefix length in tokens (supports long contexts via chunked prefill & Q8_0/TQ4 KV)
+    #[arg(long, default_value_t = 1024)]
+    prefix_tokens: usize,
+    /// Streaming prefix prefill chunk size in tokens
+    #[arg(long, default_value_t = 512)]
+    chunk_size: usize,
+    /// Generated tokens per branch switch check
+    #[arg(long, default_value_t = 4)]
+    gen_tokens: usize,
+    /// Native middle loop passes (`>= 1`)
+    #[arg(long, default_value_t = 3)]
+    loop_passes: usize,
+    /// KV cache precision: `f32` | `q8_0` | `tq4`
+    #[arg(long, default_value = "q8_0")]
+    kv_quant: String,
+    /// Also verify warm-switched Final 2 first-token logits against a cold prefill
+    #[arg(long)]
+    verify_cold_parity: bool,
+    /// Compute device: `auto` | `cpu` | `vk` | `metal`
+    #[arg(long, default_value = "auto")]
+    device: String,
+}
+
+fn small_inkling_bench_switch(a: SmallInklingBenchSwitchCli) -> u8 {
+    use incubator::small::inkling_dual::KvQuantMode;
+    use incubator::small::inkling_eval::{run_small_inkling_bench_switch_cli, SwitchBenchConfig};
+    let run = || -> anyhow::Result<()> {
+        let kv_quant = KvQuantMode::parse(&a.kv_quant)?;
+        let cfg = SwitchBenchConfig {
+            prefix_tokens: a.prefix_tokens,
+            gen_tokens: a.gen_tokens,
+            loop_passes: a.loop_passes,
+            kv_quant,
+            chunk_size: a.chunk_size,
+            verify_cold_parity: a.verify_cold_parity,
+        };
+        let rep = run_small_inkling_bench_switch_cli(
+            &a.model,
+            a.forms_json.as_deref(),
+            a.form.as_deref(),
+            a.dual_ckpt.as_deref(),
+            a.k_layers,
+            &cfg,
+            &a.device,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-inkling-bench-switch: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct SmallChordSitCli {
+    /// Training decision board JSONL (`{id, state, ask?, label, nano_probs?, small_hidden?}`)
+    #[arg(long)]
+    train: PathBuf,
+    /// Output safetensors path (`small_chord.safetensors`)
+    #[arg(long)]
+    out: PathBuf,
+    /// Optional Inkling-2 model directory to extract live Small hidden vectors (omitted if `small_hidden` pre-extracted)
+    #[arg(long, alias = "model-dir")]
+    model: Option<PathBuf>,
+    /// Optional saved Dual-Final checkpoint (`dual_final_inkling.safetensors`)
+    #[arg(long)]
+    dual_ckpt: Option<PathBuf>,
+    /// Optional frozen Nano bundle directory (read-only; used when rows lack `nano_probs`)
+    #[arg(long)]
+    nano_bundle: Option<PathBuf>,
+    /// Frozen Nano head route when scoring live (`noul` | `ns_noul` | `urgency` | `choice`)
+    #[arg(long, default_value = "noul")]
+    nano_use: String,
+    /// Head name stored inside `SmallChord::decide_heads`
+    #[arg(long, default_value = "default")]
+    head_name: String,
+    /// Optional comma-separated ordered class labels (inferred sorted from `--train` when omitted)
+    #[arg(long)]
+    labels: Option<String>,
+    /// Small projection dimension for the Chord gate
+    #[arg(long, default_value_t = 16)]
+    small_proj_dim: usize,
+    /// Nano projection dimension for the Chord gate
+    #[arg(long, default_value_t = 16)]
+    nano_proj_dim: usize,
+    /// Initial fusion gate bias `b_g` (default `-6.0`)
+    #[arg(long, default_value_t = -6.0, allow_hyphen_values = true)]
+    bias_init: f64,
+    /// Epochs for linear decision head fit
+    #[arg(long, default_value_t = 120)]
+    head_epochs: usize,
+    /// Epochs for probability-space fusion gate fit
+    #[arg(long, default_value_t = 120)]
+    gate_epochs: usize,
+    /// Learning rate for decision head fit
+    #[arg(long, default_value_t = 5e-2)]
+    lr_head: f64,
+    /// Learning rate for fusion gate fit
+    #[arg(long, default_value_t = 5e-2)]
+    lr_gate: f64,
+    /// L2 regularization weight
+    #[arg(long, default_value_t = 1e-3)]
+    l2_reg: f64,
+    /// Duplicated tail exit layer count (`1` or `2`) when `--model` is supplied
+    #[arg(long, default_value_t = 2)]
+    k_layers: usize,
+    /// Native middle loop passes (`>= 1`) when `--model` is supplied
+    #[arg(long, default_value_t = 2)]
+    loop_passes: usize,
+    /// Exit branch (`deterministic` | `reasoning`) for hidden-state extraction
+    #[arg(long, default_value = "deterministic")]
+    branch: String,
+    /// KV cache precision (`f32` | `q8_0` | `tq4`)
+    #[arg(long, default_value = "q8_0")]
+    kv_quant: String,
+    /// Compute device (`auto` | `cpu` | `vk` | `metal`)
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Optional row limit
+    #[arg(long)]
+    limit: Option<usize>,
+}
+
+fn small_chord_sit(a: SmallChordSitCli) -> u8 {
+    use incubator::small::chord_sit::{run_small_chord_sit_cli, ChordSitConfig};
+    use incubator::small::config::FinalBranch;
+    use incubator::small::inkling_dual::KvQuantMode;
+    let run = || -> anyhow::Result<()> {
+        let kv_quant = KvQuantMode::parse(&a.kv_quant)?;
+        let branch = match a.branch.trim().to_ascii_lowercase().as_str() {
+            "deterministic" | "d" | "2" => FinalBranch::Deterministic,
+            "reasoning" | "r" | "1" => FinalBranch::Reasoning,
+            other => anyhow::bail!("--branch must be deterministic or reasoning, got {other:?}"),
+        };
+        let labels: Vec<String> = match a.labels.as_deref() {
+            Some(s) => s
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+            None => Vec::new(),
+        };
+        let cfg = ChordSitConfig {
+            head_name: a.head_name,
+            labels,
+            small_proj_dim: a.small_proj_dim,
+            nano_proj_dim: a.nano_proj_dim,
+            bias_init: a.bias_init,
+            head_epochs: a.head_epochs,
+            gate_epochs: a.gate_epochs,
+            lr_head: a.lr_head,
+            lr_gate: a.lr_gate,
+            l2_reg: a.l2_reg,
+            loop_passes: a.loop_passes,
+            branch,
+        };
+        let summary = run_small_chord_sit_cli(
+            &a.train,
+            &a.out,
+            a.model.as_deref(),
+            a.dual_ckpt.as_deref(),
+            a.nano_bundle.as_deref(),
+            &a.nano_use,
+            a.k_layers,
+            kv_quant,
+            &a.device,
+            a.limit,
+            &cfg,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-chord-sit: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct SmallDecideEvalCli {
+    /// Path to Inkling-2 model directory (`config.json` + `*.safetensors`)
+    #[arg(long, alias = "model-dir")]
+    model: PathBuf,
+    /// Optional saved Dual-Final checkpoint (`dual_final_inkling.safetensors`)
+    #[arg(long)]
+    dual_ckpt: Option<PathBuf>,
+    /// Saved `small-chord-v1` checkpoint (`small_chord.safetensors`)
+    #[arg(long)]
+    chord_ckpt: PathBuf,
+    /// Evaluation decision board JSONL (`{id, state, ask?, label, nano_probs?, is_calm?}`)
+    #[arg(long)]
+    board: PathBuf,
+    /// Optional frozen Nano bundle directory (read-only; used when rows lack `nano_probs`)
+    #[arg(long)]
+    nano_bundle: Option<PathBuf>,
+    /// Frozen Nano head route when scoring live (`noul` | `ns_noul` | `urgency` | `choice`)
+    #[arg(long, default_value = "noul")]
+    nano_use: String,
+    /// Optional text file containing shared long history for the deep evaluation pass
+    #[arg(long)]
+    history_file: Option<PathBuf>,
+    /// Synthetic shared history length in tokens when `--history-file` is omitted (default 65536)
+    #[arg(long, default_value_t = 65_536)]
+    history_tokens: usize,
+    /// Head name inside `--chord-ckpt` to evaluate
+    #[arg(long, default_value = "default")]
+    head_name: String,
+    /// Calm / negative class label for false-alarm-rate (FAR) accounting
+    #[arg(long, default_value = "no")]
+    calm_label: String,
+    /// Duplicated tail exit layer count (`1` or `2`)
+    #[arg(long, default_value_t = 2)]
+    k_layers: usize,
+    /// Native middle loop passes (`>= 1`)
+    #[arg(long, default_value_t = 2)]
+    loop_passes: usize,
+    /// Exit branch (`deterministic` | `reasoning`)
+    #[arg(long, default_value = "deterministic")]
+    branch: String,
+    /// KV cache precision (`f32` | `q8_0` | `tq4`)
+    #[arg(long, default_value = "q8_0")]
+    kv_quant: String,
+    /// Streaming prefix prefill chunk size in tokens
+    #[arg(long, default_value_t = 512)]
+    chunk_size: usize,
+    /// Compute device (`auto` | `cpu` | `vk` | `metal`)
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Optional row limit for smoke runs
+    #[arg(long)]
+    limit: Option<usize>,
+}
+
+fn small_decide_eval(a: SmallDecideEvalCli) -> u8 {
+    use incubator::small::chord_sit::run_small_decide_eval_cli;
+    use incubator::small::config::FinalBranch;
+    use incubator::small::inkling_dual::KvQuantMode;
+    let run = || -> anyhow::Result<()> {
+        let kv_quant = KvQuantMode::parse(&a.kv_quant)?;
+        let branch = match a.branch.trim().to_ascii_lowercase().as_str() {
+            "deterministic" | "d" | "2" => FinalBranch::Deterministic,
+            "reasoning" | "r" | "1" => FinalBranch::Reasoning,
+            other => anyhow::bail!("--branch must be deterministic or reasoning, got {other:?}"),
+        };
+        let rep = run_small_decide_eval_cli(
+            &a.model,
+            a.dual_ckpt.as_deref(),
+            &a.chord_ckpt,
+            &a.board,
+            a.nano_bundle.as_deref(),
+            &a.nano_use,
+            a.history_file.as_deref(),
+            a.history_tokens,
+            a.k_layers,
+            kv_quant,
+            a.chunk_size,
+            &a.device,
+            a.limit,
+            &a.head_name,
+            &a.calm_label,
+            a.loop_passes,
+            branch,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-decide-eval: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct SmallInklingDualSitCli {
+    /// Path to Inkling-2 model directory (`config.json` + `*.safetensors` + optional `tokenizer.json`)
+    #[arg(long)]
+    model_dir: PathBuf,
+    /// Optional form manifest JSON (paired with `--form`)
+    #[arg(long)]
+    forms_json: Option<PathBuf>,
+    /// Optional form name in `--forms-json`
+    #[arg(long)]
+    form: Option<String>,
+    /// Track R JSONL (reasoning traces -> FinalBranch::Reasoning)
+    #[arg(long)]
+    track_r: Option<PathBuf>,
+    /// Track D JSONL (plain direct targets -> FinalBranch::Deterministic, zero penalty)
+    #[arg(long)]
+    track_d: Option<PathBuf>,
+    /// Output directory (`dual_final_inkling.safetensors` + `dual-sit-summary.json`)
+    #[arg(long)]
+    out: PathBuf,
+    /// Number of duplicated tail exit layers (`1` or `2`)
+    #[arg(long, default_value_t = 2)]
+    k_layers: usize,
+    /// Native middle loop passes (`>= 1`, default 3)
+    #[arg(long, default_value_t = 3)]
+    loop_passes: usize,
+    /// Learning rate for FinalBranch::Reasoning
+    #[arg(long, default_value_t = 1e-4)]
+    lr_reasoning: f64,
+    /// Learning rate for FinalBranch::Deterministic
+    #[arg(long, default_value_t = 1e-4)]
+    lr_deterministic: f64,
+    /// AdamW weight decay
+    #[arg(long, default_value_t = 0.01)]
+    wd: f64,
+    /// Microbatches per optimizer step
+    #[arg(long, default_value_t = 4)]
+    grad_accum: usize,
+    /// Global L2 gradient clip norm per branch
+    #[arg(long, default_value_t = 1.0)]
+    max_grad_norm: f64,
+    /// Linear warmup steps per branch
+    #[arg(long, default_value_t = 20)]
+    warmup_steps: u64,
+    /// Total optimizer steps per branch (`0` = 1 pass over dataset)
+    #[arg(long, default_value_t = 0)]
+    total_steps: u64,
+    /// Max sequence length per row
+    #[arg(long, default_value_t = 2048)]
+    max_seq: usize,
+    /// Disable gradient checkpointing on tail blocks
+    #[arg(long)]
+    no_checkpoint: bool,
+    /// Device: `cpu` or `vk`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 28)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 16)]
+    step_gib: u64,
+}
+
+fn small_inkling_dual_sit(a: SmallInklingDualSitCli) -> u8 {
+    use incubator::small::inkling_dual::{run_small_inkling_dual_sit_cli, InklingDualSitConfig};
+    let run = || -> anyhow::Result<()> {
+        if a.track_r.is_none() && a.track_d.is_none() {
+            anyhow::bail!("at least one of --track-r or --track-d is required");
+        }
+        let cfg = InklingDualSitConfig {
+            k_layers: a.k_layers,
+            loop_passes: a.loop_passes,
+            lr_reasoning: a.lr_reasoning,
+            lr_deterministic: a.lr_deterministic,
+            wd: a.wd,
+            grad_accum: a.grad_accum,
+            max_grad_norm: a.max_grad_norm,
+            warmup_steps: a.warmup_steps,
+            total_steps: a.total_steps,
+            max_seq: a.max_seq,
+            checkpoint: !a.no_checkpoint,
+        };
+        let summary = run_small_inkling_dual_sit_cli(
+            &a.model_dir,
+            a.forms_json.as_deref(),
+            a.form.as_deref(),
+            a.track_r.as_deref(),
+            a.track_d.as_deref(),
+            &a.out,
+            &cfg,
+            &a.device,
+            a.persist_gib,
+            a.step_gib,
+        )?;
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("small-inkling-dual-sit: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct SmallInklingTeacherCacheCli {
+    /// Path to same-vocab Inkling-2 teacher directory (`config.json` + safetensors + `tokenizer.json`)
+    #[arg(long)]
+    teacher_dir: PathBuf,
+    /// Audited JSONL corpus (`{prompt, reference_solution|response}` or `{ids, lo}`)
+    #[arg(long)]
+    corpus: PathBuf,
+    /// Output JSONL teacher log-prob cache path (written atomically)
+    #[arg(long)]
+    out: PathBuf,
+    /// Inkling chat effort level (`low` | `medium` | `high` | numeric)
+    #[arg(long, default_value = "medium")]
+    effort: String,
+    /// Max sequence length per row (overlong prompts skipped cleanly)
+    #[arg(long, default_value_t = 2048)]
+    max_seq: usize,
+    /// Optional sparse top-K teacher log-probs per target position (`0` = exact target log-probs only)
+    #[arg(long, default_value_t = 0)]
+    top_k: usize,
+    /// Keep experts in F32 instead of packing block-32 MXFP4
+    #[arg(long)]
+    no_mxfp4: bool,
+    /// Device: `vk` (default) or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 28)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 12)]
+    step_gib: u64,
+}
+
+fn small_inkling_teacher_cache(a: SmallInklingTeacherCacheCli) -> u8 {
+    use incubator::small::inkling_heal::run_small_inkling_teacher_cache_cli;
+    match run_small_inkling_teacher_cache_cli(
+        &a.teacher_dir,
+        &a.corpus,
+        &a.out,
+        &a.effort,
+        a.max_seq,
+        a.top_k,
+        !a.no_mxfp4,
+        &a.device,
+        a.persist_gib,
+        a.step_gib,
+    ) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            eprintln!("small-inkling-teacher-cache: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct SmallInklingHealSitCli {
+    /// Path to adapted Inkling-2 student directory (e.g. `10b_b` REAP-48)
+    #[arg(long)]
+    model_dir: PathBuf,
+    /// Teacher log-prob cache JSONL produced by `small-inkling-teacher-cache`
+    #[arg(long)]
+    teacher_cache: PathBuf,
+    /// Optional held-out evaluation board JSONL
+    #[arg(long)]
+    eval_board: Option<PathBuf>,
+    /// Output directory (`heal_adapter.safetensors` + `heal-summary.json`)
+    #[arg(long)]
+    out: PathBuf,
+    /// Inkling chat effort level for `--eval-board`
+    #[arg(long, default_value = "medium")]
+    effort: String,
+    /// Attention LoRA rank (`16..32` recommended)
+    #[arg(long, default_value_t = 16)]
+    rank: usize,
+    /// Attention LoRA alpha
+    #[arg(long, default_value_t = 32.0)]
+    alpha: f64,
+    /// Comma-separated attention projections (`q,k,v,o`; empty disables LoRA)
+    #[arg(long, default_value = "q,k,v,o")]
+    projs: String,
+    /// Freeze router weights (`d_router`) instead of calibrating them
+    #[arg(long)]
+    no_router: bool,
+    /// Freeze router score-correction bias instead of aux-loss-free balancing
+    #[arg(long)]
+    no_router_bias: bool,
+    /// Unlock native recurrent loop-controller deltas (`msg_query`, `forget`, `gain` across `loop_start..loop_end`)
+    #[arg(long)]
+    train_loop_ctrl: bool,
+    /// Peak AdamW learning rate for native loop-controller deltas
+    #[arg(long, default_value_t = 2e-4)]
+    lr_loop_ctrl: f64,
+    /// Grouped Expert FFN LoRA rank (`0` disables expert LoRA; `8` or `16` recommended for Stage 1b)
+    #[arg(long, default_value_t = 0)]
+    expert_rank: usize,
+    /// Grouped Expert FFN LoRA alpha
+    #[arg(long, default_value_t = 16.0)]
+    expert_alpha: f64,
+    /// Peak AdamW learning rate for grouped Expert FFN LoRA
+    #[arg(long, default_value_t = 1e-4)]
+    lr_expert_lora: f64,
+    /// Peak AdamW learning rate for attention LoRA
+    #[arg(long, default_value_t = 1e-4)]
+    lr_lora: f64,
+    /// Peak AdamW learning rate for router calibration (`d_router`)
+    #[arg(long, default_value_t = 5e-4)]
+    lr_router: f64,
+    /// Aux-loss-free load-balancing update rate for router `score_correction_bias`
+    #[arg(long, default_value_t = 1e-3)]
+    bias_lr: f64,
+    /// AdamW weight decay
+    #[arg(long, default_value_t = 0.01)]
+    wd: f64,
+    /// Next-token cross-entropy loss weight
+    #[arg(long, default_value_t = 0.5)]
+    ce_weight: f64,
+    /// Clamped-at-zero same-vocab teacher OPD weight
+    #[arg(long, default_value_t = 0.5)]
+    opd_weight: f64,
+    /// Sparse top-K teacher forward-KL weight (requires `--top-k > 0` in teacher cache)
+    #[arg(long, default_value_t = 0.0)]
+    kl_weight: f64,
+    /// Max clip on positive same-vocab OPD advantage (`teacher_lp - student_lp`)
+    #[arg(long, default_value_t = 4.0)]
+    opd_adv_clip: f64,
+    /// Microbatches per optimizer step
+    #[arg(long, default_value_t = 4)]
+    grad_accum: usize,
+    /// Global L2 gradient clip norm per parameter group
+    #[arg(long, default_value_t = 1.0)]
+    max_grad_norm: f64,
+    /// Linear warmup steps
+    #[arg(long, default_value_t = 20)]
+    warmup_steps: u64,
+    /// Total optimizer steps (`0` = 1 pass over teacher cache)
+    #[arg(long, default_value_t = 0)]
+    total_steps: u64,
+    /// Max sequence length per row (overlong prompts skipped cleanly)
+    #[arg(long, default_value_t = 2048)]
+    max_seq: usize,
+    /// Evaluate `--eval-board` every N optimizer steps (`0` = start & end only)
+    #[arg(long, default_value_t = 0)]
+    eval_every: u64,
+    /// RNG seed for LoRA A initialization
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Disable per-visit gradient checkpointing
+    #[arg(long)]
+    no_checkpoint: bool,
+    /// Keep experts in F32 instead of packing block-32 MXFP4
+    #[arg(long)]
+    no_mxfp4: bool,
+    /// Device: `vk` (default) or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Persistent device arena budget in GiB
+    #[arg(long, default_value_t = 24)]
+    persist_gib: u64,
+    /// Step device arena budget in GiB
+    #[arg(long, default_value_t = 16)]
+    step_gib: u64,
+}
+
+fn small_inkling_heal_sit(a: SmallInklingHealSitCli) -> u8 {
+    use incubator::small::inkling_heal::{run_small_inkling_heal_sit_cli, InklingHealConfig};
+    let projs: Vec<String> = a
+        .projs
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let cfg = InklingHealConfig {
+        rank: a.rank,
+        alpha: a.alpha,
+        projs,
+        train_router: !a.no_router,
+        train_router_bias: !a.no_router_bias,
+        train_loop_ctrl: a.train_loop_ctrl,
+        lr_loop_ctrl: a.lr_loop_ctrl,
+        expert_rank: a.expert_rank,
+        expert_alpha: a.expert_alpha,
+        lr_expert_lora: a.lr_expert_lora,
+        lr_lora: a.lr_lora,
+        lr_router: a.lr_router,
+        bias_lr: a.bias_lr,
+        wd: a.wd,
+        ce_weight: a.ce_weight,
+        opd_weight: a.opd_weight,
+        kl_weight: a.kl_weight,
+        opd_adv_clip: a.opd_adv_clip,
+        grad_accum: a.grad_accum,
+        max_grad_norm: a.max_grad_norm,
+        warmup_steps: a.warmup_steps,
+        total_steps: a.total_steps,
+        max_seq: a.max_seq,
+        checkpoint: !a.no_checkpoint,
+        eval_every: a.eval_every,
+        seed: a.seed,
+    };
+    match run_small_inkling_heal_sit_cli(
+        &a.model_dir,
+        &a.teacher_cache,
+        a.eval_board.as_deref(),
+        &a.out,
+        &a.effort,
+        !a.no_mxfp4,
+        &cfg,
+        &a.device,
+        a.persist_gib,
+        a.step_gib,
+    ) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            eprintln!("small-inkling-heal-sit: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct SmallInklingMergeHealCli {
+    /// Source adapted Inkling-2 checkpoint directory
+    #[arg(long)]
+    src_dir: PathBuf,
+    /// Trained `heal_adapter.safetensors` produced by `small-inkling-heal-sit`
+    #[arg(long)]
+    adapter: PathBuf,
+    /// Fresh output directory for the healed standalone Inkling-2 checkpoint (must differ from `--src-dir`)
+    #[arg(long)]
+    out: PathBuf,
+    /// Storage dtype for merged attention projections: `f32` (default, restored F32 on load) or `bf16`
+    #[arg(long, default_value = "f32")]
+    attn_dtype: String,
+}
+
+fn small_inkling_merge_heal(a: SmallInklingMergeHealCli) -> u8 {
+    use incubator::small::inkling_heal::run_small_inkling_merge_heal_cli;
+    match run_small_inkling_merge_heal_cli(&a.src_dir, &a.adapter, &a.out, &a.attn_dtype) {
+        Ok(rep) => {
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            eprintln!("small-inkling-merge-heal: FAILED: {e}");
+            1
+        }
+    }
+}
+
 #[derive(clap::Args)]
 struct RecutParityCli {
     /// Path to ragged Inkling-2 GGUF (e.g. small2-recut-t2d-xxs2s-f14.gguf)
@@ -1644,6 +3393,174 @@ fn serve_nano(a: ServeNanoCli) -> u8 {
 }
 
 #[derive(Args)]
+struct ServeSmallCli {
+    /// Directory containing declarative Harmony JSON charts (decide-switch.json, waking.graph.json, loop_dance.graph.json, ...)
+    #[arg(long, alias = "graphs")]
+    graph_pack: PathBuf,
+    /// Served model identifier reported by GET /health and POST /v1/chat/completions
+    #[arg(long, default_value = "small-harmony-v1")]
+    model: String,
+    /// Served form label reported by GET /health (`small` | `chord`)
+    #[arg(long, default_value = "chord")]
+    form: String,
+    /// Bind host address
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Bind TCP port
+    #[arg(long, default_value_t = 8096)]
+    port: u16,
+    /// Compute device backend (`auto` | `vk` | `metal` | `cpu`)
+    #[arg(long, default_value = "auto")]
+    device: String,
+    /// Explicit Vulkan physical device index (optional; overrides INCUBATOR_VK_DEVICE)
+    #[arg(long)]
+    vk_device: Option<usize>,
+    /// Optional embedded Nano safetensors bundle directory (mounts live `EmbeddedNanoBackend` when supplied)
+    #[arg(long)]
+    nano_bundle: Option<PathBuf>,
+    /// Optional Small generative model directory (`config.json` + `*.safetensors` + `tokenizer.json`)
+    #[arg(long)]
+    small_model: Option<PathBuf>,
+    /// Optional saved Dual-Final checkpoint (`dual_final_inkling.safetensors`) paired with `--small-model`
+    #[arg(long)]
+    dual_ckpt: Option<PathBuf>,
+    /// Optional saved Stage-3 `small-chord-v1` safetensors checkpoint (`SmallChord` gate + deep-decision heads)
+    #[arg(long)]
+    chord_ckpt: Option<PathBuf>,
+    /// Small model architecture (`auto` | `inkling2`; auto-detects from `config.json`)
+    #[arg(long, default_value = "auto")]
+    arch: String,
+    /// Number of duplicated tail exit layers (`1` or `2`) for `--small-model`
+    #[arg(long, default_value_t = 2)]
+    k_layers: usize,
+    /// KV cache precision for `--small-model` (`f32` | `q8_0` | `tq4`)
+    #[arg(long, default_value = "q8_0")]
+    kv_quant: String,
+    /// Default max generated tokens when omitted in `/v1/chat/completions`
+    #[arg(long, default_value_t = 512)]
+    default_max_tokens: usize,
+    /// Skip loading the optional DeBERTa NLI encoder (`ns_enc`) inside the embedded Nano bundle
+    #[arg(long)]
+    no_ns_organ: bool,
+    /// Pre-serve loop pass count (`1..=6`) for looped embedded Nano bundles
+    #[arg(long)]
+    loop_passes: Option<usize>,
+    /// Maximum accepted HTTP request body size in bytes
+    #[arg(long, default_value_t = 1_048_576)]
+    max_body_bytes: usize,
+    /// Maximum bounded inference queue depth before returning HTTP 503
+    #[arg(long, default_value_t = 64)]
+    max_queue: usize,
+    /// Per-request socket and inference timeout in milliseconds
+    #[arg(long, default_value_t = 30_000)]
+    timeout_ms: u64,
+}
+
+fn serve_small(a: ServeSmallCli) -> u8 {
+    use std::sync::Arc;
+    use incubator::nano::infer::engine::EngineOptions;
+    use incubator::nano::infer::serve::{DeviceChoice, ServeConfig};
+    use incubator::small::chord::{ChordGateConfig, SmallChord};
+    use incubator::small::graph::ChartPack;
+    use incubator::small::inkling_dual::KvQuantMode;
+    use incubator::small::inkling_eval::{
+        build_inkling_generator_for_serve, ensure_kv_decode_device, StandaloneInklingBackend,
+    };
+    use incubator::small::nano_bridge::{run_serve_small_with_nano_and_gen, SmallGenerator};
+    use incubator::small::serve::{run_serve_small, PackOnlySmallBackend};
+
+    let run = || -> anyhow::Result<()> {
+        let device = DeviceChoice::parse(&a.device)?;
+        if a.form != "small" && a.form != "chord" {
+            anyhow::bail!("serve-small: --form must be 'small' or 'chord', got {:?}", a.form);
+        }
+        if a.dual_ckpt.is_some() && a.small_model.is_none() {
+            anyhow::bail!("serve-small: --dual-ckpt requires --small-model");
+        }
+        let kv_quant = KvQuantMode::parse(&a.kv_quant)?;
+        let pack = ChartPack::load_dir(&a.graph_pack)?;
+        let chord = match &a.chord_ckpt {
+            Some(p) => SmallChord::load_safetensors(p)?,
+            None => SmallChord::zero_init(ChordGateConfig::default(), 16, &[])?,
+        };
+        let mut cfg = ServeConfig {
+            host: a.host,
+            port: a.port,
+            device_label: a.device,
+            max_body_bytes: a.max_body_bytes,
+            max_queue: a.max_queue,
+            timeout_ms: a.timeout_ms,
+        };
+
+        let small_gen = match &a.small_model {
+            Some(mdir) => {
+                if !mdir.is_dir() {
+                    anyhow::bail!(
+                        "serve-small: --small-model {} is not an existing directory",
+                        mdir.display()
+                    );
+                }
+                Some(build_inkling_generator_for_serve(
+                    mdir,
+                    &a.arch,
+                    a.dual_ckpt.as_deref(),
+                    a.k_layers,
+                    kv_quant,
+                    a.default_max_tokens,
+                )?)
+            }
+            None => None,
+        };
+
+        if let Some(nano_dir) = &a.nano_bundle {
+            if !nano_dir.is_dir() {
+                anyhow::bail!(
+                    "serve-small: --nano-bundle {} is not an existing directory",
+                    nano_dir.display()
+                );
+            }
+            let mut opts = EngineOptions::default();
+            opts.load_ns_organ = !a.no_ns_organ;
+            opts.loop_passes = a.loop_passes;
+            let gen_trait = small_gen.map(|g| g as Arc<dyn SmallGenerator>);
+            return run_serve_small_with_nano_and_gen(
+                pack,
+                chord,
+                nano_dir,
+                device,
+                a.vk_device,
+                opts,
+                Some(a.model),
+                a.form,
+                gen_trait,
+                cfg,
+            );
+        }
+
+        if let Some(gen) = small_gen {
+            let dev = ensure_kv_decode_device("serve-small", &cfg.device_label)?;
+            let form = if a.form == "chord" { "small".to_string() } else { a.form };
+            cfg.device_label = dev.to_string();
+            let backend = Arc::new(
+                StandaloneInklingBackend::new(a.model, form, dev, gen)
+                    .with_decide_heads(chord.decide_heads.clone()),
+            );
+            return run_serve_small(pack, chord, backend, cfg);
+        }
+
+        let backend = Arc::new(PackOnlySmallBackend::new(a.model, a.form, false));
+        run_serve_small(pack, chord, backend, cfg)
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("serve-small: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(Args)]
 struct NanoLoopSitCli {
     /// Task head family: `route-attr` | `binary` | `ladder`
     #[arg(long, default_value = "route-attr")]
@@ -1919,6 +3836,178 @@ fn nano_loop_sit(a: NanoLoopSitCli) -> u8 {
     }
 }
 
+#[derive(Args)]
+struct ContractCheckCli {
+    /// Path to `sit.lock` JSON file
+    #[arg(long)]
+    sit_lock: PathBuf,
+    /// Optional path to `episode.jsonl` (or JSON array) of EpisodeRecord entries
+    #[arg(long)]
+    episodes: Option<PathBuf>,
+    /// Optional path to `verdict.jsonl` (or JSON array) of OutcomeVerdict entries
+    #[arg(long)]
+    verdicts: Option<PathBuf>,
+    /// Optional path to retrieval snippets (JSON array of strings, JSONL of strings/{"text":...}, or plain lines)
+    #[arg(long)]
+    retrieval: Option<PathBuf>,
+    /// Optional path to previous `sit.lock` JSON file to enforce resume immutability
+    #[arg(long)]
+    resume_from: Option<PathBuf>,
+}
+
+fn read_json_or_jsonl<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<Vec<T>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        return serde_json::from_str(trimmed).map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let item: T = serde_json::from_str(s)
+            .map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn read_retrieval_texts(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let vals: Vec<serde_json::Value> =
+            serde_json::from_str(trimmed).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(vals
+            .into_iter()
+            .map(|v| match v {
+                serde_json::Value::String(s) => s,
+                serde_json::Value::Object(ref m) => m
+                    .get("text")
+                    .and_then(|t| t.as_str().map(|s| s.to_string()))
+                    .unwrap_or_else(|| v.to_string()),
+                other => other.to_string(),
+            })
+            .collect());
+    }
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+            match v {
+                serde_json::Value::String(t) => out.push(t),
+                serde_json::Value::Object(mut m) => {
+                    if let Some(t) = m.remove("text").and_then(|x| x.as_str().map(|s| s.to_string())) {
+                        out.push(t);
+                    } else {
+                        out.push(s.to_string());
+                    }
+                }
+                _ => out.push(s.to_string()),
+            }
+        } else {
+            out.push(s.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn contract_check(a: ContractCheckCli) -> u8 {
+    use incubator::contract::{
+        gate_admission, gate_resume_match, CapabilityMassReport, ContractCheckReport,
+        EpisodeRecord, OutcomeVerdict, SitLock,
+    };
+
+    let run = || -> Result<ContractCheckReport, String> {
+        let sit_raw = std::fs::read_to_string(&a.sit_lock)
+            .map_err(|e| format!("{}: {e}", a.sit_lock.display()))?;
+        let sit: SitLock = serde_json::from_str(&sit_raw)
+            .map_err(|e| format!("{}: {e}", a.sit_lock.display()))?;
+
+        let episodes: Vec<EpisodeRecord> = match &a.episodes {
+            Some(p) => read_json_or_jsonl(p)?,
+            None => Vec::new(),
+        };
+        let verdicts: Vec<OutcomeVerdict> = match &a.verdicts {
+            Some(p) => read_json_or_jsonl(p)?,
+            None => Vec::new(),
+        };
+        let retrieval: Vec<String> = match &a.retrieval {
+            Some(p) => read_retrieval_texts(p)?,
+            None => Vec::new(),
+        };
+
+        let admission_violations = match gate_admission(&sit, &episodes, &verdicts, &retrieval) {
+            Ok(()) => Vec::new(),
+            Err(v) => v,
+        };
+
+        let resume_violations = match &a.resume_from {
+            Some(prev_path) => {
+                let prev_raw = std::fs::read_to_string(prev_path)
+                    .map_err(|e| format!("{}: {e}", prev_path.display()))?;
+                let prev: SitLock = serde_json::from_str(&prev_raw)
+                    .map_err(|e| format!("{}: {e}", prev_path.display()))?;
+                match gate_resume_match(&prev, &sit) {
+                    Ok(()) => Vec::new(),
+                    Err(v) => v,
+                }
+            }
+            None => Vec::new(),
+        };
+
+        let mass_report = if !verdicts.is_empty() {
+            Some(CapabilityMassReport::compute(&episodes, &verdicts))
+        } else {
+            None
+        };
+
+        let ok = admission_violations.is_empty() && resume_violations.is_empty();
+        Ok(ContractCheckReport {
+            ok,
+            sit_id: sit.sit_id,
+            release: sit.release,
+            admission_violations,
+            resume_violations,
+            mass_report,
+        })
+    };
+
+    match run() {
+        Ok(report) => match serde_json::to_string_pretty(&report) {
+            Ok(json) => {
+                println!("{json}");
+                if report.ok { 0 } else { 1 }
+            }
+            Err(e) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": false, "verb": "contract-check", "error": format!("serialize report: {e}")})
+                );
+                1
+            }
+        },
+        Err(e) => {
+            println!(
+                "{}",
+                serde_json::json!({"ok": false, "verb": "contract-check", "error": e})
+            );
+            1
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.verb {
@@ -1926,11 +4015,25 @@ fn main() -> ExitCode {
         Verb::NanoSit(a) => nano_sit(a),
         Verb::NanoLoopSit(a) => nano_loop_sit(a),
         Verb::ServeNano(a) => serve_nano(a),
+        Verb::ServeSmall(a) => serve_small(a),
         Verb::NanoAttrSit(a) => nano_attr_sit(a),
         Verb::NanoFeats(a) => nano_feats(a),
         Verb::GptOssCache(a) => gpt_oss_cache(a),
         Verb::GptOssScoreTeacher(a) => gpt_oss_score_teacher(a),
         Verb::GptOssLoopSit(a) => gpt_oss_loop_sit(a),
+        Verb::SmallRung0Eval(a) => small_rung0_eval(a),
+        Verb::SmallRung0Sit(a) => small_rung0_sit(a),
+        Verb::SmallDualSit(a) => small_dual_sit(a),
+        Verb::SmallInklingEval(a) => small_inkling_eval(a),
+        Verb::SmallInklingEvalGen(a) => small_inkling_eval_gen(a),
+        Verb::SmallInklingBenchSwitch(a) => small_inkling_bench_switch(a),
+        Verb::SmallChordSit(a) => small_chord_sit(a),
+        Verb::SmallDecideEval(a) => small_decide_eval(a),
+        Verb::SmallInklingDualSit(a) => small_inkling_dual_sit(a),
+        Verb::SmallInklingAdapt(a) => small_inkling_adapt(a),
+        Verb::SmallInklingTeacherCache(a) => small_inkling_teacher_cache(a),
+        Verb::SmallInklingHealSit(a) => small_inkling_heal_sit(a),
+        Verb::SmallInklingMergeHeal(a) => small_inkling_merge_heal(a),
         Verb::MoeRecutParity(a) => recut_parity(a),
         Verb::MoeRecutCache(a) => recut_cache(a),
         Verb::MoeRecutTokenize(a) => recut_tokenize(a),
@@ -1939,6 +4042,7 @@ fn main() -> ExitCode {
         Verb::MoeRecutEval(a) => recut_eval(a),
         Verb::RecutBake(a) => recut_bake(a),
         Verb::RecutPackBf16(a) => recut_pack_bf16(a),
+        Verb::ContractCheck(a) => contract_check(a),
     };
     ExitCode::from(code)
 }

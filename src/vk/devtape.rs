@@ -147,6 +147,7 @@ pub mod mode {
     pub const SCATTER_ADD: u32 = 12;
     pub const SUMNORM: u32 = 13;
     pub const SUMNORM_BACK: u32 = 14;
+    pub const SOFTMAX_SINK_BACK: u32 = 15;
     pub const SOFTCAP: u32 = 13;
     pub const SOFTCAP_BACK: u32 = 14;
     pub const CLAMP_SWIGLU: u32 = 15;
@@ -1623,6 +1624,19 @@ impl VkDevice {
         Ok(self.step.read_bytes(b, n * 4).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
     }
 
+    /// Shared host-to-device write tail for `upload` and `upload_f32` (clears owed zero, settles, writes, reshadows).
+    fn write_f32_bytes(&mut self, t: &Tensor, bytes: &[u8]) -> Result<()> {
+        self.owed.remove(&t.id);
+        self.settle()?;
+        let (b, life) = self.bufs.get(&t.id).ok_or_else(|| err(format!("no device buffer {}", t.id)))?;
+        let b = b.clone();
+        match life {
+            Life::Step => self.step.write_bytes(&b, bytes),
+            Life::Persistent => self.land_persistent(&t.id.to_string(), &b, bytes, t.numel())?,
+        }
+        self.reshadow(t)
+    }
+
     /// Raw words into a buffer (a claim's bits, a tie record): no rounding through f32.
     pub fn upload_words(&mut self, t: &Tensor, w: &[u32]) -> Result<()> {
         // a partial write over an owed zero: the zero is recorded, then the settle runs it, then the host writes
@@ -1991,16 +2005,23 @@ impl Device for VkDevice {
             return Err(err(format!("upload of {} values into {}", data.len(), t.numel())));
         }
         let bytes: Vec<u8> = data.iter().flat_map(|v| (*v as f32).to_le_bytes()).collect();
-        // a recorded dispatch may read or write this buffer: they run first, then the host writes (the whole of it: no zero owed)
-        self.owed.remove(&t.id);
-        self.settle()?;
-        let (b, life) = self.bufs.get(&t.id).ok_or_else(|| err(format!("no device buffer {}", t.id)))?;
-        let b = b.clone();
-        match life {
-            Life::Step => self.step.write_bytes(&b, &bytes),
-            Life::Persistent => self.land_persistent(&t.id.to_string(), &b, &bytes, t.numel())?,
+        self.write_f32_bytes(t, &bytes)
+    }
+
+    fn upload_f32(&mut self, t: &Tensor, data: &[f32]) -> Result<()> {
+        if t.dtype != DType::F32 {
+            return Err(err(format!("upload_f32: buffer {} is {:?}, not F32", t.id, t.dtype)));
         }
-        self.reshadow(t)
+        if data.len() != t.numel() {
+            return Err(err(format!("upload_f32 of {} values into {}", data.len(), t.numel())));
+        }
+        #[cfg(target_endian = "little")]
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
+        #[cfg(not(target_endian = "little"))]
+        let bytes_owned: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        #[cfg(not(target_endian = "little"))]
+        let bytes: &[u8] = &bytes_owned;
+        self.write_f32_bytes(t, bytes)
     }
 
     fn upload_bytes(&mut self, t: &Tensor, data: &[u8]) -> Result<()> {
@@ -2204,6 +2225,10 @@ impl Device for VkDevice {
                 let outer = x.numel() / (t * d);
                 self.nano(Some(&bx), None, None, &bo, nano_push(9, outer, d, 0, t, 0.0), groups(n))
             }
+            Op::ConvShort => {
+                let (t, c, k) = (xs[0], xs[1], ins[1].shape[1]);
+                self.nano(Some(&bx), b1.as_ref(), None, &bo, nano_push(11, t, c, 0, k, 0.0), groups(n))
+            }
             Op::Attention { scale } => {
                 let (h, t, d) = (xs[0], xs[1], xs[2]);
                 self.attn_tile_fits(op, d)?;
@@ -2366,10 +2391,22 @@ impl Device for VkDevice {
                     let (rows, d) = (n / last(xs), last(xs));
                     self.run4(Shader::Rows, Some(&bx), None, Some(&bg), &tmp, P { mode: mode::L2CLIP_BACK, n: rows as u32, a: d as u32, s: *thr as f32, t: *eps as f32, ..P::default() }, [rows as u32, 1, 1])
                 }
-                Op::SoftmaxSink if i == 0 => {
-                    let (rows, d) = (n / last(xs), last(xs));
-                    let (has_sink, rph) = if ins.len() == 2 { (1u32, (rows / ins[1].shape[0]) as u32) } else { (0u32, 1u32) };
-                    self.run4(Shader::Rows, Some(&bx), b1.as_ref(), Some(&bg), &tmp, P { mode: mode::SOFTMAX_BACK, n: rows as u32, a: d as u32, b: rph, c: has_sink, ..P::default() }, [rows as u32, 1, 1])
+                Op::SoftmaxSink => {
+                    let (rows, d) = (x.numel() / last(xs), last(xs));
+                    if i == 0 {
+                        let (has_sink, rph) = if ins.len() == 2 { (1u32, (rows / ins[1].shape[0]) as u32) } else { (0u32, 1u32) };
+                        self.run4(Shader::Rows, Some(&bx), b1.as_ref(), Some(&bg), &tmp, P { mode: mode::SOFTMAX_BACK, n: rows as u32, a: d as u32, b: rph, c: has_sink, ..P::default() }, [rows as u32, 1, 1])
+                    } else if i == 1 && ins.len() == 2 {
+                        let n_sinks = ins[1].shape[0];
+                        if n_sinks == 0 || !rows.is_multiple_of(n_sinks) {
+                            Err(err(format!("softmax_sink: rows ({rows}) not divisible by n_sinks ({n_sinks})")))
+                        } else {
+                            let rph = (rows / n_sinks) as u32;
+                            self.run4(Shader::Rows, Some(&bx), b1.as_ref(), Some(&bg), &tmp, P { mode: mode::SOFTMAX_SINK_BACK, n: n_sinks as u32, a: d as u32, b: rph, ..P::default() }, [n_sinks as u32, 1, 1])
+                        }
+                    } else {
+                        Err(Self::refuse(op))
+                    }
                 }
                 Op::ClampSwiGlu { gate_max, up_lim, alpha } => {
                     let md = if i == 0 { mode::CLAMP_SWIGLU_DG } else { mode::CLAMP_SWIGLU_DU };
@@ -2415,7 +2452,7 @@ impl Device for VkDevice {
                     r
                 }
                 Op::GetRows { ids } => {
-                    let w = self.temp_params(ids)?;
+                    let w = self.temp_params(&scatter_words(ids, xs[0])?)?;
                     let r = self.run4(Shader::Rows, None, Some(&w), Some(&bg), &tmp, P { mode: mode::GET_ROWS_BACK, n: ids.len() as u32, a: xs[1] as u32, b: xs[0] as u32, ..P::default() }, groups(n));
                     self.drop_temp(w)?;
                     r
@@ -2436,6 +2473,14 @@ impl Device for VkDevice {
                     let (t, d) = (xs[xs.len() - 2], last(xs));
                     let outer = x.numel() / (t * d);
                     self.nano(None, None, Some(&bg), &tmp, nano_push(10, outer, d, 0, t, 0.0), groups(n))
+                }
+                Op::ConvShort => {
+                    let (t, c, k) = (xs[0], xs[1], ins[1].shape[1]);
+                    if i == 0 {
+                        self.nano(None, b1.as_ref(), Some(&bg), &tmp, nano_push(12, t, c, 0, k, 0.0), groups(n))
+                    } else {
+                        self.nano(Some(&bx), None, Some(&bg), &tmp, nano_push(13, t, c, 0, k, 0.0), groups(n))
+                    }
                 }
                 _ => Err(Self::refuse(op)),
             };

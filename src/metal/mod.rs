@@ -868,6 +868,19 @@ impl Device for MetalDevice {
         Ok(())
     }
 
+    fn upload_f32(&mut self, t: &Tensor, data: &[f32]) -> Result<()> {
+        let buf = self.bufs.get_mut(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
+        if buf.dtype != DType::F32 {
+            return Err(err(format!("upload_f32 requires F32 buffer, got {:?}", buf.dtype)));
+        }
+        let dst = buf.as_f32_mut();
+        if data.len() != dst.len() {
+            return Err(err(format!("upload_f32 of {} values into {}", data.len(), dst.len())));
+        }
+        dst.copy_from_slice(data);
+        Ok(())
+    }
+
     fn upload_bytes(&mut self, t: &Tensor, data: &[u8]) -> Result<()> {
         let buf = self.bufs.get_mut(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
         if buf.dtype != DType::U8 {

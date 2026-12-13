@@ -16,6 +16,9 @@
 //   mode 8  concat' (b)     g's last d2 columns
 //   mode 9  mean_rows       mean over t of x [outer, t, d]                                 one thread per (outer, d)
 //   mode 10 mean_rows'      g [outer, d] / t to every row
+//   mode 11 conv_short      causal depthwise short conv x [rows, d] * b [d, t]             one thread per (pos, c)
+//   mode 12 conv_short' (x) dx [rows, d] from g [rows, d] and b [d, t]                     one thread per (pos, c)
+//   mode 13 conv_short' (w) dw [d, t] from x [rows, d] and g [rows, d]                     one thread per (c, tap)
 // Every output is a gather (no atomics). erf is Numerical Recipes' erfc (fractional error under 1.2e-7) in f32; the CPU
 // reference reads erf in f64, so a device read of gelu sits within a few f32 ulps of it.
 
@@ -113,7 +116,40 @@ void main() {
         o[i] = s / float(p.t);
         return;
     }
-    if (i >= p.rows * p.t * p.d) return;
-    const uint r = i / (p.t * p.d), j = i % p.d;
-    o[i] = g[r * p.d + j] / float(p.t);
+    if (p.mode == 10u) {
+        if (i >= p.rows * p.t * p.d) return;
+        const uint r = i / (p.t * p.d), j = i % p.d;
+        o[i] = g[r * p.d + j] / float(p.t);
+        return;
+    }
+    if (p.mode == 11u) {
+        if (i >= p.rows * p.d) return;
+        const uint ti = i / p.d, ci = i % p.d;
+        float acc = 0.0;
+        for (uint ki = 0u; ki < p.t; ++ki) {
+            int src = int(ti) + int(ki) - int(p.t - 1u);
+            if (src >= 0) acc += x[uint(src) * p.d + ci] * b[ci * p.t + ki];
+        }
+        o[i] = acc;
+        return;
+    }
+    if (p.mode == 12u) {
+        if (i >= p.rows * p.d) return;
+        const uint ti = i / p.d, ci = i % p.d;
+        float acc = 0.0;
+        for (uint ki = 0u; ki < p.t; ++ki) {
+            uint dst = ti + (p.t - 1u) - ki;
+            if (dst < p.rows) acc += g[dst * p.d + ci] * b[ci * p.t + ki];
+        }
+        o[i] = acc;
+        return;
+    }
+    if (i >= p.d * p.t) return;
+    const uint ci = i / p.t, ki = i % p.t;
+    float acc = 0.0;
+    for (uint ti = 0u; ti < p.rows; ++ti) {
+        int src = int(ti) + int(ki) - int(p.t - 1u);
+        if (src >= 0) acc += g[ti * p.d + ci] * x[uint(src) * p.d + ci];
+    }
+    o[i] = acc;
 }

@@ -140,6 +140,30 @@ impl<R: Real> Device for CpuDevice<R> {
         Ok(())
     }
 
+    fn upload_f32(&mut self, t: &Tensor, data: &[f32]) -> Result<()> {
+        let buf = self
+            .bufs
+            .get_mut(&t.id)
+            .ok_or_else(|| CoreError::Device(format!("no buffer {}", t.id)))?;
+        if buf.dtype != DType::F32 {
+            return Err(CoreError::Device(format!(
+                "upload_f32 requires F32 buffer, got {:?}",
+                buf.dtype
+            )));
+        }
+        if data.len() != buf.data.len() {
+            return Err(CoreError::Device(format!(
+                "upload_f32 of {} values into {}",
+                data.len(),
+                buf.data.len()
+            )));
+        }
+        for (d, &v) in buf.data.iter_mut().zip(data) {
+            *d = R::from_f64(v as f64).round_to(DType::F32);
+        }
+        Ok(())
+    }
+
     fn upload_bytes(&mut self, t: &Tensor, data: &[u8]) -> Result<()> {
         let buf = self
             .bufs

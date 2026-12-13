@@ -431,16 +431,48 @@ fn attn_res<R: Real>(blocks: &[Vec<R>], partial: &[R], t: usize, h: usize, queri
 }
 
 impl Body {
-    /// Every visit of its walk, in order.
-    pub fn visits(&self) -> Vec<Visit> {
+    /// Every visit of its walk for an explicit `loop_passes >= 1`, in order.
+    pub fn visits_for_passes(&self, loop_passes: usize) -> Vec<Visit> {
         let c = &self.cfg;
         let (s, e) = (c.loop_layer_index_start, c.loop_layer_index_end);
         let mut v: Vec<Visit> = (0..s).map(|layer| Visit { layer, pass: 0 }).collect();
-        for pass in 1..=c.loop_num_passes {
+        for pass in 1..=loop_passes.max(1) {
             v.extend((s..e).map(|layer| Visit { layer, pass }));
         }
         v.extend((e..c.num_hidden_layers).map(|layer| Visit { layer, pass: 0 }));
         v
+    }
+
+    /// Every visit of its walk, in order.
+    pub fn visits(&self) -> Vec<Visit> {
+        self.visits_for_passes(self.cfg.loop_num_passes)
+    }
+
+    /// Walk frozen prefix visits strictly before `stop_layer` (which must be `>= loop_layer_index_end`),
+    /// returning `(h [T, H], blocks: Vec<[T, H]>)` right at the entrance of `stop_layer`.
+    pub fn walk_prefix_to<R: Real>(
+        &self,
+        ids: &[u32],
+        stop_layer: usize,
+        loop_passes: usize,
+    ) -> Result<(Vec<R>, Vec<Vec<R>>), BodyError> {
+        if stop_layer < self.cfg.loop_layer_index_end || stop_layer > self.cfg.num_hidden_layers {
+            return Err(BodyError::Walk(format!(
+                "stop_layer ({stop_layer}) must be in {}..={}",
+                self.cfg.loop_layer_index_end, self.cfg.num_hidden_layers
+            )));
+        }
+        let t = ids.len();
+        let n = Counter::default();
+        let mut s = self.start::<R>(ids)?;
+        for v in self.visits_for_passes(loop_passes) {
+            if v.layer >= stop_layer {
+                break;
+            }
+            self.step(&mut s, v, t, None, &n);
+        }
+        n.take_fault()?;
+        Ok((s.h, s.blocks))
     }
 
     /// Its message gate (the Python reference): `(1 - tanh(forget)) * h + tanh(gain) * msg`. The walk at `R`
