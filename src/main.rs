@@ -102,6 +102,11 @@ enum Verb {
     RecutPackBf16(RecutPackBf16Cli),
     /// Run mechanical `appropriate_use` contract gates (admission, witness screening, resume immutability, mass skew)
     ContractCheck(ContractCheckCli),
+    /// Clean-room SoloSpec block-diffusion draft LoRA sit & export (all 7 attention projections, TV+CE / EL+CE)
+    #[command(alias = "small-inkling-solospec-sit")]
+    SolospecSit(SolospecSitCli),
+    /// SVD rank compression (`r_train -> r_deploy`) and PEFT <-> Annul GGUF conversion for SoloSpec draft LoRAs
+    SolospecCompress(SolospecCompressCli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -4008,6 +4013,381 @@ fn contract_check(a: ContractCheckCli) -> u8 {
     }
 }
 
+#[derive(clap::Args)]
+struct SolospecSitCli {
+    /// Run a self-contained synthetic looped Inkling-2 smoke sit (no external weights needed)
+    #[arg(long)]
+    synthetic_smoke: bool,
+    /// Model directory holding proven safetensors + config.json (required unless --synthetic-smoke)
+    #[arg(long)]
+    model_dir: Option<PathBuf>,
+    /// Weight manifest JSON (required with --model-dir)
+    #[arg(long)]
+    forms_json: Option<PathBuf>,
+    /// Manifest form name (required with --model-dir)
+    #[arg(long)]
+    form: Option<String>,
+    /// Comma-separated token IDs for training sequence (used with --model-dir)
+    #[arg(long)]
+    token_ids: Option<String>,
+    /// Target attention projections (`solospec`, `attn`, or comma list of `q,k,v,o,r,gate,sink`)
+    #[arg(long, default_value = "solospec")]
+    targets: String,
+    /// Optional layer filter (e.g. `6-17`, empty = all layers)
+    #[arg(long, default_value = "")]
+    layers: String,
+    /// Training LoRA rank `r_train`
+    #[arg(long, default_value_t = 16)]
+    rank: usize,
+    /// Optional deployment rank `r_deploy <= r_train` via exact QR-SVD compression
+    #[arg(long)]
+    deploy_rank: Option<usize>,
+    /// LoRA alpha
+    #[arg(long, default_value_t = 32)]
+    alpha: u32,
+    /// Speculative draft block size `B`
+    #[arg(long, default_value_t = 8)]
+    block_size: usize,
+    /// Loss objective: `tv-ce` or `el-ce`
+    #[arg(long, default_value = "tv-ce")]
+    loss: String,
+    /// TV / EL loss weight (default 2.7)
+    #[arg(long, default_value_t = incubator::loss::DEFAULT_LAMBDA_TV)]
+    lambda_tv: f64,
+    /// Cross-entropy loss weight (default 0.3)
+    #[arg(long, default_value_t = incubator::loss::DEFAULT_LAMBDA_CE)]
+    lambda_ce: f64,
+    /// Positional discount `gamma` (0.0 or 0.043)
+    #[arg(long, default_value_t = 0.0)]
+    gamma: f64,
+    /// Negative-distance relative bias mode inside bidirectional draft block: `zero` or `abs-dist`
+    #[arg(long, default_value = "zero")]
+    rel_bias_neg: String,
+    /// Optional block-shared Top-Ke MoE expert pool cap
+    #[arg(long)]
+    moe_top_ke: Option<usize>,
+    /// Early-position MoE expert reserve `delta_e`
+    #[arg(long, default_value_t = incubator::inkling2::solospec::DEFAULT_MOE_EARLY_RESERVE)]
+    moe_early_reserve: usize,
+    /// MoE damped renormalization factor `eta` in `[0, 1]`
+    #[arg(long, default_value_t = incubator::inkling2::solospec::DEFAULT_MOE_RENORM_ETA)]
+    moe_renorm_eta: f64,
+    /// Verifier top-K prediction carry size (0 disables carry)
+    #[arg(long, default_value_t = 16)]
+    carry_top_k: usize,
+    /// Mask token id used for unfilled draft tail slots
+    #[arg(long, default_value_t = 0)]
+    mask_token_id: u32,
+    /// Number of AdamW optimization steps
+    #[arg(long, default_value_t = 5)]
+    steps: usize,
+    /// Learning rate
+    #[arg(long, default_value_t = 1e-3)]
+    lr: f64,
+    /// Deterministic RNG seed
+    #[arg(long, default_value_t = 20261214)]
+    seed: u64,
+    /// PEFT naming convention: `tml` or `hf`
+    #[arg(long, default_value = "tml")]
+    peft_naming: String,
+    /// Output PEFT directory (writes adapter_model.safetensors, adapter_config.json, solospec_config.json)
+    #[arg(long)]
+    out_peft: Option<PathBuf>,
+    /// Output Annul GGUF LoRA sidecar (`blk.<l>.attn_{q,k,v,output,rel,gate,sink_proj}.lora_{a,b}`)
+    #[arg(long)]
+    out_gguf: Option<PathBuf>,
+}
+
+#[derive(clap::Args)]
+struct SolospecCompressCli {
+    /// Input SoloSpec PEFT directory (`adapter_model.safetensors`, `adapter_config.json`, `solospec_config.json`)
+    #[arg(long)]
+    in_peft: PathBuf,
+    /// Model `config.json` path (for exact projection dimensions & layer depth)
+    #[arg(long)]
+    model_config: PathBuf,
+    /// Target deployment rank `r_deploy`
+    #[arg(long)]
+    deploy_rank: usize,
+    /// Optional deployment alpha (defaults to input adapter's alpha)
+    #[arg(long)]
+    deploy_alpha: Option<u32>,
+    /// PEFT naming convention for `--out-peft`: `tml` or `hf`
+    #[arg(long, default_value = "tml")]
+    peft_naming: String,
+    /// Optional output compressed PEFT directory
+    #[arg(long)]
+    out_peft: Option<PathBuf>,
+    /// Optional output Annul GGUF LoRA sidecar (`blk.<l>.attn_{q,k,v,output,rel,gate,sink_proj}.lora_{a,b}`)
+    #[arg(long)]
+    out_gguf: Option<PathBuf>,
+}
+
+fn parse_peft_naming(raw: &str) -> Result<incubator::inkling2::PeftNaming, String> {
+    match raw {
+        "tml" => Ok(incubator::inkling2::PeftNaming::Tml),
+        "hf" => Ok(incubator::inkling2::PeftNaming::Hf),
+        other => Err(format!("--peft-naming must be tml or hf, got {other:?}")),
+    }
+}
+
+fn solospec_sit(a: SolospecSitCli) -> u8 {
+    use incubator::inkling2::solospec::{
+        build_synthetic_body, compress_adapter_svd, export_solospec_gguf, export_solospec_peft,
+        init_solospec_adapter, BlockMaskMode, DraftSchedule, GgufLoraNaming, RelBiasNegMode,
+        SoloSpecConfig,
+    };
+    use incubator::inkling2::open_body;
+    use incubator::lora::Targets;
+    use incubator::loss::{
+        active_positions_from_accepted, solospec_loss_and_hidden_grad, softmax_and_log_softmax,
+        SoloSpecLossKind,
+    };
+
+    let run = || -> Result<serde_json::Value, String> {
+        if !a.lr.is_finite() || a.lr <= 0.0 {
+            return Err(format!("--lr must be finite and > 0, got {}", a.lr));
+        }
+        let loss_kind = match a.loss.as_str() {
+            "tv-ce" | "tv_ce" => SoloSpecLossKind::TvCe,
+            "el-ce" | "el_ce" => SoloSpecLossKind::ElCe,
+            other => return Err(format!("--loss must be tv-ce or el-ce, got {other:?}")),
+        };
+        let neg_mode = match a.rel_bias_neg.as_str() {
+            "zero" => RelBiasNegMode::Zero,
+            "abs-dist" | "abs_dist" => RelBiasNegMode::AbsDist,
+            other => return Err(format!("--rel-bias-neg must be zero or abs-dist, got {other:?}")),
+        };
+        let peft_naming = parse_peft_naming(&a.peft_naming)?;
+        let targets = Targets::parse_extended(&a.targets, &a.layers, a.rank, a.alpha)
+            .map_err(|e| format!("targets: {e}"))?;
+
+        let (body, seq, base_label) = if a.synthetic_smoke {
+            let b = build_synthetic_body(4, 1, 3, 3, false, a.seed);
+            let s: Vec<u32> = (0..a.block_size.max(4)).map(|i| ((i * 3 + 1) % 31) as u32).collect();
+            (b, s, "synthetic-inkling2-loop".to_string())
+        } else {
+            let dir = a.model_dir.as_ref().ok_or("--model-dir required (or pass --synthetic-smoke)")?;
+            let forms = a.forms_json.as_ref().ok_or("--forms-json required with --model-dir")?;
+            let form = a.form.as_ref().ok_or("--form required with --model-dir")?;
+            let body = open_body(dir, forms, form).map_err(|e| format!("open_body: {e}"))?;
+            let raw_ids = a.token_ids.as_deref().ok_or("--token-ids required with --model-dir")?;
+            let seq: Vec<u32> = raw_ids
+                .split(',')
+                .map(|s| s.trim().parse::<u32>().map_err(|e| format!("bad token id {s:?}: {e}")))
+                .collect::<Result<_, _>>()?;
+            (body, seq, form.clone())
+        };
+
+        let deploy_rank = a.deploy_rank.unwrap_or(a.rank);
+        let mut spec_cfg = SoloSpecConfig::for_body(&body.cfg, a.block_size, a.mask_token_id, a.rank, a.alpha);
+        spec_cfg.block_mask_mode = BlockMaskMode::BidirectionalBlock;
+        spec_cfg.rel_bias_neg_mode = neg_mode;
+        spec_cfg.moe.top_ke = a.moe_top_ke;
+        spec_cfg.moe.early_reserve = a.moe_early_reserve;
+        spec_cfg.moe.renorm_eta = a.moe_renorm_eta;
+        spec_cfg.carry_top_k = a.carry_top_k;
+        spec_cfg.loss_kind = loss_kind;
+        spec_cfg.lambda_tv = a.lambda_tv;
+        spec_cfg.lambda_ce = a.lambda_ce;
+        spec_cfg.gamma = a.gamma;
+        spec_cfg.lora_rank_deploy = deploy_rank;
+        spec_cfg.target_projections = targets.projs.iter().map(|p| p.gguf_stem().to_string()).collect();
+        spec_cfg.layers = targets.layers.clone();
+        spec_cfg.validate().map_err(|e| e.to_string())?;
+
+        // Build full-loop verifier target distributions over the training sequence.
+        let v_walk = body.walk::<f64>(&seq, None).map_err(|e| e.to_string())?;
+        let v_logits = body.logits(&v_walk.hidden, seq.len());
+        let vocab = body.cfg.unpadded_vocab_size;
+        let mut v_probs = vec![0.0f64; seq.len() * vocab];
+        for j in 0..seq.len() {
+            let (p, _) = softmax_and_log_softmax(&v_logits[j * vocab..(j + 1) * vocab])
+                .map_err(|e| e.to_string())?;
+            v_probs[j * vocab..(j + 1) * vocab].copy_from_slice(&p);
+        }
+
+        // Draft training body uses the 1-loop lossy schedule (`loop_num_passes = 1`).
+        let mut draft_body = body.clone();
+        draft_body.cfg.loop_num_passes = 1;
+        let schedule = DraftSchedule::for_config(&body.cfg);
+
+        let mut ad = init_solospec_adapter(&draft_body.cfg, &targets, a.seed);
+        let (_, _, lm_w, cap) = draft_body.lm_head_parts();
+        let loss_cfg = spec_cfg.loss_config();
+        let active = active_positions_from_accepted(seq.len(), seq.len()).map_err(|e| e.to_string())?;
+
+        // AdamW moments per site (A, B)
+        let mut m_a: Vec<Vec<f64>> = ad.o_proj.iter().map(|s| vec![0.0; s.a.len()]).collect();
+        let mut v_a: Vec<Vec<f64>> = ad.o_proj.iter().map(|s| vec![0.0; s.a.len()]).collect();
+        let mut m_b: Vec<Vec<f64>> = ad.o_proj.iter().map(|s| vec![0.0; s.b.len()]).collect();
+        let mut v_b: Vec<Vec<f64>> = ad.o_proj.iter().map(|s| vec![0.0; s.b.len()]).collect();
+        let (beta1, beta2, eps) = (0.9f64, 0.999f64, 1e-8f64);
+
+        let mut initial_loss = 0.0f64;
+        let mut final_loss = 0.0f64;
+        let mut final_el = 0.0f64;
+        let mut final_tv = 0.0f64;
+
+        for step in 1..=a.steps {
+            let w = draft_body.walk::<f64>(&seq, Some(&ad)).map_err(|e| e.to_string())?;
+            let (out, dh) = solospec_loss_and_hidden_grad(
+                &w.hidden,
+                &lm_w,
+                Some(cap as f64),
+                &v_probs,
+                seq.len(),
+                draft_body.cfg.hidden_size,
+                vocab,
+                &active,
+                &loss_cfg,
+            )
+            .map_err(|e| e.to_string())?;
+            if step == 1 {
+                initial_loss = out.loss;
+            }
+            final_loss = out.loss;
+            final_el = out.expected_length;
+            final_tv = out.mean_tv;
+
+            let grads = draft_body
+                .adapter_grads_seeded::<f64>(&seq, &ad, &dh)
+                .map_err(|e| e.to_string())?;
+            let bc1 = 1.0 - beta1.powi(step as i32);
+            let bc2 = 1.0 - beta2.powi(step as i32);
+            for (si, (ga, gb)) in grads.sites.iter().enumerate() {
+                let s = &mut ad.o_proj[si];
+                for i in 0..s.a.len() {
+                    m_a[si][i] = beta1 * m_a[si][i] + (1.0 - beta1) * ga[i];
+                    v_a[si][i] = beta2 * v_a[si][i] + (1.0 - beta2) * ga[i] * ga[i];
+                    s.a[i] -= a.lr * (m_a[si][i] / bc1) / ((v_a[si][i] / bc2).sqrt() + eps);
+                }
+                for i in 0..s.b.len() {
+                    m_b[si][i] = beta1 * m_b[si][i] + (1.0 - beta1) * gb[i];
+                    v_b[si][i] = beta2 * v_b[si][i] + (1.0 - beta2) * gb[i] * gb[i];
+                    s.b[i] -= a.lr * (m_b[si][i] / bc1) / ((v_b[si][i] / bc2).sqrt() + eps);
+                }
+            }
+        }
+
+        let (export_ad, mean_energy) = if deploy_rank < a.rank {
+            let (compressed, reps) = compress_adapter_svd(&ad, &draft_body.cfg, deploy_rank, a.alpha as f64)
+                .map_err(|e| e.to_string())?;
+            let mean_e = reps.iter().map(|(_, _, r)| r.retained_energy_ratio).sum::<f64>()
+                / (reps.len().max(1) as f64);
+            (compressed, Some(mean_e))
+        } else {
+            (ad, None)
+        };
+
+        if let Some(dir) = &a.out_peft {
+            export_solospec_peft(&export_ad, &draft_body.cfg, &spec_cfg, dir, peft_naming, &base_label)
+                .map_err(|e| e.to_string())?;
+        }
+        let gguf_sha = match &a.out_gguf {
+            Some(path) => Some(
+                export_solospec_gguf(&export_ad, &draft_body.cfg, &spec_cfg, path, GgufLoraNaming::SoloSpec)
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "verb": "solospec-sit",
+            "sites": export_ad.o_proj.len(),
+            "verifier_visits": schedule.verifier_visits,
+            "draft_visits": schedule.draft_visits,
+            "steps": a.steps,
+            "initial_loss": initial_loss,
+            "final_loss": final_loss,
+            "final_expected_length": final_el,
+            "final_mean_tv": final_tv,
+            "rank_train": a.rank,
+            "rank_deploy": deploy_rank,
+            "svd_mean_retained_energy": mean_energy,
+            "out_peft": a.out_peft.map(|p| p.display().to_string()),
+            "out_gguf": a.out_gguf.map(|p| p.display().to_string()),
+            "out_gguf_sha256": gguf_sha,
+        }))
+    };
+
+    match run() {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            0
+        }
+        Err(e) => {
+            eprintln!("solospec-sit: FAILED: {e}");
+            1
+        }
+    }
+}
+
+fn solospec_compress(a: SolospecCompressCli) -> u8 {
+    use incubator::inkling2::solospec::{
+        compress_adapter_svd, export_solospec_gguf, export_solospec_peft, import_solospec_peft,
+        GgufLoraNaming,
+    };
+    use incubator::inkling2::Config;
+
+    let run = || -> Result<serde_json::Value, String> {
+        let peft_naming = parse_peft_naming(&a.peft_naming)?;
+        let cfg_raw = std::fs::read_to_string(&a.model_config)
+            .map_err(|e| format!("read {}: {e}", a.model_config.display()))?;
+        let body_cfg = Config::from_json(&cfg_raw).map_err(|e| e.to_string())?;
+        let (ad, mut spec_cfg) =
+            import_solospec_peft(&a.in_peft, body_cfg.num_hidden_layers).map_err(|e| e.to_string())?;
+        let deploy_alpha = a.deploy_alpha.unwrap_or(spec_cfg.lora_alpha);
+        let (compressed, reps) = compress_adapter_svd(&ad, &body_cfg, a.deploy_rank, deploy_alpha as f64)
+            .map_err(|e| e.to_string())?;
+        spec_cfg.lora_rank_deploy = a.deploy_rank;
+        spec_cfg.lora_alpha = deploy_alpha;
+
+        if let Some(dir) = &a.out_peft {
+            export_solospec_peft(&compressed, &body_cfg, &spec_cfg, dir, peft_naming, &spec_cfg.architecture)
+                .map_err(|e| e.to_string())?;
+        }
+        let gguf_sha = match &a.out_gguf {
+            Some(path) => Some(
+                export_solospec_gguf(&compressed, &body_cfg, &spec_cfg, path, GgufLoraNaming::SoloSpec)
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => None,
+        };
+        let mean_energy = reps.iter().map(|(_, _, r)| r.retained_energy_ratio).sum::<f64>()
+            / (reps.len().max(1) as f64);
+        let min_energy = reps
+            .iter()
+            .map(|(_, _, r)| r.retained_energy_ratio)
+            .fold(1.0f64, f64::min);
+        Ok(serde_json::json!({
+            "ok": true,
+            "verb": "solospec-compress",
+            "sites": compressed.o_proj.len(),
+            "rank_train": spec_cfg.lora_rank_train,
+            "rank_deploy": a.deploy_rank,
+            "deploy_alpha": deploy_alpha,
+            "mean_retained_energy": mean_energy,
+            "min_retained_energy": min_energy,
+            "out_peft": a.out_peft.map(|p| p.display().to_string()),
+            "out_gguf": a.out_gguf.map(|p| p.display().to_string()),
+            "out_gguf_sha256": gguf_sha,
+        }))
+    };
+
+    match run() {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+            0
+        }
+        Err(e) => {
+            eprintln!("solospec-compress: FAILED: {e}");
+            1
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match cli.verb {
@@ -4043,6 +4423,8 @@ fn main() -> ExitCode {
         Verb::RecutBake(a) => recut_bake(a),
         Verb::RecutPackBf16(a) => recut_pack_bf16(a),
         Verb::ContractCheck(a) => contract_check(a),
+        Verb::SolospecSit(a) => solospec_sit(a),
+        Verb::SolospecCompress(a) => solospec_compress(a),
     };
     ExitCode::from(code)
 }

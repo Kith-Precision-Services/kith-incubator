@@ -26,6 +26,7 @@
 pub mod head;
 pub mod opd;
 pub mod reference;
+pub mod solospec;
 pub mod success_ce;
 pub mod turn;
 
@@ -42,6 +43,12 @@ mod witness;
 
 pub use head::{head_backward, head_terms, HeadTerms, LmHead, DEFAULT_CHUNK};
 pub use opd::{clamped_advantage, opd_sampled_step, segment_advantage, OpdStats, OpdTurn, Teacher};
+pub use solospec::{
+    accepted_prefix_len, active_positions_from_accepted, softmax_and_log_softmax,
+    solospec_loss_and_grad, solospec_loss_and_hidden_grad, solospec_loss_from_logits,
+    total_variation, SoloSpecCeMode, SoloSpecLossConfig, SoloSpecLossKind, SoloSpecLossOut,
+    DEFAULT_GAMMA_DECAY, DEFAULT_LAMBDA_CE, DEFAULT_LAMBDA_TV,
+};
 pub use success_ce::{plan_success_step, success_ce_step, Admit, SuccessPlan, SuccessRow, SuccessStats};
 pub use turn::Turn;
 

@@ -763,6 +763,9 @@ pub fn save_heal_adapter_safetensors<D: Device + 'static>(
                 LoraProj::K => "k",
                 LoraProj::V => "v",
                 LoraProj::O => "o",
+                LoraProj::Rel => "r",
+                LoraProj::Gate => "gate",
+                LoraProj::Sink => "sink",
             };
             if !proj_names.iter().any(|x| x == p_str) {
                 proj_names.push(p_str.to_string());
@@ -1637,6 +1640,9 @@ fn tml_attn_key_for_proj(il: usize, proj: LoraProj) -> String {
         LoraProj::K => "wk_dv.weight",
         LoraProj::V => "wv_dv.weight",
         LoraProj::O => "wo_ud.weight",
+        LoraProj::Rel => "wr_du.weight",
+        LoraProj::Gate => "gate_attn.weight",
+        LoraProj::Sink => "attn_sink_proj.weight",
     };
     format!("model.llm.layers.{il}.attn.{suffix}")
 }
