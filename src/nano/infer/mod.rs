@@ -40,8 +40,51 @@ impl<D: Device> InferCtx<D> {
     /// Allocate and upload a persistent F32 weight tensor onto `self.dev`.
     pub fn upload_persist(&mut self, name: &str, shape: &[usize], data: &[f32]) -> Result<Tensor> {
         let t = self.dev.alloc(name, shape, DType::F32, Life::Persistent)?;
-        let f64s: Vec<f64> = data.iter().map(|&v| v as f64).collect();
-        if let Err(e) = self.dev.upload(&t, &f64s) {
+        if let Err(e) = self.dev.upload_f32(&t, data) {
+            let _ = self.dev.free(t.id);
+            return Err(e.into());
+        }
+        Ok(t)
+    }
+
+    /// Allocate and upload a persistent 2D inference weight matrix as IEEE binary16 (`DType::F16`),
+    /// halving GPU VRAM and memory bandwidth while keeping activations & accumulation in F32.
+    /// Transparently falls back to `DType::F32` if `shape` is not 2D, `K` (`shape[1]`) is odd,
+    /// or any weight is non-finite or exceeds F16 safe dynamic range (`|v| > 60_000.0`).
+    pub fn upload_persist_f16_from_f32(&mut self, name: &str, shape: &[usize], data: &[f32]) -> Result<Tensor> {
+        let can_f16 = shape.len() == 2
+            && shape[1] % 2 == 0
+            && data.iter().all(|v| v.is_finite() && v.abs() <= 60_000.0);
+        if !can_f16 {
+            return self.upload_persist(name, shape, data);
+        }
+        let mut raw = vec![0u8; data.len() * 2];
+        let n_threads = if data.len() >= 262_144 {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .clamp(1, 16)
+        } else {
+            1
+        };
+        if n_threads <= 1 {
+            for (dst, &v) in raw.chunks_exact_mut(2).zip(data) {
+                dst.copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            }
+        } else {
+            let chunk_elems = data.len().div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for (src_c, dst_c) in data.chunks(chunk_elems).zip(raw.chunks_mut(chunk_elems * 2)) {
+                    s.spawn(move || {
+                        for (dst, &v) in dst_c.chunks_exact_mut(2).zip(src_c) {
+                            dst.copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                        }
+                    });
+                }
+            });
+        }
+        let t = self.dev.alloc(name, shape, DType::F16, Life::Persistent)?;
+        if let Err(e) = self.dev.upload_bytes(&t, &raw) {
             let _ = self.dev.free(t.id);
             return Err(e.into());
         }
@@ -67,12 +110,59 @@ impl<D: Device> InferScope<'_, D> {
         format!("infer.tmp.{id}")
     }
 
+    /// Record the current temporary buffer count so subsequent allocations can be released early via [`Self::truncate`].
+    pub fn checkpoint(&self) -> usize {
+        self.temps.len()
+    }
+
+    /// Release all temporary buffers allocated after `mark` (LIFO), keeping earlier buffers (e.g. cached KV) alive.
+    pub fn truncate(&mut self, mark: usize) {
+        while self.temps.len() > mark {
+            if let Some(t) = self.temps.pop() {
+                let _ = self.ctx.dev.free(t.id);
+            }
+        }
+    }
+
+    /// Release all temporary buffers allocated after `mark` except those whose `BufId` is in `keep`,
+    /// preserving `keep` tensors in `self.temps` so they are still freed when the scope exits.
+    /// Propagates any device free/flush error after finishing cleanup so zero buffers leak.
+    pub fn truncate_except(&mut self, mark: usize, keep: &[crate::core::BufId]) -> Result<()> {
+        if self.temps.len() <= mark {
+            return Ok(());
+        }
+        let mut retained = Vec::with_capacity(keep.len());
+        let mut first_err: Option<anyhow::Error> = None;
+        while self.temps.len() > mark {
+            if let Some(t) = self.temps.pop() {
+                if keep.contains(&t.id) {
+                    retained.push(t);
+                } else if let Err(e) = self.ctx.dev.free(t.id) {
+                    if first_err.is_none() {
+                        first_err = Some(e.into());
+                    }
+                }
+            }
+        }
+        for t in retained.into_iter().rev() {
+            self.temps.push(t);
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Flush any lazily batched device work so freed layer scratch buffers are reclaimed immediately.
+    pub fn flush(&mut self) -> Result<()> {
+        self.ctx.dev.flush().map_err(Into::into)
+    }
+
     pub fn input(&mut self, shape: &[usize], data: &[f32]) -> Result<Tensor> {
         let name = self.next_name();
         let t = self.ctx.dev.alloc(&name, shape, DType::F32, Life::Step)?;
         self.temps.push(t.clone());
-        let f64s: Vec<f64> = data.iter().map(|&v| v as f64).collect();
-        self.ctx.dev.upload(&t, &f64s)?;
+        self.ctx.dev.upload_f32(&t, data)?;
         Ok(t)
     }
 
@@ -594,7 +684,10 @@ mod tests {
                 max_seq: 64,
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
+                n_kv_heads: None,
+                qk_norm: false,
             },
+            gemma4: None,
             loop_cfg: None,
             active_heads: vec![
                 "choice_head".into(),
@@ -734,7 +827,10 @@ mod tests {
                 max_seq: 16,
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
+                n_kv_heads: None,
+                qk_norm: false,
             },
+            gemma4: None,
             loop_cfg: None,
             active_heads: vec!["choice_head".into()],
             default_temps: DefaultTemps::default(),
@@ -860,7 +956,10 @@ mod tests {
                 max_seq: 32,
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
+                n_kv_heads: None,
+                qk_norm: false,
             },
+            gemma4: None,
             loop_cfg: None,
             active_heads,
             default_temps: temps,
@@ -917,7 +1016,7 @@ mod tests {
         assert!((h_on.choice_pair_temp - 0.43).abs() < 1e-6);
         assert!((h_on.noul_pairm_temp - 0.42).abs() < 1e-6);
         assert!((h_on.noul_pairm_temp_base - 0.77).abs() < 1e-6);
-        assert!((h_on.score_pairm.temp - 0.41).abs() < 1e-6);
+        assert!((h_on.score_pairm.as_ref().unwrap().temp - 0.41).abs() < 1e-6);
         assert!((h_on.score_trim.as_ref().unwrap().tilt - 0.35).abs() < 1e-6);
 
         // 3) Invalid default_temps / score_trim_tilt fail closed
@@ -1407,7 +1506,10 @@ mod tests {
                 max_seq: 64,
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
+                n_kv_heads: None,
+                qk_norm: false,
             },
+            gemma4: None,
             loop_cfg: None,
             active_heads: vec![
                 "choice_head".into(), "choice_pair".into(), "which_tool".into(),
@@ -1801,6 +1903,8 @@ mod tests {
             max_seq: 32,
             rope_theta: 10000.0,
             dtype: "bfloat16".into(),
+            n_kv_heads: None,
+            qk_norm: false,
         };
         let body_cfg = trunk_cfg.to_body_cfg();
         let lc = LoopConfig {
@@ -1854,6 +1958,7 @@ mod tests {
             model_name: Some("nano-v3-loop-test".into()),
             format_version: 1,
             trunk: trunk_cfg,
+            gemma4: None,
             loop_cfg: Some(lc.clone()),
             active_heads: vec!["choice_head".into()],
             default_temps: DefaultTemps::default(),
@@ -1924,5 +2029,228 @@ mod tests {
         opts_bad.load_ns_organ = false;
         opts_bad.loop_passes = Some(7);
         assert!(NanoEngine::open(CpuDevice::<f32>::new(), td.path(), opts_bad).is_err());
+    }
+
+    #[test]
+    fn test_shared_prefix_kv_batch_parity_cpu_and_metal() {
+        use super::trunk::{longest_common_prefix_len, AdapterMode, TrunkInfer};
+
+        assert_eq!(longest_common_prefix_len(&[]), 0);
+        assert_eq!(longest_common_prefix_len(&[&[1, 2, 3]]), 3);
+        assert_eq!(longest_common_prefix_len(&[&[1, 2, 3], &[1, 2, 4]]), 2);
+        assert_eq!(longest_common_prefix_len(&[&[1, 2], &[3, 4]]), 0);
+        assert_eq!(longest_common_prefix_len(&[&[5, 6, 7], &[5, 6, 7]]), 3);
+
+        // Build a synthetic 2-layer trunk with both lora_well and lora_route active (dims >= 32 to hit Metal SIMD path too!)
+        let td = tempfile::tempdir().unwrap();
+        let (v, h, n_layers, n_heads, hd, ffn, r) = (64usize, 32usize, 2usize, 4usize, 8usize, 64usize, 4usize);
+        let mut st_items: Vec<(String, StDtype, Vec<usize>, Vec<u8>)> = vec![
+            ("embed.weight".into(), StDtype::F32, vec![v, h], f32_bytes(&det_vec(v * h, 10, 0.25))),
+            ("final_norm.weight".into(), StDtype::F32, vec![h], f32_bytes(&vec![1.0f32; h])),
+            ("choice_head.weight".into(), StDtype::F32, vec![1, h], f32_bytes(&det_vec(h, 11, 0.2))),
+            ("lora_well_on".into(), StDtype::F32, vec![1], f32_bytes(&[1.0])),
+            ("lora_route_on".into(), StDtype::F32, vec![1], f32_bytes(&[1.0])),
+        ];
+        for i in 0..n_layers {
+            let s = (i as u32 + 1) * 100;
+            st_items.push((format!("blocks.{i}.attn_norm.weight"), StDtype::F32, vec![h], f32_bytes(&vec![1.0f32; h])));
+            st_items.push((format!("blocks.{i}.mlp_norm.weight"), StDtype::F32, vec![h], f32_bytes(&vec![1.0f32; h])));
+            st_items.push((format!("blocks.{i}.qkv.weight"), StDtype::F32, vec![3 * h, h], f32_bytes(&det_vec(3 * h * h, s + 1, 0.12))));
+            st_items.push((format!("blocks.{i}.o.weight"), StDtype::F32, vec![h, h], f32_bytes(&det_vec(h * h, s + 2, 0.12))));
+            st_items.push((format!("blocks.{i}.gate.weight"), StDtype::F32, vec![ffn, h], f32_bytes(&det_vec(ffn * h, s + 3, 0.12))));
+            st_items.push((format!("blocks.{i}.up.weight"), StDtype::F32, vec![ffn, h], f32_bytes(&det_vec(ffn * h, s + 4, 0.12))));
+            st_items.push((format!("blocks.{i}.down.weight"), StDtype::F32, vec![h, ffn], f32_bytes(&det_vec(h * ffn, s + 5, 0.12))));
+            for (pref, seed_off) in [("lora_well", 20u32), ("lora_route", 40u32)] {
+                st_items.push((format!("{pref}.b{i}_qkv_A"), StDtype::F32, vec![r, h], f32_bytes(&det_vec(r * h, s + seed_off, 0.08))));
+                st_items.push((format!("{pref}.b{i}_qkv_B"), StDtype::F32, vec![3 * h, r], f32_bytes(&det_vec(3 * h * r, s + seed_off + 1, 0.08))));
+                st_items.push((format!("{pref}.b{i}_o_A"), StDtype::F32, vec![r, h], f32_bytes(&det_vec(r * h, s + seed_off + 2, 0.08))));
+                st_items.push((format!("{pref}.b{i}_o_B"), StDtype::F32, vec![h, r], f32_bytes(&det_vec(h * r, s + seed_off + 3, 0.08))));
+            }
+        }
+        write_st(&td.path().join("model.safetensors"), st_items);
+
+        let vocab_owned: Vec<String> = (0..v).map(|i| if i == 0 { "[UNK]".to_string() } else { format!("w{i}") }).collect();
+        let vocab_refs: Vec<&str> = vocab_owned.iter().map(|s| s.as_str()).collect();
+        write_wordlevel_tokenizer(&td.path().join("tokenizers/trunk"), &vocab_refs);
+        let bcfg = BundleConfig {
+            format: "nano-v2-safetensors".into(),
+            model_name: Some("nano-kv-test".into()),
+            format_version: 1,
+            trunk: TrunkConfig {
+                vocab_size: v,
+                hidden_size: h,
+                n_layers,
+                n_heads,
+                head_dim: hd,
+                intermediate_size: ffn,
+                rms_eps: 1e-5,
+                max_seq: 128,
+                rope_theta: 10000.0,
+                dtype: "float32".into(),
+                n_kv_heads: None,
+                qk_norm: false,
+            },
+            gemma4: None,
+            loop_cfg: None,
+            active_heads: vec!["choice_head".into()],
+            default_temps: DefaultTemps::default(),
+            score_trim_tilt: None,
+            noul_room_neg_gate: None,
+            weights: WeightsConfig { model: "model.safetensors".into(), ns_enc: None },
+            ns_enc: None,
+            uns: None,
+            rh: None,
+            tokenizers: TokenizersConfig { trunk: Some("tokenizers/trunk".into()), ns_enc: None },
+            profiles: ProfilesConfig::default(),
+        };
+        std::fs::write(td.path().join("config.json"), serde_json::to_string_pretty(&bcfg).unwrap()).unwrap();
+        let bundle = NanoBundle::open_with_options(td.path(), false).unwrap();
+
+        // Shared 14-token prefix + variable-length suffixes (including T_s = 1, 3, 7, 12)
+        let prefix: Vec<u32> = (1..=14).collect();
+        let mut s0 = prefix.clone(); s0.extend_from_slice(&[20]);
+        let mut s1 = prefix.clone(); s1.extend_from_slice(&[21, 22, 23]);
+        let mut s2 = prefix.clone(); s2.extend_from_slice(&[24, 25, 26, 27, 28, 29, 30]);
+        let mut s3 = prefix.clone(); s3.extend_from_slice(&[31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42]);
+        let shared_seqs: Vec<&[u32]> = vec![&s0, &s1, &s2, &s3];
+
+        // Edge case: exact prefix containment (s_short is exact prefix of s_long)
+        let s_short: Vec<u32> = (1..=12).collect();
+        let mut s_long = s_short.clone(); s_long.extend_from_slice(&[50, 51, 52]);
+        let contained_seqs: Vec<&[u32]> = vec![&s_short, &s_long];
+
+        // Edge case: T_p == 0 disjoint fallback
+        let d0 = vec![2u32, 4, 6, 8, 10];
+        let d1 = vec![3u32, 5, 7, 9, 11];
+        let disjoint_seqs: Vec<&[u32]> = vec![&d0, &d1];
+
+        fn verify_device<D: Device>(
+            label: &str,
+            dev: D,
+            bundle: &NanoBundle,
+            cases: &[(&str, &[&[u32]])],
+        ) {
+            let mut ctx = InferCtx::new(dev);
+            let trunk = TrunkInfer::load(&mut ctx, bundle).unwrap();
+            for mode in [AdapterMode::None, AdapterMode::Well, AdapterMode::Route] {
+                for &(cname, seqs) in cases {
+                    let batched = trunk
+                        .encode_shared_prefix_batch(&mut ctx, &bundle.model, seqs, mode, 1)
+                        .unwrap();
+                    assert_eq!(batched.len(), seqs.len());
+                    for (i, (&ids, (b_mean, b_last))) in seqs.iter().zip(&batched).enumerate() {
+                        let (r_mean, r_last) = trunk
+                            .encode_pooled_with_passes(&mut ctx, &bundle.model, ids, mode, 1)
+                            .unwrap();
+                        let dm = b_mean.iter().zip(&r_mean).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                        let dl = b_last.iter().zip(&r_last).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                        assert!(
+                            dm < 1e-5 && dl < 1e-5,
+                            "{label} {cname} {mode:?} seq[{i}] drift: mean={dm:e} last={dl:e}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let cases: Vec<(&str, &[&[u32]])> = vec![
+            ("shared14", &shared_seqs),
+            ("contained12", &contained_seqs),
+            ("disjoint0", &disjoint_seqs),
+        ];
+        verify_device("cpu", CpuDevice::<f32>::new(), &bundle, &cases);
+
+        #[cfg(target_os = "macos")]
+        {
+            let mdev = crate::metal::MetalDevice::new().expect("MetalDevice::new");
+            verify_device("metal", mdev, &bundle, &cases);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_metal_long_seq_2048_4opt_no_oom() {
+        use super::trunk::{AdapterMode, TrunkInfer};
+
+        // 4-layer, 4-head trunk at seq = 2048 with 4 options exercising per-layer truncate_except + flush
+        let td = tempfile::tempdir().unwrap();
+        let (v, h, n_layers, n_heads, hd, ffn) = (64usize, 32usize, 4usize, 4usize, 8usize, 64usize);
+        let mut st_items: Vec<(String, StDtype, Vec<usize>, Vec<u8>)> = vec![
+            ("embed.weight".into(), StDtype::F32, vec![v, h], f32_bytes(&det_vec(v * h, 10, 0.25))),
+            ("final_norm.weight".into(), StDtype::F32, vec![h], f32_bytes(&vec![1.0f32; h])),
+            ("choice_head.weight".into(), StDtype::F32, vec![1, h], f32_bytes(&det_vec(h, 11, 0.2))),
+        ];
+        for i in 0..n_layers {
+            let s = (i as u32 + 1) * 100;
+            st_items.push((format!("blocks.{i}.attn_norm.weight"), StDtype::F32, vec![h], f32_bytes(&vec![1.0f32; h])));
+            st_items.push((format!("blocks.{i}.mlp_norm.weight"), StDtype::F32, vec![h], f32_bytes(&vec![1.0f32; h])));
+            st_items.push((format!("blocks.{i}.qkv.weight"), StDtype::F32, vec![3 * h, h], f32_bytes(&det_vec(3 * h * h, s + 1, 0.1))));
+            st_items.push((format!("blocks.{i}.o.weight"), StDtype::F32, vec![h, h], f32_bytes(&det_vec(h * h, s + 2, 0.1))));
+            st_items.push((format!("blocks.{i}.gate.weight"), StDtype::F32, vec![ffn, h], f32_bytes(&det_vec(ffn * h, s + 3, 0.1))));
+            st_items.push((format!("blocks.{i}.up.weight"), StDtype::F32, vec![ffn, h], f32_bytes(&det_vec(ffn * h, s + 4, 0.1))));
+            st_items.push((format!("blocks.{i}.down.weight"), StDtype::F32, vec![h, ffn], f32_bytes(&det_vec(h * ffn, s + 5, 0.1))));
+        }
+        write_st(&td.path().join("model.safetensors"), st_items);
+
+        let vocab_owned: Vec<String> = (0..v).map(|i| if i == 0 { "[UNK]".to_string() } else { format!("w{i}") }).collect();
+        let vocab_refs: Vec<&str> = vocab_owned.iter().map(|s| s.as_str()).collect();
+        write_wordlevel_tokenizer(&td.path().join("tokenizers/trunk"), &vocab_refs);
+        let bcfg = BundleConfig {
+            format: "nano-v2-safetensors".into(),
+            model_name: Some("nano-metal-2048-test".into()),
+            format_version: 1,
+            trunk: TrunkConfig {
+                vocab_size: v,
+                hidden_size: h,
+                n_layers,
+                n_heads,
+                head_dim: hd,
+                intermediate_size: ffn,
+                rms_eps: 1e-5,
+                max_seq: 2048,
+                rope_theta: 10000.0,
+                dtype: "float32".into(),
+                n_kv_heads: None,
+                qk_norm: false,
+            },
+            gemma4: None,
+            loop_cfg: None,
+            active_heads: vec!["choice_head".into()],
+            default_temps: DefaultTemps::default(),
+            score_trim_tilt: None,
+            noul_room_neg_gate: None,
+            weights: WeightsConfig { model: "model.safetensors".into(), ns_enc: None },
+            ns_enc: None,
+            uns: None,
+            rh: None,
+            tokenizers: TokenizersConfig { trunk: Some("tokenizers/trunk".into()), ns_enc: None },
+            profiles: ProfilesConfig::default(),
+        };
+        std::fs::write(td.path().join("config.json"), serde_json::to_string_pretty(&bcfg).unwrap()).unwrap();
+        let bundle = NanoBundle::open_with_options(td.path(), false).unwrap();
+
+        let mdev = crate::metal::MetalDevice::new().expect("MetalDevice::new");
+        let mut ctx = InferCtx::new(mdev);
+        let trunk = TrunkInfer::load(&mut ctx, &bundle).unwrap();
+
+        let prefix: Vec<u32> = (0..2040).map(|i| ((i % 50) + 1) as u32).collect();
+        let mut seqs: Vec<Vec<u32>> = Vec::new();
+        for k in 0..4u32 {
+            let mut s = prefix.clone();
+            s.extend_from_slice(&[51 + k, 55, 56, 57, 58, 59, 60, 61]);
+            assert_eq!(s.len(), 2048);
+            seqs.push(s);
+        }
+        let slices: Vec<&[u32]> = seqs.iter().map(Vec::as_slice).collect();
+        let res = trunk
+            .encode_shared_prefix_batch(&mut ctx, &bundle.model, &slices, AdapterMode::None, 1)
+            .expect("Metal seq=2048 4-option shared-prefix encode must not OOM");
+        assert_eq!(res.len(), 4);
+        for (i, (mean, last)) in res.iter().enumerate() {
+            assert_eq!(mean.len(), h);
+            assert_eq!(last.len(), h);
+            assert!(mean.iter().all(|v| v.is_finite()), "opt {i} mean non-finite");
+            assert!(last.iter().all(|v| v.is_finite()), "opt {i} last non-finite");
+        }
     }
 }

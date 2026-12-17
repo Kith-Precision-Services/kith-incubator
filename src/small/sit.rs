@@ -28,7 +28,7 @@ use crate::gpt_oss::config::{yarn_cos_sin, yarn_cos_sin_range, GptOssConfig};
 use crate::loop_ctrl::{LayerCtrl, LayerGateStats, LoopCtrls};
 use crate::loss::opd::clamped_advantage;
 use crate::round::adamw::{clip_grad_norm, lr_at, AdamW};
-use crate::vk::gtt::{gtt_read, mem_available, GttRead, DRM_ROOT, GIB, MEMINFO};
+use crate::vk::gtt::{mem_available, GttRead, DRM_ROOT, GIB, MEMINFO};
 
 /// Minimum host `MemAvailable` headroom reserved for OS, SSH, and standing services (GiB).
 pub const PREFLIGHT_HOST_MARGIN_GIB: f64 = 8.0;
@@ -81,6 +81,60 @@ pub fn vram_read_for_card(drm_root: &Path, card: &str) -> Option<VramRead> {
     })
 }
 
+/// Scan all `card*/device` entries under `drm_root` and pick the preferred GPU's `(GttRead, VramRead)`:
+/// prefers the card with the largest dedicated `mem_info_vram_total` (matching `select_preferred_gpu_index`
+/// on dual-GPU boxes with an iGPU + discrete GPU), falling back to the first card with readable GTT.
+pub fn read_preferred_drm_mem_at(drm_root: &Path) -> (Option<GttRead>, Option<VramRead>) {
+    let mut cards: Vec<(String, std::path::PathBuf)> = fs::read_dir(drm_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let is_card = name
+                .strip_prefix("card")
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            let dev = e.path().join("device");
+            (is_card && dev.is_dir()).then_some((name, dev))
+        })
+        .collect();
+    cards.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut best_vram: Option<(GttRead, VramRead)> = None;
+    let mut first_gtt: Option<GttRead> = None;
+    for (card, dev) in cards {
+        let gtt = match (
+            read_sysfs_u64(&dev.join("mem_info_gtt_used")),
+            read_sysfs_u64(&dev.join("mem_info_gtt_total")),
+        ) {
+            (Some(used), Some(total)) => Some(GttRead {
+                card: card.clone(),
+                used,
+                total,
+            }),
+            _ => None,
+        };
+        if let Some(g) = gtt {
+            if first_gtt.is_none() {
+                first_gtt = Some(g.clone());
+            }
+            if let Some(v) = vram_read_for_card(drm_root, &card) {
+                if best_vram.as_ref().is_none_or(|(_, bv)| v.total > bv.total) {
+                    best_vram = Some((g, v));
+                }
+            }
+        }
+    }
+    if let Some((g, v)) = best_vram {
+        (Some(g), Some(v))
+    } else {
+        let v = first_gtt
+            .as_ref()
+            .and_then(|g| vram_read_for_card(drm_root, &g.card));
+        (first_gtt, v)
+    }
+}
+
 /// Classify whether a Vulkan card is a UMA APU (sharing system RAM through GTT) vs. a discrete GPU.
 /// Avoids false UMA detection on discrete GPUs on >= 64 GiB hosts (where amdgpu sets GTT = 50% RAM).
 pub fn is_uma_pool(gtt: Option<&GttRead>, vram: Option<&VramRead>, mem_total_bytes: Option<u64>) -> bool {
@@ -113,12 +167,18 @@ pub struct PreflightMemReport {
 
 /// Pure testable pre-flight memory guard: fails closed with exact GiB numbers before allocating
 /// any device arena or loading model weights:
-/// - **UMA Vulkan** (`is_vk && is_uma`): `MemAvailable >= (persist + step) + 8 GiB` AND
+/// - **Host OS margin**: `min(8.0 GiB, max(2.0 GiB, 20% of MemTotal))` when `MemTotal` is known
+///   (preserves the full `8.0 GiB` margin on `>= 40 GiB` servers while scaling proportionately on
+///   `16–32 GiB` workstations; defaults to `8.0 GiB` if `MemTotal` is unknown).
+/// - **UMA Vulkan** (`is_vk && is_uma`): `MemAvailable >= (persist + step) + host_margin` AND
 ///   `gtt_free >= (persist + step) + 4 GiB`.
-/// - **Discrete Vulkan** (`is_vk && !is_uma`): `MemAvailable >= 4 GiB staging + 8 GiB margin = 12 GiB`,
-///   AND when dedicated VRAM sysfs is readable, `vram_free >= persist + step`.
-/// - **CPU** (`!is_vk`): `MemAvailable >= cpu_est_gib + 8 GiB` (where `cpu_est_gib` is estimated from
-///   actual model footprint, never the Vulkan `--persist-gib` default!).
+/// - **Discrete Vulkan** (`is_vk && !is_uma`): `MemAvailable >= required_host + host_margin`
+///   where `required_host = min(cpu_est_gib, 4.0)` when `cpu_est_gib > 0` (else `4.0` GiB staging),
+///   AND when dedicated VRAM sysfs confirms comfortable headroom (`vram_free >= persist + step + 1.0 GiB`),
+///   tensors live on discrete VRAM so `host_margin` is capped at `min(2.0 GiB, 20% of MemTotal)` (keeping
+///   a `4.0 GiB` floor for Nano sits while refusing genuinely OOM hosts). Always requires `vram_free >= persist + step`.
+/// - **CPU** (`!is_vk`): `MemAvailable >= cpu_est_gib + host_margin` (where `cpu_est_gib` is estimated
+///   from actual model footprint, never the Vulkan `--persist-gib` default!).
 #[allow(clippy::too_many_arguments)]
 pub fn preflight_memory_guard_with(
     context: &str,
@@ -136,7 +196,11 @@ pub fn preflight_memory_guard_with(
     let required_host_gib = if is_uma {
         arena_gib
     } else if is_vk {
-        PREFLIGHT_DISCRETE_STAGING_GIB
+        if cpu_est_gib.is_finite() && cpu_est_gib > 0.0 {
+            cpu_est_gib.min(PREFLIGHT_DISCRETE_STAGING_GIB)
+        } else {
+            PREFLIGHT_DISCRETE_STAGING_GIB
+        }
     } else {
         cpu_est_gib.max(0.0)
     };
@@ -146,11 +210,26 @@ pub fn preflight_memory_guard_with(
     let gtt_free_gib = gtt.map(|g| g.free() as f64 / GIB);
     let gtt_total_gib = gtt.map(|g| g.total as f64 / GIB);
 
+    let discrete_vram_ample = is_vk
+        && !is_uma
+        && vram_free_gib.is_some_and(|vf| vf >= arena_gib + 1.0);
+    let host_margin_gib = if discrete_vram_ample {
+        match mem_total_bytes {
+            Some(mt) if mt > 0 => 2.0_f64.min((mt as f64 / GIB) * 0.20),
+            _ => 2.0,
+        }
+    } else {
+        match mem_total_bytes {
+            Some(mt) if mt > 0 => PREFLIGHT_HOST_MARGIN_GIB.min((mt as f64 / GIB) * 0.20).max(2.0),
+            _ => PREFLIGHT_HOST_MARGIN_GIB,
+        }
+    };
+
     if let Some(avail) = mem_avail_gib {
-        let floor = required_host_gib + PREFLIGHT_HOST_MARGIN_GIB;
+        let floor = required_host_gib + host_margin_gib;
         if avail < floor {
             bail!(
-                "{context}: REFUSED by pre-flight host-RAM guard: MemAvailable={avail:.2} GiB < required {required_host_gib:.1} GiB + {PREFLIGHT_HOST_MARGIN_GIB:.1} GiB margin = {floor:.1} GiB (persist={persist_gib} GiB, step={step_gib} GiB, vk={is_vk}, uma={is_uma})"
+                "{context}: REFUSED by pre-flight host-RAM guard: MemAvailable={avail:.2} GiB < required {required_host_gib:.1} GiB + {host_margin_gib:.2} GiB margin = {floor:.2} GiB (persist={persist_gib} GiB, step={step_gib} GiB, vk={is_vk}, uma={is_uma})"
             );
         }
     }
@@ -208,10 +287,11 @@ pub fn preflight_memory_guard(
     is_vk: bool,
     cpu_est_gib: f64,
 ) -> Result<PreflightMemReport> {
-    let gtt = if is_vk { gtt_read() } else { None };
-    let vram = gtt
-        .as_ref()
-        .and_then(|g| vram_read_for_card(Path::new(DRM_ROOT), &g.card));
+    let (gtt, vram) = if is_vk {
+        read_preferred_drm_mem_at(Path::new(DRM_ROOT))
+    } else {
+        (None, None)
+    };
     preflight_memory_guard_with(
         context,
         persist_gib,
@@ -2108,20 +2188,99 @@ mod tests {
         .unwrap_err();
         assert!(err_vram.to_string().contains("VRAM guard"), "got: {err_vram}");
 
-        // 6. Discrete card with critically low host RAM (10 GiB < 4 + 8 = 12 GiB) refused
-        let err_disc_ram = preflight_memory_guard_with(
+        // 6. Discrete card host-RAM scaling:
+        //    - When dedicated VRAM sysfs is unavailable (`None`) on a 128 GiB server, full 8.0 GiB margin holds
+        let err_disc_ram_srv_novram = preflight_memory_guard_with(
             "eval",
             20,
             6,
             true,
             0.0,
             Some(10 * gib),
+            Some(128 * gib),
+            Some(&discrete_gtt_64g),
+            None,
+        )
+        .unwrap_err();
+        assert!(err_disc_ram_srv_novram.to_string().contains("host-RAM guard"), "got: {err_disc_ram_srv_novram}");
+        assert!(err_disc_ram_srv_novram.to_string().contains("8.00 GiB margin"), "got: {err_disc_ram_srv_novram}");
+
+        //    - When ample dedicated discrete VRAM is confirmed (`vram_free >= arena + 1.0 GiB`):
+        //      tensors live in discrete VRAM so host margin caps at min(2.0 GiB, 20% * MemTotal):
+        //      - Small staging (cpu_est=0 -> 4.0 GiB + 2.0 GiB = 6.0 GiB) refused at 5.5 GiB
+        let avail_5_5 = (5.5 * (gib as f64)) as u64;
+        let err_disc_small28 = preflight_memory_guard_with(
+            "eval",
+            20,
+            6,
+            true,
+            0.0,
+            Some(avail_5_5),
             Some(28 * gib),
             Some(&discrete_gtt_64g),
             Some(&discrete_vram_32g),
         )
         .unwrap_err();
-        assert!(err_disc_ram.to_string().contains("host-RAM guard"), "got: {err_disc_ram}");
+        assert!(err_disc_small28.to_string().contains("host-RAM guard"), "got: {err_disc_small28}");
+        assert!(err_disc_small28.to_string().contains("2.00 GiB margin"), "got: {err_disc_small28}");
+
+        //      - Nano sit on 28 GiB workstation with 31.8 GiB free discrete VRAM (cpu_est=2.0 -> floor=4.0 GiB):
+        //        PASSES at 5.7 GiB MemAvailable, REFUSED at 3.5 GiB MemAvailable, REFUSED if VRAM < arena!
+        let discrete_vram_31_8 = VramRead {
+            card: "card1".into(),
+            used: (0.2 * (gib as f64)) as u64,
+            total: 32 * gib,
+        };
+        let avail_5_7 = (5.7 * (gib as f64)) as u64;
+        let ok_disc_nano28 = preflight_memory_guard_with(
+            "nano-choice-sit",
+            8,
+            6,
+            true,
+            2.0,
+            Some(avail_5_7),
+            Some(28 * gib),
+            Some(&discrete_gtt_64g),
+            Some(&discrete_vram_31_8),
+        )
+        .unwrap();
+        assert!(!ok_disc_nano28.is_uma);
+        assert_eq!(ok_disc_nano28.required_host_gib, 2.0);
+
+        let avail_3_5 = (3.5 * (gib as f64)) as u64;
+        let err_disc_nano28 = preflight_memory_guard_with(
+            "nano-choice-sit",
+            8,
+            6,
+            true,
+            2.0,
+            Some(avail_3_5),
+            Some(28 * gib),
+            Some(&discrete_gtt_64g),
+            Some(&discrete_vram_31_8),
+        )
+        .unwrap_err();
+        assert!(err_disc_nano28.to_string().contains("host-RAM guard"), "got: {err_disc_nano28}");
+        assert!(err_disc_nano28.to_string().contains("2.00 GiB margin"), "got: {err_disc_nano28}");
+
+        //      - Dual-GPU sysfs preference: card0 (512 MiB iGPU) + card1 (32 GiB discrete) -> picks card1!
+        let fake_drm = tempfile::tempdir().unwrap();
+        let c0 = fake_drm.path().join("card0/device");
+        let c1 = fake_drm.path().join("card1/device");
+        fs::create_dir_all(&c0).unwrap();
+        fs::create_dir_all(&c1).unwrap();
+        fs::write(c0.join("mem_info_gtt_used"), "0\n").unwrap();
+        fs::write(c0.join("mem_info_gtt_total"), format!("{}\n", 14 * gib)).unwrap();
+        fs::write(c0.join("mem_info_vram_used"), "0\n").unwrap();
+        fs::write(c0.join("mem_info_vram_total"), format!("{}\n", 512 * (1u64 << 20))).unwrap();
+        fs::write(c1.join("mem_info_gtt_used"), "0\n").unwrap();
+        fs::write(c1.join("mem_info_gtt_total"), format!("{}\n", 14 * gib)).unwrap();
+        fs::write(c1.join("mem_info_vram_used"), format!("{}\n", 200 * (1u64 << 20))).unwrap();
+        fs::write(c1.join("mem_info_vram_total"), format!("{}\n", 32 * gib)).unwrap();
+        let (pref_gtt, pref_vram) = read_preferred_drm_mem_at(fake_drm.path());
+        assert_eq!(pref_gtt.as_ref().unwrap().card, "card1");
+        assert_eq!(pref_vram.as_ref().unwrap().card, "card1");
+        assert_eq!(pref_vram.as_ref().unwrap().total, 32 * gib);
 
         // 7. MEDIUM-2 regression: tiny CPU smoke run (cpu_est=0.01 GiB) passes on 16 GiB VM despite default persist=28
         let ok_cpu_tiny = preflight_memory_guard_with("eval", 28, 16, false, 0.01, Some(12 * gib), Some(16 * gib), None, None).unwrap();

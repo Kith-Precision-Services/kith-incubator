@@ -30,25 +30,49 @@ pub struct Cfg {
     pub hidden: usize,
     pub layers: usize,
     pub heads: usize,
+    /// Number of KV heads for GQA (`0` or equal to `heads` means standard MHA).
+    pub kv_heads: usize,
     pub head_dim: usize,
     pub ffn: usize,
     pub eps: f64,
     pub theta: f64,
+    /// When `true`, apply per-head RMSNorm (`blocks.{i}.{q_norm,k_norm}.weight`) before RoPE.
+    pub qk_norm: bool,
 }
 
 impl Cfg {
-    /// From a checkpoint's `cfg` (NanoModelConfig.__dict__); its RoPE base is 10000, fixed in its code.
+    /// Effective KV head count (defaults to `self.heads` when `kv_heads == 0`).
+    pub fn effective_kv_heads(&self) -> usize {
+        if self.kv_heads == 0 {
+            self.heads
+        } else {
+            self.kv_heads
+        }
+    }
+
+    /// From a checkpoint's `cfg` (NanoModelConfig.__dict__ or Qwen3/Nano v3 trunk config).
     pub fn from_json(v: &serde_json::Value) -> Result<Cfg> {
         let u = |k: &str| v.get(k).and_then(|x| x.as_u64()).map(|x| x as usize).with_context(|| format!("cfg.{k}"));
+        let heads = u("n_heads")?;
+        let kv_heads = v
+            .get("n_kv_heads")
+            .or_else(|| v.get("num_key_value_heads"))
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .unwrap_or(heads);
+        let qk_norm = v.get("qk_norm").and_then(|x| x.as_bool()).unwrap_or(false);
+        let theta = v.get("rope_theta").and_then(|x| x.as_f64()).unwrap_or(10000.0);
         Ok(Cfg {
             vocab: u("vocab_size")?,
             hidden: u("hidden_size")?,
             layers: u("n_layers")?,
-            heads: u("n_heads")?,
+            heads,
+            kv_heads,
             head_dim: u("head_dim")?,
             ffn: u("intermediate_size")?,
             eps: v.get("rms_eps").and_then(|x| x.as_f64()).unwrap_or(1e-5),
-            theta: 10000.0,
+            theta,
+            qk_norm,
         })
     }
 
@@ -59,6 +83,10 @@ impl Cfg {
             for m in ["attn_norm", "qkv", "o", "mlp_norm", "gate", "up", "down"] {
                 out.push(format!("blocks.{i}.{m}.weight"));
             }
+            if self.qk_norm {
+                out.push(format!("blocks.{i}.q_norm.weight"));
+                out.push(format!("blocks.{i}.k_norm.weight"));
+            }
         }
         out.push("final_norm.weight".into());
         out
@@ -66,13 +94,19 @@ impl Cfg {
 
     /// The torch shape of a body parameter.
     pub fn shape(&self, name: &str) -> Result<Vec<usize>> {
-        let (h, nd, f) = (self.hidden, self.heads * self.head_dim, self.ffn);
+        let (h, nd, nkv_d, f) = (
+            self.hidden,
+            self.heads * self.head_dim,
+            self.effective_kv_heads() * self.head_dim,
+            self.ffn,
+        );
         let m = name.trim_end_matches(".weight").rsplit('.').next().unwrap_or("");
         Ok(match (name, m) {
             ("embed.weight", _) => vec![self.vocab, h],
             ("final_norm.weight", _) => vec![h],
             (_, "attn_norm" | "mlp_norm") => vec![h],
-            (_, "qkv") => vec![3 * nd, h],
+            (_, "q_norm" | "k_norm") => vec![self.head_dim],
+            (_, "qkv") => vec![nd + 2 * nkv_d, h],
             (_, "o") => vec![h, nd],
             (_, "gate" | "up") => vec![f, h],
             (_, "down") => vec![h, f],
@@ -119,15 +153,40 @@ impl Body {
             let t = tape.leaf(&format!("nano.{n}"), &want, dtype, &w.data, Life::Persistent, trainable)?;
             params.insert(n, t);
         }
-        let attn_tiles = if crate::lift::on(crate::lift::Lift::AttnTiles).map_err(|e| anyhow::anyhow!("{e}"))? {
-            Some(match std::env::var("NANO_ATTN_TILES_FROM_T") {
+        let attn_tiles = Self::resolve_attn_tiles()?;
+        Ok(Body { cfg, params, attn_tiles })
+    }
+
+    /// Stream every body tensor directly from an `MmapArchive` as `f32` onto `tape` (peak host RAM ~1 tensor).
+    pub fn load_from_archive<D: Device + 'static>(
+        tape: &mut Tape<D>,
+        cfg: Cfg,
+        archive: &super::infer::bundle::MmapArchive,
+        prefix: &str,
+        trainable: bool,
+    ) -> Result<Body> {
+        let mut params = BTreeMap::new();
+        for n in cfg.names() {
+            let want = cfg.shape(&n)?;
+            let (_, data) = archive
+                .read_f32(&format!("{prefix}{n}"), Some(&want))
+                .with_context(|| format!("load body tensor {prefix}{n}"))?;
+            let t = tape.leaf_f32(&format!("nano.{n}"), &want, &data, Life::Persistent, trainable)?;
+            params.insert(n, t);
+        }
+        let attn_tiles = Self::resolve_attn_tiles()?;
+        Ok(Body { cfg, params, attn_tiles })
+    }
+
+    fn resolve_attn_tiles() -> Result<Option<usize>> {
+        if crate::lift::on(crate::lift::Lift::AttnTiles).map_err(|e| anyhow::anyhow!("{e}"))? {
+            Ok(Some(match std::env::var("NANO_ATTN_TILES_FROM_T") {
                 Ok(v) => v.parse::<usize>().ok().filter(|&n| n >= 1).with_context(|| format!("NANO_ATTN_TILES_FROM_T={v} is not a length of 1 or more"))?,
                 Err(_) => ATTN_TILES_FROM_T,
-            })
+            }))
         } else {
-            None
-        };
-        Ok(Body { cfg, params, attn_tiles })
+            Ok(None)
+        }
     }
 
     fn p(&self, name: &str) -> &Tensor {
@@ -249,6 +308,10 @@ impl Body {
         for m in ["attn_norm", "qkv", "o", "mlp_norm", "gate", "up", "down"] {
             w.insert(m, self.p(&format!("blocks.{i}.{m}.weight")).clone());
         }
+        if self.cfg.qk_norm {
+            w.insert("q_norm", self.p(&format!("blocks.{i}.q_norm.weight")).clone());
+            w.insert("k_norm", self.p(&format!("blocks.{i}.k_norm.weight")).clone());
+        }
         if let Some(params) = lora_params {
             for m in ["qkv", "o", "gate", "up", "down"] {
                 if let (Some(a), Some(b)) = (params.get(&format!("b{i}_{m}_A")), params.get(&format!("b{i}_{m}_B"))) {
@@ -293,6 +356,10 @@ pub struct Ckpt {
 impl Ckpt {
     pub const OFF: Ckpt = Ckpt { frozen: false, upper_from_t: usize::MAX };
 
+    /// Every block (both frozen and adapter blocks) checkpointed: frees each block's intermediates
+    /// immediately on no-grad forwards (`eval_split`, Phase A) at zero recompute cost.
+    pub const ALL: Ckpt = Ckpt { frozen: true, upper_from_t: 0 };
+
     /// Frozen blocks always held; adapter blocks held from `t` tokens.
     pub fn long_rows(t: usize) -> Ckpt {
         Ckpt { frozen: true, upper_from_t: t }
@@ -312,7 +379,10 @@ struct BlockW {
 /// One block of model weights (and lora_well's delta where `bw` has a room), op for op as its torch block.
 fn block<D: Device + 'static>(tape: &mut Tape<D>, bw: &BlockW, x: &Tensor, cos: &Tensor, sin: &Tensor, rot: &Tensor) -> Result<Tensor> {
     let c = &bw.cfg;
-    let (t, n, d) = (x.shape[0], c.heads, c.head_dim);
+    let (t, n, n_kv, d) = (x.shape[0], c.heads, c.effective_kv_heads(), c.head_dim);
+    if n_kv == 0 || n % n_kv != 0 {
+        bail!("body block: n_heads ({n}) must be a positive multiple of kv_heads ({n_kv})");
+    }
     let lin = |tape: &mut Tape<D>, x: &Tensor, m: &str| -> Result<Tensor> {
         let y = lin(tape, x, &bw.w[m])?;
         match bw.lora.get(m) {
@@ -329,24 +399,58 @@ fn block<D: Device + 'static>(tape: &mut Tape<D>, bw: &BlockW, x: &Tensor, cos: 
     let scale = (d as f64).powf(-0.5);
     let a = rms(tape, x, &bw.w["attn_norm"], c.eps)?;
     let qkv = lin(tape, &a, "qkv")?;
-    let qkv = tape.op(Op::Reshape { shape: Rc::from(vec![t, 3, n, d]) }, &[&qkv])?;
-    let qkv = tape.op(Op::Permute { perm: Rc::from(vec![1usize, 2, 0, 3]) }, &[&qkv])?;
-    let qkv = tape.op(Op::Reshape { shape: Rc::from(vec![3, n * t * d]) }, &[&qkv])?;
-    let part = |tape: &mut Tape<D>, j: u32| -> Result<Tensor> {
-        let p = tape.op(Op::GetRows { ids: Rc::from(vec![j]) }, &[&qkv])?;
-        Ok(tape.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&p])?)
-    };
-    let (q, k, v) = (part(tape, 0)?, part(tape, 1)?, part(tape, 2)?);
-    let q = rope(tape, &q, cos, sin, rot, n, t, d)?;
-    let k = rope(tape, &k, cos, sin, rot, n, t, d)?;
-    let y = if bw.tiles.is_some_and(|from| t >= from) {
-        tape.op(Op::Attention { scale }, &[&q, &k, &v])?
+    let (mut q, mut k, v) = if n_kv == n {
+        let qkv = tape.op(Op::Reshape { shape: Rc::from(vec![t, 3, n, d]) }, &[&qkv])?;
+        let qkv = tape.op(Op::Permute { perm: Rc::from(vec![1usize, 2, 0, 3]) }, &[&qkv])?;
+        let qkv = tape.op(Op::Reshape { shape: Rc::from(vec![3, n * t * d]) }, &[&qkv])?;
+        let part = |tape: &mut Tape<D>, j: u32| -> Result<Tensor> {
+            let p = tape.op(Op::GetRows { ids: Rc::from(vec![j]) }, &[&qkv])?;
+            Ok(tape.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&p])?)
+        };
+        (part(tape, 0)?, part(tape, 1)?, part(tape, 2)?)
     } else {
-        let s = tape.op(Op::Bmm { ta: false, tb: true }, &[&q, &k])?;
+        let total_h = n + 2 * n_kv;
+        let qkv = tape.op(Op::Reshape { shape: Rc::from(vec![t, total_h, d]) }, &[&qkv])?;
+        let qkv = tape.op(Op::Permute { perm: Rc::from(vec![1usize, 0, 2]) }, &[&qkv])?;
+        let qkv = tape.op(Op::Reshape { shape: Rc::from(vec![total_h, t * d]) }, &[&qkv])?;
+        let slice_h = |tape: &mut Tape<D>, start: usize, cnt: usize| -> Result<Tensor> {
+            let ids: Vec<u32> = (start..start + cnt).map(|h| h as u32).collect();
+            let p = tape.op(Op::GetRows { ids: Rc::from(ids) }, &[&qkv])?;
+            Ok(tape.op(Op::Reshape { shape: Rc::from(vec![cnt, t, d]) }, &[&p])?)
+        };
+        (slice_h(tape, 0, n)?, slice_h(tape, n, n_kv)?, slice_h(tape, n + n_kv, n_kv)?)
+    };
+    if c.qk_norm {
+        let q2 = tape.op(Op::Reshape { shape: Rc::from(vec![n * t, d]) }, &[&q])?;
+        let q2 = rms(tape, &q2, &bw.w["q_norm"], c.eps)?;
+        q = tape.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&q2])?;
+        let k2 = tape.op(Op::Reshape { shape: Rc::from(vec![n_kv * t, d]) }, &[&k])?;
+        let k2 = rms(tape, &k2, &bw.w["k_norm"], c.eps)?;
+        k = tape.op(Op::Reshape { shape: Rc::from(vec![n_kv, t, d]) }, &[&k2])?;
+    }
+    let q = rope(tape, &q, cos, sin, rot, n, t, d)?;
+    let k = rope(tape, &k, cos, sin, rot, n_kv, t, d)?;
+    let (k_att, v_att) = if n_kv == n {
+        (k, v)
+    } else {
+        let gqa = n / n_kv;
+        let gqa_ids: Rc<[u32]> = Rc::from((0..n).map(|h| (h / gqa) as u32).collect::<Vec<_>>());
+        let kf = tape.op(Op::Reshape { shape: Rc::from(vec![n_kv, t * d]) }, &[&k])?;
+        let ke = tape.op(Op::GetRows { ids: gqa_ids.clone() }, &[&kf])?;
+        let ke = tape.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&ke])?;
+        let vf = tape.op(Op::Reshape { shape: Rc::from(vec![n_kv, t * d]) }, &[&v])?;
+        let ve = tape.op(Op::GetRows { ids: gqa_ids }, &[&vf])?;
+        let ve = tape.op(Op::Reshape { shape: Rc::from(vec![n, t, d]) }, &[&ve])?;
+        (ke, ve)
+    };
+    let y = if bw.tiles.is_some_and(|from| t >= from) {
+        tape.op(Op::Attention { scale }, &[&q, &k_att, &v_att])?
+    } else {
+        let s = tape.op(Op::Bmm { ta: false, tb: true }, &[&q, &k_att])?;
         let s = tape.op(Op::Scale(scale), &[&s])?;
         let s = tape.op(Op::Mask { kind: MaskKind::Causal { offset: 0 } }, &[&s])?;
         let att = tape.op(Op::SoftmaxSink, &[&s])?;
-        tape.op(Op::Bmm { ta: false, tb: false }, &[&att, &v])?
+        tape.op(Op::Bmm { ta: false, tb: false }, &[&att, &v_att])?
     };
     let y = tape.op(Op::Permute { perm: Rc::from(vec![1usize, 0, 2]) }, &[&y])?;
     let y = tape.op(Op::Reshape { shape: Rc::from(vec![t, n * d]) }, &[&y])?;

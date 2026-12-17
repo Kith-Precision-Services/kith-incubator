@@ -78,12 +78,12 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
     );
     let cm_bf16 = coopmat && bf16;
 
-    const DP: [&str; 15] = [
-        "nano_ops", "mm", "elt", "rows", "acc", "sitstep", "skinny", "thin",
+    const DP: [&str; 16] = [
+        "nano_ops", "mm", "mm_f16", "elt", "rows", "acc", "sitstep", "skinny", "thin",
         "grouped", "grouped_mm", "grouped_dw", "head", "expert_fold", "attn_tile", "attn_tile_bwd",
     ];
     let plain = [
-        "sconv", "nano_ops", "mm", "elt", "rows", "acc", "sitstep", "skinny", "thin",
+        "sconv", "nano_ops", "mm", "mm_f16", "elt", "rows", "acc", "sitstep", "skinny", "thin",
         "grouped", "grouped_mm", "grouped_dw", "head", "expert_fold", "cvt16",
         "attn_tile", "attn_tile_bwd", "matmul_bf16u16_f32",
     ];

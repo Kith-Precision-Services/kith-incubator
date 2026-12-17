@@ -35,6 +35,8 @@ pub mod spv {
     pub const SITSTEP: &[u8] = spv!("sitstep");
     pub const NANO_OPS_DP: &[u8] = spv!("nano_ops_dp");
     pub const MM_DP: &[u8] = spv!("mm_dp");
+    pub const MM_F16: &[u8] = spv!("mm_f16");
+    pub const MM_F16_DP: &[u8] = spv!("mm_f16_dp");
     pub const ELT_DP: &[u8] = spv!("elt_dp");
     pub const ROWS_DP: &[u8] = spv!("rows_dp");
     pub const ACC_DP: &[u8] = spv!("acc_dp");

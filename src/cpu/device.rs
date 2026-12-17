@@ -33,10 +33,17 @@ impl<R: Real> CpuDevice<R> {
     }
 
     fn data(&self, t: &Tensor) -> Result<&[R]> {
-        self.bufs
+        let b = self
+            .bufs
             .get(&t.id)
-            .map(|b| b.data.as_slice())
-            .ok_or_else(|| CoreError::Device(format!("no buffer {}", t.id)))
+            .ok_or_else(|| CoreError::Device(format!("no buffer {}", t.id)))?;
+        if matches!(b.dtype, DType::U8 | DType::F16) {
+            return Err(CoreError::Device(format!(
+                "buffer {} is {:?} (packed raw storage; not accessible as dense slice)",
+                t.id, b.dtype
+            )));
+        }
+        Ok(b.data.as_slice())
     }
 
     fn raw_bytes(&self, t: &Tensor) -> Result<&[u8]> {
@@ -101,12 +108,13 @@ impl<R: Real> Device for CpuDevice<R> {
     fn alloc(&mut self, name: &str, shape: &[usize], dtype: DType, life: Life) -> Result<Tensor> {
         let n = crate::core::numel(shape);
         let id = self.arena.alloc(name, n * dtype.size(), life)?;
+        let is_raw = matches!(dtype, DType::U8 | DType::F16);
         self.bufs.insert(
             id,
             Buf {
                 dtype,
-                data: if dtype == DType::U8 { Vec::new() } else { vec![R::zero(); n] },
-                raw: if dtype == DType::U8 { vec![0u8; n] } else { Vec::new() },
+                data: if is_raw { Vec::new() } else { vec![R::zero(); n] },
+                raw: if is_raw { vec![0u8; n * dtype.size()] } else { Vec::new() },
             },
         );
         Ok(Tensor {
@@ -127,6 +135,20 @@ impl<R: Real> Device for CpuDevice<R> {
             .bufs
             .get_mut(&t.id)
             .ok_or_else(|| CoreError::Device(format!("no buffer {}", t.id)))?;
+        if buf.dtype == DType::F16 {
+            let n = buf.raw.len() / 2;
+            if data.len() != n {
+                return Err(CoreError::Device(format!(
+                    "upload of {} values into {} f16 elements",
+                    data.len(),
+                    n
+                )));
+            }
+            for (dst, &v) in buf.raw.chunks_exact_mut(2).zip(data) {
+                dst.copy_from_slice(&half::f16::from_f64(v).to_le_bytes());
+            }
+            return Ok(());
+        }
         if data.len() != buf.data.len() {
             return Err(CoreError::Device(format!(
                 "upload of {} values into {}",
@@ -169,8 +191,11 @@ impl<R: Real> Device for CpuDevice<R> {
             .bufs
             .get_mut(&t.id)
             .ok_or_else(|| CoreError::Device(format!("no buffer {}", t.id)))?;
-        if buf.dtype != DType::U8 {
-            return Err(CoreError::Device(format!("upload_bytes requires U8 buffer, got {:?}", buf.dtype)));
+        if !matches!(buf.dtype, DType::U8 | DType::F16) {
+            return Err(CoreError::Device(format!(
+                "upload_bytes requires U8 or F16 buffer, got {:?}",
+                buf.dtype
+            )));
         }
         if data.len() != buf.raw.len() {
             return Err(CoreError::Device(format!("upload_bytes of {} bytes into {}", data.len(), buf.raw.len())));
@@ -180,11 +205,154 @@ impl<R: Real> Device for CpuDevice<R> {
     }
 
     fn download(&self, t: &Tensor) -> Result<Vec<f64>> {
+        let buf = self
+            .bufs
+            .get(&t.id)
+            .ok_or_else(|| CoreError::Device(format!("no buffer {}", t.id)))?;
+        if buf.dtype == DType::F16 {
+            return Ok(buf
+                .raw
+                .chunks_exact(2)
+                .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f64())
+                .collect());
+        }
         Ok(self.data(t)?.iter().map(|v| v.to_f64()).collect())
     }
 
     fn forward(&mut self, op: &Op, ins: &[&Tensor], out: &Tensor) -> Result<()> {
         match op {
+            Op::Matmul { ta: false, tb: true } if ins[1].dtype == DType::F16 => {
+                if ins[0].shape.len() != 2 || ins[1].shape.len() != 2 {
+                    return Err(CoreError::Device(format!(
+                        "matmul f16 requires 2D inputs, got {:?} and {:?}",
+                        ins[0].shape, ins[1].shape
+                    )));
+                }
+                let (m, k) = (ins[0].shape[0], ins[0].shape[1]);
+                let (n, k2) = (ins[1].shape[0], ins[1].shape[1]);
+                if k != k2 || out.shape != [m, n] {
+                    return Err(CoreError::Device(format!(
+                        "matmul f16 shape mismatch: [{m}, {k}] x [{n}, {k2}]^T -> {:?}",
+                        out.shape
+                    )));
+                }
+                if m == 0 || n == 0 || k == 0 {
+                    let buf = self
+                        .bufs
+                        .get_mut(&out.id)
+                        .ok_or_else(|| CoreError::Device(format!("no buffer {}", out.id)))?;
+                    buf.data.fill(R::zero());
+                    return Ok(());
+                }
+                let a = self.data(ins[0])?;
+                let b_raw = self.raw_bytes(ins[1])?;
+                let expect_bytes = n
+                    .checked_mul(k)
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(|| CoreError::Device(format!("matmul f16 size overflow: [{n}, {k}]")))?;
+                if b_raw.len() != expect_bytes {
+                    return Err(CoreError::Device(format!(
+                        "matmul f16 raw weight length {} != {expect_bytes}",
+                        b_raw.len()
+                    )));
+                }
+                let mut y = vec![0.0f32; m * n];
+                let a_f32: Vec<f32> = a.iter().map(|v| v.to_f64() as f32).collect();
+                let n_threads = if m.saturating_mul(n).saturating_mul(k) >= 65_536 {
+                    std::thread::available_parallelism()
+                        .map(|p| p.get())
+                        .unwrap_or(1)
+                        .clamp(1, 16)
+                } else {
+                    1
+                };
+                if n_threads <= 1 {
+                    for mi in 0..m {
+                        let arow = &a_f32[mi * k..(mi + 1) * k];
+                        for ni in 0..n {
+                            let brow = &b_raw[ni * k * 2..(ni + 1) * k * 2];
+                            let mut acc = 0.0f32;
+                            for ki in 0..k {
+                                let w = half::f16::from_le_bytes([brow[ki * 2], brow[ki * 2 + 1]]).to_f32();
+                                acc += arow[ki] * w;
+                            }
+                            y[mi * n + ni] = acc;
+                        }
+                    }
+                } else if m >= n_threads {
+                    let rows_per = m.div_ceil(n_threads);
+                    std::thread::scope(|s| {
+                        for (ci, y_chunk) in y.chunks_mut(rows_per * n).enumerate() {
+                            let r0 = ci * rows_per;
+                            let r_cnt = y_chunk.len() / n;
+                            let a_ref = &a_f32[r0 * k..(r0 + r_cnt) * k];
+                            s.spawn(move || {
+                                for lr in 0..r_cnt {
+                                    let arow = &a_ref[lr * k..(lr + 1) * k];
+                                    let yrow = &mut y_chunk[lr * n..(lr + 1) * n];
+                                    for ni in 0..n {
+                                        let brow = &b_raw[ni * k * 2..(ni + 1) * k * 2];
+                                        let mut acc = 0.0f32;
+                                        for ki in 0..k {
+                                            let w = half::f16::from_le_bytes([brow[ki * 2], brow[ki * 2 + 1]]).to_f32();
+                                            acc += arow[ki] * w;
+                                        }
+                                        yrow[ni] = acc;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    // Small M (including M = 1): parallelize across N columns!
+                    let cols_per = n.div_ceil(n_threads);
+                    let mut partials: Vec<(usize, Vec<f32>)> = Vec::new();
+                    std::thread::scope(|s| {
+                        let mut handles = Vec::new();
+                        let mut c0 = 0usize;
+                        while c0 < n {
+                            let c1 = (c0 + cols_per).min(n);
+                            let a_ref = a_f32.as_slice();
+                            handles.push(s.spawn(move || {
+                                let nc = c1 - c0;
+                                let mut out_c = vec![0.0f32; m * nc];
+                                for mi in 0..m {
+                                    let arow = &a_ref[mi * k..(mi + 1) * k];
+                                    for (li, ni) in (c0..c1).enumerate() {
+                                        let brow = &b_raw[ni * k * 2..(ni + 1) * k * 2];
+                                        let mut acc = 0.0f32;
+                                        for ki in 0..k {
+                                            let w = half::f16::from_le_bytes([brow[ki * 2], brow[ki * 2 + 1]]).to_f32();
+                                            acc += arow[ki] * w;
+                                        }
+                                        out_c[mi * nc + li] = acc;
+                                    }
+                                }
+                                (c0, out_c)
+                            }));
+                            c0 = c1;
+                        }
+                        for h in handles {
+                            partials.push(h.join().expect("cpu f16 matmul worker panicked"));
+                        }
+                    });
+                    for (c0, out_c) in partials {
+                        let nc = out_c.len() / m;
+                        for mi in 0..m {
+                            y[mi * n + c0..mi * n + c0 + nc]
+                                .copy_from_slice(&out_c[mi * nc..(mi + 1) * nc]);
+                        }
+                    }
+                }
+                let buf = self
+                    .bufs
+                    .get_mut(&out.id)
+                    .ok_or_else(|| CoreError::Device(format!("no buffer {}", out.id)))?;
+                for (d, v) in buf.data.iter_mut().zip(y) {
+                    *d = R::from_f64(v as f64).round_to(buf.dtype);
+                }
+                return Ok(());
+            }
             Op::GroupedMatmulMxfp4 { ids, e, n, k }
             | Op::GroupedMatmulIq2Xxs { ids, e, n, k }
             | Op::GroupedMatmulIq2S { ids, e, n, k } => {

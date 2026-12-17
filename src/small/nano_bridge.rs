@@ -67,6 +67,12 @@ pub trait SmallGenerator: Send + Sync + 'static {
     fn extract_decide_hidden(&self, _req: &SmallDecideRequest) -> Result<Option<Vec<f32>>> {
         Ok(None)
     }
+
+    /// Optional fixed loop pass count required by this generative architecture (e.g. `Some(3)`
+    /// for fixed-K `6..18 × 3` looped bodies).
+    fn fixed_loop_passes(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Immutable startup metadata cached from `NanoEngine` for lock-free `GET /health`.
@@ -663,6 +669,8 @@ pub(crate) fn eval_decide_on_engine<D: Device>(
         questions,
         temps: req.temps.clone(),
         want_why: Some(false),
+        media: Vec::new(),
+        loop_passes: None,
     };
     let resp = engine.decide(&advise_req)?;
     let Some(ans) = resp.answers.get(&qid) else {
@@ -743,6 +751,8 @@ fn probe_mode_on_engine<D: Device>(
             questions: qs,
             temps: None,
             want_why: Some(false),
+            media: Vec::new(),
+            loop_passes: None,
         })?;
         if let Some(ans) = resp.answers.get("which_tool") {
             if let Some(conf) = ans.get("confidence").and_then(|v| v.as_f64()) {
@@ -780,6 +790,8 @@ fn probe_mode_on_engine<D: Device>(
             questions: qs,
             temps: None,
             want_why: Some(false),
+            media: Vec::new(),
+            loop_passes: None,
         })?;
         if let Some(ans) = resp.answers.get("urgency") {
             if let Some(sc) = ans.get("score").and_then(|v| v.as_f64()) {
@@ -810,6 +822,8 @@ fn critic_negation_on_engine<D: Device>(
         questions: qs,
         temps: None,
         want_why: Some(false),
+        media: Vec::new(),
+        loop_passes: None,
     })?;
     Ok(resp
         .answers
@@ -832,6 +846,9 @@ impl SmallBackend for EmbeddedNanoBackend {
         if self.meta.ns_organ_on {
             substrates.push("ns_enc".to_string());
         }
+        if let Some(k) = self.fixed_loop_passes() {
+            substrates.push(format!("loop_passes:{k}"));
+        }
         let dev = if self.meta.device_label.is_empty() {
             device_label.to_string()
         } else {
@@ -851,6 +868,10 @@ impl SmallBackend for EmbeddedNanoBackend {
 
     fn supports_chat_generation(&self) -> bool {
         self.generator.is_some()
+    }
+
+    fn fixed_loop_passes(&self) -> Option<usize> {
+        self.generator.as_ref().and_then(|g| g.fixed_loop_passes())
     }
 
     fn eval_decide(&self, req: &SmallDecideRequest, pack: &ChartPack) -> Result<SmallDecideEval> {
@@ -1216,7 +1237,10 @@ pub(crate) mod tests {
                 max_seq: 64,
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
+                n_kv_heads: None,
+                qk_norm: false,
             },
+            gemma4: None,
             loop_cfg: None,
             active_heads: vec![
                 "choice_head".into(),

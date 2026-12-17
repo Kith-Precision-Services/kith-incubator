@@ -231,7 +231,10 @@ pub struct ChordSitConfig {
     pub lr_head: f64,
     pub lr_gate: f64,
     pub l2_reg: f64,
-    pub loop_passes: usize,
+    /// Optional explicit middle loop pass override (`>= 1`); `None` resolves to `gen.effective_loop_passes()`
+    /// (native `cfg.loop_num_passes`, e.g. `K = 3`) so Stage-3 training matches `serve-small` 1:1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loop_passes: Option<usize>,
     pub branch: FinalBranch,
 }
 
@@ -248,7 +251,7 @@ impl Default for ChordSitConfig {
             lr_head: 5e-2,
             lr_gate: 5e-2,
             l2_reg: 1e-3,
-            loop_passes: 2,
+            loop_passes: None,
             branch: FinalBranch::Deterministic,
         }
     }
@@ -277,8 +280,8 @@ impl ChordSitConfig {
         if !self.l2_reg.is_finite() || self.l2_reg < 0.0 {
             bail!("chord_sit.l2_reg must be finite >= 0");
         }
-        if self.loop_passes == 0 {
-            bail!("chord_sit.loop_passes must be >= 1");
+        if self.loop_passes == Some(0) {
+            bail!("chord_sit.loop_passes must be >= 1 when set");
         }
         Ok(())
     }
@@ -289,6 +292,8 @@ pub struct ChordSitSummary {
     pub head_name: String,
     pub labels: Vec<String>,
     pub hidden_dim: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_passes: Option<usize>,
     pub train_rows: usize,
     pub nano_paired_rows: usize,
     pub nano_weights_modified: bool,
@@ -438,7 +443,11 @@ pub fn run_chord_sit(
                         row.id
                     )
                 })?;
-                g.score_decide_hidden(None, &row.prompt_text(), cfg.branch, cfg.loop_passes)?
+                let lp = cfg
+                    .loop_passes
+                    .unwrap_or_else(|| g.effective_loop_passes())
+                    .max(1);
+                g.score_decide_hidden(None, &row.prompt_text(), cfg.branch, lp)?
                     .hidden
             }
         };
@@ -709,6 +718,9 @@ pub fn run_chord_sit(
         head_name: cfg.head_name.clone(),
         labels,
         hidden_dim: h_dim,
+        loop_passes: cfg
+            .loop_passes
+            .or_else(|| gen.map(|g| g.effective_loop_passes())),
         train_rows: samples.len(),
         nano_paired_rows: n_pair,
         nano_weights_modified: false,
@@ -762,6 +774,7 @@ pub fn run_small_chord_sit_cli(
                     default_max_tokens: 1,
                     kv_quant,
                     prefill_chunk_size: DEFAULT_PREFILL_CHUNK_SIZE,
+                    override_loop_passes: cfg.loop_passes,
                 },
             )?)
         }
@@ -838,6 +851,7 @@ pub struct DualDepthEvalReport {
     pub head_name: String,
     pub labels: Vec<String>,
     pub calm_label: String,
+    pub loop_passes: usize,
     pub shallow: DecideDepthReport,
     pub deep: DecideDepthReport,
     pub delta_deep_minus_shallow: DualDepthDelta,
@@ -847,7 +861,9 @@ pub struct DualDepthEvalReport {
 pub struct DecideEvalConfig {
     pub head_name: String,
     pub calm_label: String,
-    pub loop_passes: usize,
+    /// Optional explicit middle loop pass override (`>= 1`); `None` resolves to `gen.effective_loop_passes()`
+    /// (native `cfg.loop_num_passes`, e.g. `K = 3`) so Stage-3 eval matches `serve-small` 1:1.
+    pub loop_passes: Option<usize>,
     pub branch: FinalBranch,
     /// Shared history text prepended in the deep pass (when `deep_prefix_ids` is None).
     pub deep_history_text: Option<String>,
@@ -862,7 +878,7 @@ impl Default for DecideEvalConfig {
         Self {
             head_name: "default".to_string(),
             calm_label: "no".to_string(),
-            loop_passes: 2,
+            loop_passes: None,
             branch: FinalBranch::Deterministic,
             deep_history_text: None,
             deep_prefix_ids: None,
@@ -1045,6 +1061,11 @@ fn eval_one_depth(
         None
     };
 
+    let effective_k = cfg
+        .loop_passes
+        .unwrap_or_else(|| gen.effective_loop_passes())
+        .max(1);
+
     for (idx, row) in rows.iter().enumerate() {
         let ext = if use_deep_prefix {
             if let Some(ref pids) = deep_ids {
@@ -1054,18 +1075,18 @@ fn eval_one_depth(
                     pids.clone(),
                     &row.prompt_text(),
                     cfg.branch,
-                    cfg.loop_passes,
+                    effective_k,
                 )?
             } else {
                 gen.score_decide_hidden(
                     cfg.deep_history_text.as_deref(),
                     &row.prompt_text(),
                     cfg.branch,
-                    cfg.loop_passes,
+                    effective_k,
                 )?
             }
         } else {
-            gen.score_decide_hidden(None, &row.prompt_text(), cfg.branch, cfg.loop_passes)?
+            gen.score_decide_hidden(None, &row.prompt_text(), cfg.branch, effective_k)?
         };
 
         if ext.prefix_cache_hit {
@@ -1131,9 +1152,13 @@ pub fn run_dual_depth_decide_eval(
     if rows.is_empty() {
         bail!("run_dual_depth_decide_eval: rows must be non-empty");
     }
-    if cfg.loop_passes == 0 {
-        bail!("run_dual_depth_decide_eval: loop_passes must be >= 1");
+    if cfg.loop_passes == Some(0) {
+        bail!("run_dual_depth_decide_eval: loop_passes must be >= 1 when set");
     }
+    let effective_k = cfg
+        .loop_passes
+        .unwrap_or_else(|| gen.effective_loop_passes())
+        .max(1);
     chord.validate()?;
     let head = chord
         .lookup_decide_head(&cfg.head_name, &cfg.head_name)
@@ -1225,6 +1250,7 @@ pub fn run_dual_depth_decide_eval(
         head_name: head.name.clone(),
         labels: head.labels.clone(),
         calm_label: cfg.calm_label.clone(),
+        loop_passes: effective_k,
         shallow,
         deep,
         delta_deep_minus_shallow: delta,
@@ -1249,11 +1275,14 @@ pub fn run_small_decide_eval_cli(
     limit: Option<usize>,
     head_name: &str,
     calm_label: &str,
-    loop_passes: usize,
+    override_loop_passes: Option<usize>,
     branch: FinalBranch,
 ) -> Result<DualDepthEvalReport> {
     if chunk_size == 0 {
         bail!("small-decide-eval: --chunk-size must be >= 1");
+    }
+    if override_loop_passes == Some(0) {
+        bail!("small-decide-eval: --override-loop-passes must be >= 1");
     }
     if history_file.is_none() && history_tokens == 0 {
         bail!("small-decide-eval: --history-tokens must be >= 1 when --history-file is omitted");
@@ -1272,6 +1301,9 @@ pub fn run_small_decide_eval_cli(
         None => None,
     };
     let mcfg = load_and_validate_inkling_cfg("small-decide-eval", model_dir, k_layers)?;
+    let effective_k = override_loop_passes
+        .unwrap_or_else(|| mcfg.loop_num_passes.max(1))
+        .max(1);
     let start_layer = mcfg.num_hidden_layers - k_layers;
     let est_prefix_toks = match deep_history_text.as_deref() {
         Some(txt) => (txt.len() / 3).max(1),
@@ -1285,7 +1317,7 @@ pub fn run_small_decide_eval_cli(
         .max(256);
     let est_deep_seq = est_prefix_toks.saturating_add(est_max_suffix_toks);
     let (g_bytes, s_bytes) =
-        projected_kv_bytes_for_len(&mcfg, start_layer, loop_passes, est_deep_seq, kv_quant);
+        projected_kv_bytes_for_len(&mcfg, start_layer, effective_k, est_deep_seq, kv_quant);
     let kv_gib = (g_bytes.saturating_add(s_bytes)) as f64 / (1024.0 * 1024.0 * 1024.0);
     let _mcfg = preflight_inkling_eval_ram_with_extra(
         "small-decide-eval",
@@ -1304,6 +1336,7 @@ pub fn run_small_decide_eval_cli(
             default_max_tokens: 1,
             kv_quant,
             prefill_chunk_size: chunk_size,
+            override_loop_passes,
         },
     )?;
     let mut nano_engine = match nano_bundle {
@@ -1318,7 +1351,7 @@ pub fn run_small_decide_eval_cli(
     let eval_cfg = DecideEvalConfig {
         head_name: head_name.to_string(),
         calm_label: calm_label.to_string(),
-        loop_passes,
+        loop_passes: Some(effective_k),
         branch,
         deep_history_text,
         deep_prefix_ids: None,
@@ -1570,7 +1603,7 @@ mod tests {
             lr_head: 0.1,
             lr_gate: 0.15,
             l2_reg: 1e-4,
-            loop_passes: 2,
+            loop_passes: None,
             branch: FinalBranch::Deterministic,
         };
         let out_p = std::env::temp_dir().join(format!(
@@ -1614,6 +1647,7 @@ mod tests {
                 default_max_tokens: 1,
                 kv_quant: KvQuantMode::Q8_0,
                 prefill_chunk_size: 8,
+                ..InklingGeneratorOptions::default()
             },
         )
         .unwrap();
@@ -1685,13 +1719,14 @@ mod tests {
         let eval_cfg = DecideEvalConfig {
             head_name: "small_judge".into(),
             calm_label: "no".into(),
-            loop_passes: 2,
+            loop_passes: None,
             branch: FinalBranch::Deterministic,
             deep_history_text: None,
             deep_prefix_ids: Some(deep_ids),
             synthetic_history_tokens: 24,
         };
         let rep = run_dual_depth_decide_eval(&gen, &chord, &rows, None, &eval_cfg).unwrap();
+        assert_eq!(rep.loop_passes, cfg.loop_num_passes);
         assert_eq!(rep.shallow.prefix_tokens, 0);
         assert_eq!(rep.deep.prefix_tokens, 24);
         assert_eq!(rep.deep.prefix_cache_misses, 1);
@@ -1852,6 +1887,7 @@ mod tests {
                 default_max_tokens: 1,
                 kv_quant: KvQuantMode::F32,
                 prefill_chunk_size: 16,
+                ..InklingGeneratorOptions::default()
             },
         )
         .unwrap();
@@ -2059,5 +2095,106 @@ mod tests {
         assert!(infer_labels(&[], &["yes".into(), " ".into()]).is_err());
 
         let _ = fs::remove_dir_all(&bdir);
+    }
+
+    #[test]
+    fn chord_sit_and_decide_eval_default_to_native_k3_and_fail_closed_on_zero() {
+        let mut cfg = tiny_cfg();
+        cfg.loop_num_passes = 3;
+        let body = synthetic_tiny_inkling(&cfg, 919);
+        let tails = InklingDualTailSnapshot::from_body(&body, 2).unwrap();
+        let gen = InklingDualGenerator::spawn_with_options(
+            body,
+            tails,
+            None,
+            InklingGeneratorOptions {
+                default_max_tokens: 1,
+                kv_quant: KvQuantMode::F32,
+                prefill_chunk_size: 8,
+                override_loop_passes: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(gen.effective_loop_passes(), 3);
+
+        let rows = vec![
+            DecideBoardRow {
+                id: "k3_r1".into(),
+                state: "service nominal all checks green".into(),
+                ask: Some("is there an outage?".into()),
+                label: "no".into(),
+                nano_probs: None,
+                small_hidden: None,
+                category: Some("calm".into()),
+                is_calm: Some(true),
+            },
+            DecideBoardRow {
+                id: "k3_r2".into(),
+                state: "fatal crash loop oom killed".into(),
+                ask: Some("is there an outage?".into()),
+                label: "yes".into(),
+                nano_probs: None,
+                small_hidden: None,
+                category: Some("outage".into()),
+                is_calm: Some(false),
+            },
+        ];
+
+        // 1. Default ChordSitConfig (`loop_passes: None`) resolves to native K = 3 and matches explicit Some(3)
+        let sit_default_cfg = ChordSitConfig {
+            head_name: "k3_head".into(),
+            labels: vec!["no".into(), "yes".into()],
+            small_proj_dim: 4,
+            nano_proj_dim: 4,
+            head_epochs: 10,
+            gate_epochs: 5,
+            ..ChordSitConfig::default()
+        };
+        assert_eq!(sit_default_cfg.loop_passes, None);
+        let (chord_def, sum_def) = run_chord_sit(&rows, &sit_default_cfg, Some(&gen), None, None).unwrap();
+        assert_eq!(sum_def.loop_passes, Some(3));
+
+        let sit_k3_cfg = ChordSitConfig {
+            loop_passes: Some(3),
+            ..sit_default_cfg.clone()
+        };
+        let (chord_k3, sum_k3) = run_chord_sit(&rows, &sit_k3_cfg, Some(&gen), None, None).unwrap();
+        assert_eq!(sum_k3.loop_passes, Some(3));
+        assert_eq!(
+            chord_def.decide_heads["k3_head"].cls_w,
+            chord_k3.decide_heads["k3_head"].cls_w,
+            "default loop_passes=None must match explicit K=3 bit-for-bit"
+        );
+
+        // Fail closed on Some(0) in ChordSitConfig
+        let bad_sit = ChordSitConfig {
+            loop_passes: Some(0),
+            ..sit_default_cfg
+        };
+        assert!(run_chord_sit(&rows, &bad_sit, Some(&gen), None, None).is_err());
+
+        // 2. Default DecideEvalConfig (`loop_passes: None`) resolves to native K = 3 and fails closed on Some(0)
+        let eval_def = DecideEvalConfig {
+            head_name: "k3_head".into(),
+            calm_label: "no".into(),
+            synthetic_history_tokens: 12,
+            ..DecideEvalConfig::default()
+        };
+        assert_eq!(eval_def.loop_passes, None);
+        let rep_def = run_dual_depth_decide_eval(&gen, &chord_def, &rows, None, &eval_def).unwrap();
+        assert_eq!(rep_def.loop_passes, 3);
+
+        let eval_k1 = DecideEvalConfig {
+            loop_passes: Some(1),
+            ..eval_def.clone()
+        };
+        let rep_k1 = run_dual_depth_decide_eval(&gen, &chord_def, &rows, None, &eval_k1).unwrap();
+        assert_eq!(rep_k1.loop_passes, 1);
+
+        let bad_eval = DecideEvalConfig {
+            loop_passes: Some(0),
+            ..eval_def
+        };
+        assert!(run_dual_depth_decide_eval(&gen, &chord_def, &rows, None, &bad_eval).is_err());
     }
 }

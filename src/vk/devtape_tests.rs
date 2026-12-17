@@ -101,6 +101,12 @@ pub fn cases() -> Vec<(&'static str, Op, Vec<Vec<usize>>, f64)> {
     c.push(("grouped past a 64 tile", Op::GroupedMatmul { ids: ids(&deep_ids), tw: false }, vec![vec![150, 70], vec![3, 70, 65]], 1.0));
     let wide_ids: Vec<u32> = (0..40u32).map(|r| (r * 7 + r / 5) % 4).collect();
     c.push(("grouped wide tw", Op::GroupedMatmul { ids: ids(&wide_ids), tw: true }, vec![vec![40, 576], vec![4, 288, 576]], 1.0));
+    // Multi-chunk GroupedDw seam (`E=13` across 4 chunks of 4 + tail 1, with unreached experts 3 and 11), both layouts
+    let chunked_ids: Vec<u32> = (0..52u32)
+        .map(|r| [0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 12][(r as usize * 3 + 1) % 11])
+        .collect();
+    c.push(("grouped chunked E13 tw", Op::GroupedMatmul { ids: ids(&chunked_ids), tw: true }, vec![vec![52, 70], vec![13, 65, 70]], 1.0));
+    c.push(("grouped chunked E13", Op::GroupedMatmul { ids: ids(&chunked_ids), tw: false }, vec![vec![52, 70], vec![13, 70, 65]], 1.0));
     c.push(("scatter_add", Op::ScatterAdd { ids: ids(&[0, 2, 2, 5, 0, 0, 3, 2, 5]) }, vec![vec![6, 70], vec![9, 70]], 1.0));
     c.push(("sum_norm its route", Op::SumNorm { eps: 1e-20 }, vec![vec![37, 8]], 1.0));
     c.push(("sum_norm seam", Op::SumNorm { eps: 0.0 }, vec![vec![3, 70]], 1.0));
@@ -134,11 +140,22 @@ pub fn shaped(label: &str, op: &Op, data: &mut [Vec<f64>]) {
 /// The dispatches an op's own map owes (red_each_op_dispatches_its_own_kernels): one kernel forward and kernel + acc a wanted
 /// grad, except the lean head, which owns its walk: PART and COMB forward; backward the two again, then per 64-row chunk DA and
 /// one kernel a wanted grad, then an acc a wanted grad
-pub fn owed_dispatches(op: &Op, shapes: &[Vec<usize>], wanted: u64) -> (u64, u64) {
+/// Owed (forward, backward) dispatches for one op given which inputs want gradients (`want[i]`).
+pub fn owed_dispatches(op: &Op, shapes: &[Vec<usize>], want: &[bool]) -> (u64, u64) {
+    let wanted = want.iter().filter(|&&w| w).count() as u64;
     match op {
         Op::LeanHead { .. } => {
             let chunks = shapes[0][0].div_ceil(64) as u64;
             (2, 2 + chunks * (1 + wanted) + wanted)
+        }
+        Op::GroupedMatmul { .. } => {
+            let dx = u64::from(want.first().copied().unwrap_or(false)) * 2;
+            let dw = if want.get(1).copied().unwrap_or(false) {
+                super::grouped_dw_expert_chunks(shapes[1][0], super::GROUPED_DW_EXPERT_CHUNK).len() as u64 + 1
+            } else {
+                0
+            };
+            (1, dx + dw)
         }
         _ => (1, 2 * wanted),
     }
@@ -1115,6 +1132,172 @@ fn devtape_alias_drop_dedup_and_release_ref_never_double_free() {
     assert!(release_ref(&mut refs, &0xBB), "unaliased buffer frees on first release");
 }
 
+/// Pure unit test (runs without a Vulkan device): proves `validate_pending_buffers` accepts live
+/// handles and fails closed with exact shader/dispatch/binding/handle details on freed or null handles.
+#[test]
+fn devtape_submit_guard_rejects_freed_or_null_vk_buffer() {
+    use std::collections::HashSet;
+    use ash::vk::{self, Handle};
+    use super::{validate_pending_buffers, Pending, Shader};
+
+    let b_live0 = vk::Buffer::from_raw(0x1010);
+    let b_live1 = vk::Buffer::from_raw(0x2020);
+    let b_freed = vk::Buffer::from_raw(0x3030);
+    let live: HashSet<vk::Buffer> = HashSet::from([b_live0, b_live1]);
+
+    let ok_list = vec![
+        Pending {
+            s: Shader::Mm,
+            bufs: vec![(b_live0, 0, vk::WHOLE_SIZE), (b_live1, 0, vk::WHOLE_SIZE), (b_live0, 0, vk::WHOLE_SIZE)],
+            push: vec![],
+            g: [1, 1, 1],
+        },
+    ];
+    validate_pending_buffers(&ok_list, |b| live.contains(&b)).expect("all live handles must pass");
+
+    let stale_list = vec![
+        Pending {
+            s: Shader::Mm,
+            bufs: vec![(b_live0, 0, vk::WHOLE_SIZE), (b_live1, 0, vk::WHOLE_SIZE), (b_live0, 0, vk::WHOLE_SIZE)],
+            push: vec![],
+            g: [1, 1, 1],
+        },
+        Pending {
+            s: Shader::Elt,
+            bufs: vec![
+                (b_live0, 0, vk::WHOLE_SIZE),
+                (b_live1, 0, vk::WHOLE_SIZE),
+                (b_freed, 0, vk::WHOLE_SIZE),
+                (b_live0, 0, vk::WHOLE_SIZE),
+            ],
+            push: vec![],
+            g: [1, 1, 1],
+        },
+    ];
+    let msg = validate_pending_buffers(&stale_list, |b| live.contains(&b))
+        .unwrap_err()
+        .to_string();
+    assert!(msg.contains("dispatch 1/2"), "expected dispatch index in error: {msg}");
+    assert!(msg.contains("Elt"), "expected shader name in error: {msg}");
+    assert!(msg.contains("binding 2/4"), "expected binding index in error: {msg}");
+    assert!(msg.contains("3030"), "expected stale buffer handle in error: {msg}");
+
+    let null_list = vec![Pending {
+        s: Shader::Rows,
+        bufs: vec![(vk::Buffer::null(), 0, vk::WHOLE_SIZE)],
+        push: vec![],
+        g: [1, 1, 1],
+    }];
+    let null_msg = validate_pending_buffers(&null_list, |_| true)
+        .unwrap_err()
+        .to_string();
+    assert!(null_msg.contains("Rows") && null_msg.contains("binding 0/1"), "null handle must fail closed: {null_msg}");
+}
+
+/// Pure unit test (runs without a Vulkan device): proves `ensure_settled_empty` refuses freeing
+/// deferred buffers whenever `pending` or `inflight` is still non-empty.
+#[test]
+fn devtape_settle_invariant_refuses_unflushed_pending_or_inflight() {
+    use super::ensure_settled_empty;
+    ensure_settled_empty(0, 0).expect("empty pending + inflight must pass");
+    let e_p = ensure_settled_empty(3, 0).unwrap_err().to_string();
+    assert!(e_p.contains("pending=3") && e_p.contains("inflight=0"), "{e_p}");
+    let e_i = ensure_settled_empty(0, 2).unwrap_err().to_string();
+    assert!(e_i.contains("pending=0") && e_i.contains("inflight=2"), "{e_i}");
+}
+
+/// Pure unit test (runs without a Vulkan device): verifies F16 buffer sizing is strictly half of F32,
+/// and `mm_f16` / `mm_f16_dp` compiled cleanly to valid SPIR-V with expected push/binding layout.
+#[test]
+fn devtape_mm_f16_words_and_spirv_ready() {
+    use super::{check_vk_download_dtype, label, words_n, Shader};
+    use crate::core::Tensor;
+    assert_eq!(words_n(1024, DType::F32), 1024);
+    assert_eq!(words_n(1024, DType::F16), 512);
+    assert_eq!(words_n(1024, DType::U8), 256);
+    assert_eq!(words_n(1, DType::F16), 1);
+
+    // HIGH-2: VkDevice::download must fail closed on non-F32 tensors (F16/U8/BF16)
+    let mk = |dtype| Tensor { id: 1, shape: vec![4, 4], dtype };
+    check_vk_download_dtype(&mk(DType::F32)).expect("F32 download must succeed");
+    assert!(check_vk_download_dtype(&mk(DType::F16)).is_err(), "F16 download must fail closed");
+    assert!(check_vk_download_dtype(&mk(DType::U8)).is_err(), "U8 download must fail closed");
+    assert!(check_vk_download_dtype(&mk(DType::BF16)).is_err(), "BF16 download must fail closed");
+
+    for dp in [false, true] {
+        let (name, spv, bindings, push_bytes) = Shader::MmF16.spec(dp);
+        assert_eq!(name, "mm_f16");
+        assert_eq!(bindings, 3);
+        assert_eq!(push_bytes, 16);
+        assert!(spv.len() >= 20 && spv.len() % 4 == 0, "mm_f16 dp={dp} SPIR-V must be non-empty");
+        let magic = u32::from_le_bytes([spv[0], spv[1], spv[2], spv[3]]);
+        assert_eq!(magic, 0x0723_0203, "mm_f16 dp={dp} invalid SPIR-V magic");
+    }
+    let push: Vec<u8> = [1u32, 1536, 6144, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    assert_eq!(label(Shader::MmF16, &push, [192, 1, 1]), "mm_f16 1x1536x6144 m0 grid 192");
+
+    // GroupedMatmul dW expert-chunk dispatch accounting matches GROUPED_DW_EXPERT_CHUNK
+    let gm = Op::GroupedMatmul { ids: Rc::from(vec![0u32]), tw: false };
+    assert_eq!(owed_dispatches(&gm, &[vec![4, 8], vec![2, 8, 8]], &[true, true]), (1, 4));
+    assert_eq!(owed_dispatches(&gm, &[vec![4, 8], vec![5, 8, 8]], &[true, true]), (1, 5));
+    assert_eq!(owed_dispatches(&gm, &[vec![4, 8], vec![13, 8, 8]], &[true, true]), (1, 7));
+    assert_eq!(owed_dispatches(&gm, &[vec![4, 8], vec![13, 8, 8]], &[true, false]), (1, 2));
+    assert_eq!(owed_dispatches(&gm, &[vec![4, 8], vec![13, 8, 8]], &[false, true]), (1, 5));
+}
+
+/// Vulkan regression test for the `Device::flush(&mut self)` shadow bug: proves that calling
+/// `<VkDevice as Device>::flush(&mut dev)` flushes recorded dispatches (never a silent no-op),
+/// and that `VkDevice::settle()` / `recorded_one()` (`chunk = 0` at 64 dispatches and `chunk = 4`
+/// across mid-step `settle()`) never frees deferred `vk::Buffer`s while still referenced in `pending`.
+#[test]
+#[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
+fn devtape_device_flush_and_settle_flush_pending_before_freeing_deferred() {
+    let Some(mut dev) = VkDevice::for_test("devtape_device_flush_and_settle", 1 << 22, 1 << 24) else { return };
+    dev.record = true;
+    dev.chunk = 0;
+
+    // 1. `<VkDevice as Device>::flush(&mut dev)` MUST submit pending dispatches and drain inflight.
+    let table = dev.alloc("tbl", &[4, 8], DType::F32, Life::Persistent).unwrap();
+    let table_vals: Vec<f64> = (0..32).map(|i| i as f64 + 1.0).collect();
+    dev.upload(&table, &table_vals).unwrap();
+    let out0 = dev.alloc("out0", &[2, 8], DType::F32, Life::Step).unwrap();
+    dev.forward(&Op::GetRows { ids: Rc::from(vec![1u32, 3]) }, &[&table], &out0).unwrap();
+    assert_eq!(dev.pending.borrow().len(), 1, "recorded GetRows must sit in pending");
+    assert!(!dev.deferred.is_empty(), "GetRows temp ids buffer must sit in deferred while pending");
+    <VkDevice as Device>::flush(&mut dev).unwrap();
+    assert!(dev.pending.borrow().is_empty(), "Device::flush must empty pending on VkDevice");
+    assert!(dev.inflight.borrow().is_empty(), "Device::flush must drain inflight on VkDevice");
+
+    // 2. Exceed the 64-dispatch `chunk = 0` settle boundary with temp-buffer ops (`GetRows` + `Add`):
+    //    previously `settle()` called no-op `Device::flush`, destroying deferred `w` buffers while
+    //    `pending` kept growing past 64 and later crashed/failed `validate_pending_buffers`!
+    let mut cur = out0;
+    for i in 0..80usize {
+        let next = dev.alloc(&format!("r_{i}"), &[2, 8], DType::F32, Life::Step).unwrap();
+        dev.forward(&Op::GetRows { ids: Rc::from(vec![0u32, 2]) }, &[&table], &next).unwrap();
+        let sum = dev.alloc(&format!("s_{i}"), &[2, 8], DType::F32, Life::Step).unwrap();
+        dev.forward(&Op::Add, &[&cur, &next], &sum).unwrap();
+        dev.free(cur.id).unwrap();
+        dev.free(next.id).unwrap();
+        cur = sum;
+    }
+    dev.settle().unwrap();
+    assert!(dev.pending.borrow().is_empty());
+    assert!(dev.inflight.borrow().is_empty());
+    assert!(dev.deferred.is_empty());
+
+    // Verify exact numeric result: row 0 = (table[1] + 80 * table[0]), row 1 = (table[3] + 80 * table[2])
+    let got = dev.download(&cur).unwrap();
+    for j in 0..8 {
+        let want0 = table_vals[8 + j] + 80.0 * table_vals[j];
+        let want1 = table_vals[24 + j] + 80.0 * table_vals[16 + j];
+        assert!((got[j] - want0).abs() < 1e-3, "row0[{j}]: got {} want {want0}", got[j]);
+        assert!((got[8 + j] - want1).abs() < 1e-3, "row1[{j}]: got {} want {want1}", got[8 + j]);
+    }
+    dev.free(cur.id).unwrap();
+    dev.settle().unwrap();
+}
+
 /// Vulkan regression test: dropping a `VkDevice` while live `reshape_view` aliases exist
 /// (e.g. after an early step `Err`) must cleanly deduplicate and never panic with "buffer used after free".
 #[test]
@@ -1322,5 +1505,22 @@ fn devtape_gpt_oss_ops_match_cpu() {
     }
     ct.end_step().unwrap();
     vt.end_step().unwrap();
+}
+
+#[test]
+fn grouped_dw_expert_chunks_covers_exact_range_and_handles_edges() {
+    assert_eq!(super::grouped_dw_expert_chunks(0, 4), Vec::<(usize, usize)>::new());
+    assert_eq!(super::grouped_dw_expert_chunks(3, 4), vec![(0, 3)]);
+    assert_eq!(super::grouped_dw_expert_chunks(4, 4), vec![(0, 4)]);
+    assert_eq!(super::grouped_dw_expert_chunks(13, 4), vec![(0, 4), (4, 4), (8, 4), (12, 1)]);
+    assert_eq!(super::grouped_dw_expert_chunks(48, 4).len(), 12);
+    let mut covered = Vec::new();
+    for (off, cnt) in super::grouped_dw_expert_chunks(48, 4) {
+        assert!((1..=4).contains(&cnt));
+        covered.extend(off..off + cnt);
+    }
+    assert_eq!(covered, (0..48).collect::<Vec<_>>());
+    // chunk == 0 clamps safely to 1 (no infinite loop)
+    assert_eq!(super::grouped_dw_expert_chunks(2, 0), vec![(0, 1), (1, 1)]);
 }
 

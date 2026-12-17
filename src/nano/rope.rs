@@ -85,8 +85,17 @@ impl Tables {
 
     /// The first `t` rows (a shorter run reads the head of a longer table, as torch's arange does).
     pub fn head(&self, t: usize) -> (Vec<f64>, Vec<f64>) {
-        assert!(t <= self.t, "a table of {} rows read for {t}", self.t);
-        (self.cos[..t * self.d].to_vec(), self.sin[..t * self.d].to_vec())
+        self.slice(0, t)
+    }
+
+    /// Rows `start..start + len` of the precomputed RoPE tables.
+    pub fn slice(&self, start: usize, len: usize) -> (Vec<f64>, Vec<f64>) {
+        let end = start.checked_add(len).expect("rope table slice overflow");
+        assert!(end <= self.t, "a table of {} rows read for {start}..{end}", self.t);
+        (
+            self.cos[start * self.d..end * self.d].to_vec(),
+            self.sin[start * self.d..end * self.d].to_vec(),
+        )
     }
 }
 

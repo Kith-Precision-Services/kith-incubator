@@ -268,6 +268,10 @@ pub struct InklingEvalGenSummary {
     pub mode_policy: String,
     pub k_layers: usize,
     pub loop_passes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens_reasoning: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens_deterministic: Option<usize>,
     pub rows_evaluated: usize,
     pub reasoning_rows: usize,
     pub deterministic_rows: usize,
@@ -347,6 +351,8 @@ pub fn run_inkling_eval_gen(
     mode_policy: EvalGenModePolicy,
     loop_passes_override: Option<usize>,
     max_tokens: usize,
+    max_tokens_reasoning: Option<usize>,
+    max_tokens_deterministic: Option<usize>,
     model_dir_label: &str,
     dual_ckpt_label: Option<&str>,
     device_used: &str,
@@ -355,15 +361,28 @@ pub fn run_inkling_eval_gen(
     if rows.is_empty() {
         bail!("run_inkling_eval_gen: rows must be non-empty");
     }
-    if max_tokens == 0 {
-        bail!("run_inkling_eval_gen: max_tokens must be >= 1");
+    if max_tokens == 0 || max_tokens > 4096 {
+        bail!("run_inkling_eval_gen: max_tokens ({max_tokens}) must be in 1..=4096");
+    }
+    if let Some(mr) = max_tokens_reasoning {
+        if mr == 0 || mr > 4096 {
+            bail!("run_inkling_eval_gen: max_tokens_reasoning ({mr}) must be in 1..=4096");
+        }
+    }
+    if let Some(md) = max_tokens_deterministic {
+        if md == 0 || md > 4096 {
+            bail!("run_inkling_eval_gen: max_tokens_deterministic ({md}) must be in 1..=4096");
+        }
     }
     if let Some(lp) = loop_passes_override {
         if lp == 0 {
-            bail!("run_inkling_eval_gen: loop_passes must be >= 1");
+            bail!("run_inkling_eval_gen: override_loop_passes must be >= 1");
         }
     }
     router.validate()?;
+    let effective_k = loop_passes_override
+        .unwrap_or_else(|| gen.effective_loop_passes())
+        .max(1);
 
     let t_all = Instant::now();
     let mut outputs = Vec::with_capacity(rows.len());
@@ -405,7 +424,7 @@ pub fn run_inkling_eval_gen(
         };
 
         let tool_req = row.tool_required.unwrap_or(false);
-        let req = SmallChatRequest {
+        let mut req = SmallChatRequest {
             model: None,
             messages,
             explicit_mode,
@@ -426,17 +445,32 @@ pub fn run_inkling_eval_gen(
             ),
             ..Default::default()
         };
-        let dec = router.route(req.explicit_mode, req.reasoning_effort.as_deref(), &signals)?;
-        let loop_passes = loop_passes_override.unwrap_or(dec.loop_budget).max(1);
+        let dec = router.route_with_fixed_loop_passes(
+            req.explicit_mode,
+            req.reasoning_effort.as_deref(),
+            &signals,
+            Some(effective_k),
+        )?;
+        let row_max_tokens = match dec.branch {
+            FinalBranch::Reasoning => max_tokens_reasoning.unwrap_or(max_tokens),
+            FinalBranch::Deterministic => max_tokens_deterministic.unwrap_or(max_tokens),
+        };
+        req.max_tokens = Some(row_max_tokens);
         let plan = ChatTurnPlan {
             branch: dec.branch,
-            loop_budget: loop_passes,
+            loop_budget: effective_k,
             attempt: 0,
             auto_routed: dec.auto_routed,
             tool_required: req.tool_required,
         };
 
-        let det = gen.generate_detailed(&req, &plan, false)?;
+        let det = gen.generate_detailed_with_loop_passes(
+            &req,
+            &plan,
+            loop_passes_override,
+            false,
+        )?;
+        let loop_passes = det.loop_passes;
         let mode_used = dec.branch.as_str().to_string();
         match dec.branch {
             FinalBranch::Reasoning => {
@@ -509,7 +543,9 @@ pub fn run_inkling_eval_gen(
         kv_quant: gen.kv_quant().as_str().to_string(),
         mode_policy: mode_policy.as_str().to_string(),
         k_layers: gen.k_layers(),
-        loop_passes: loop_passes_override.unwrap_or(gen.cfg().loop_num_passes.max(1)),
+        loop_passes: effective_k,
+        max_tokens_reasoning,
+        max_tokens_deterministic,
         rows_evaluated: outputs.len(),
         reasoning_rows,
         deterministic_rows,
@@ -543,8 +579,10 @@ pub fn run_small_inkling_eval_gen_cli(
     out_jsonl: &Path,
     mode_policy: EvalGenModePolicy,
     k_layers: usize,
-    loop_passes: Option<usize>,
+    override_loop_passes: Option<usize>,
     max_tokens: usize,
+    max_tokens_reasoning: Option<usize>,
+    max_tokens_deterministic: Option<usize>,
     kv_quant: KvQuantMode,
     prefill_chunk_size: usize,
     device: &str,
@@ -555,6 +593,23 @@ pub fn run_small_inkling_eval_gen_cli(
     }
     if max_tokens == 0 || max_tokens > 4096 {
         bail!("small-inkling-eval-gen: --max-tokens ({max_tokens}) must be in 1..=4096");
+    }
+    if let Some(mr) = max_tokens_reasoning {
+        if mr == 0 || mr > 4096 {
+            bail!(
+                "small-inkling-eval-gen: --max-tokens-reasoning ({mr}) must be in 1..=4096"
+            );
+        }
+    }
+    if let Some(md) = max_tokens_deterministic {
+        if md == 0 || md > 4096 {
+            bail!(
+                "small-inkling-eval-gen: --max-tokens-deterministic ({md}) must be in 1..=4096"
+            );
+        }
+    }
+    if override_loop_passes == Some(0) {
+        bail!("small-inkling-eval-gen: --override-loop-passes must be >= 1");
     }
     let device_used = ensure_kv_decode_device("small-inkling-eval-gen", device)?;
     let _cfg = preflight_inkling_eval_ram("small-inkling-eval-gen", model_dir, k_layers)?;
@@ -569,17 +624,20 @@ pub fn run_small_inkling_eval_gen_cli(
             default_max_tokens: max_tokens,
             kv_quant,
             prefill_chunk_size,
+            override_loop_passes,
         },
     )?;
-    let router = AutoModeRouter::default();
+    let router = AutoModeRouter::default().with_fixed_loop_passes(gen.effective_loop_passes());
     let dual_str = dual_ckpt.map(|p| p.display().to_string());
     let (_outs, summary) = run_inkling_eval_gen(
         &gen,
         &router,
         &rows,
         mode_policy,
-        loop_passes,
+        override_loop_passes,
         max_tokens,
+        max_tokens_reasoning,
+        max_tokens_deterministic,
         &model_dir.display().to_string(),
         dual_str.as_deref(),
         device_used,
@@ -734,6 +792,7 @@ pub fn run_inkling_bench_switch(
             default_max_tokens: cfg.gen_tokens,
             kv_quant: cfg.kv_quant,
             prefill_chunk_size: chunk_size,
+            ..InklingGeneratorOptions::default()
         },
     )?;
 
@@ -912,11 +971,15 @@ pub fn build_inkling_generator_for_serve(
     k_layers: usize,
     kv_quant: KvQuantMode,
     default_max_tokens: usize,
+    override_loop_passes: Option<usize>,
 ) -> Result<Arc<InklingDualGenerator>> {
     if default_max_tokens == 0 || default_max_tokens > 4096 {
         bail!(
             "serve-small: --default-max-tokens ({default_max_tokens}) must be in 1..=4096"
         );
+    }
+    if override_loop_passes == Some(0) {
+        bail!("serve-small: --override-loop-passes must be >= 1");
     }
     let _resolved = resolve_small_arch(model_dir, arch)?;
     let _cfg = preflight_inkling_eval_ram("serve-small", model_dir, k_layers)?;
@@ -930,6 +993,7 @@ pub fn build_inkling_generator_for_serve(
             default_max_tokens,
             kv_quant,
             prefill_chunk_size: DEFAULT_PREFILL_CHUNK_SIZE,
+            override_loop_passes,
         },
     )?;
     Ok(Arc::new(gen))
@@ -994,6 +1058,7 @@ impl SmallBackend for StandaloneInklingBackend {
                 "waking.graph".into(),
                 "loop_dance.graph".into(),
                 format!("inkling2_dual_kv:{}", self.gen.kv_quant().as_str()),
+                format!("loop_passes:{}", self.gen.effective_loop_passes()),
             ],
             device: self.device_label.clone(),
         }
@@ -1001,6 +1066,10 @@ impl SmallBackend for StandaloneInklingBackend {
 
     fn supports_chat_generation(&self) -> bool {
         true
+    }
+
+    fn fixed_loop_passes(&self) -> Option<usize> {
+        Some(self.gen.effective_loop_passes())
     }
 
     fn eval_decide(&self, req: &SmallDecideRequest, pack: &ChartPack) -> Result<SmallDecideEval> {
@@ -1281,11 +1350,16 @@ mod tests {
             .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
         assert!(max_q8 < 0.05, "Q8_0 logit error too large: {max_q8}");
 
-        // 4. Direct SWA ring & 512K global KV footprint verification (constant SWA, compressed global)
+        // 4. Direct SWA ring & 512K global KV footprint verification (constant F32 SWA, compressed block-32 Q8_0/Tq4 global)
         let mut swa_v = InklingVisitKv::new_with_quant(&cfg, 0, KvQuantMode::Q8_0);
         let kvw = swa_v.nkv * swa_v.hd;
         let sample = vec![0.25f32; kvw];
         let init_swa_bytes = swa_v.kv_bytes();
+        // SWA ring stays exact F32 regardless of global kv_quant
+        assert_eq!(
+            init_swa_bytes,
+            2 * cfg.sliding_window_size * cfg.swa_num_key_value_heads * cfg.swa_head_dim * 4
+        );
         for _ in 0..64 {
             swa_v.push_token(&sample, &sample);
         }
@@ -1307,11 +1381,167 @@ mod tests {
         cfg_24l.loop_layer_index_start = 6;
         cfg_24l.loop_layer_index_end = 18;
         cfg_24l.sliding = (0..24).map(|i| (i + 1) % 6 != 0).collect(); // 4 global layers: 5, 11, 17, 23
-        let (g_q8, _s_q8) = projected_kv_bytes_for_len(&cfg_24l, 22, 3, 524_288, KvQuantMode::Q8_0);
-        let (g_tq4, _s_tq4) = projected_kv_bytes_for_len(&cfg_24l, 22, 3, 524_288, KvQuantMode::Tq4);
-        let (g_f32, _) = projected_kv_bytes_for_len(&cfg_24l, 22, 3, 524_288, KvQuantMode::F32);
-        assert!(g_q8 < g_f32 / 3, "Q8_0 must compress global KV > 3x");
+        let (g_q8, s_q8) = projected_kv_bytes_for_len(&cfg_24l, 22, 3, 524_288, KvQuantMode::Q8_0);
+        let (g_tq4, s_tq4) = projected_kv_bytes_for_len(&cfg_24l, 22, 3, 524_288, KvQuantMode::Tq4);
+        let (g_f32, s_f32) = projected_kv_bytes_for_len(&cfg_24l, 22, 3, 524_288, KvQuantMode::F32);
+        assert!(g_q8 < g_f32 / 3, "block-32 Q8_0 must compress global KV > 3x");
         assert!(g_tq4 < g_q8, "Tq4 must compress global KV below Q8_0");
+        assert_eq!(s_q8, s_f32, "SWA ring stays exact F32 under Q8_0");
+        assert_eq!(s_tq4, s_f32, "SWA ring stays exact F32 under Tq4");
+    }
+
+    #[test]
+    fn kv_quant_q8_and_tq4_match_f32_multihead_hd128_outliers_and_multistep_decode() {
+        // 1. Direct block-32 Q8_0 outlier isolation at hd=128 (Global layer, nkv=4):
+        //    An extreme 20.0 Zero-RoPE key outlier in block 0 (d=0) MUST NOT crush precision
+        //    on blocks 1..3 (d=32..128) — impossible under coarse per-head (128-dim) scaling!
+        let mut cfg = InklingConfig {
+            vocab_size: 48,
+            unpadded_vocab_size: 40,
+            hidden_size: 32,
+            num_hidden_layers: 6,
+            num_attention_heads: 8,
+            num_key_value_heads: 4,
+            head_dim: 128,
+            swa_num_attention_heads: 8,
+            swa_num_key_value_heads: 4,
+            swa_head_dim: 128,
+            sliding_window_size: 10,
+            d_rel: 8,
+            rel_extent: 10,
+            log_scaling_n_floor: 8,
+            log_scaling_alpha: 0.1,
+            sliding: vec![true, true, true, false, true, false],
+            rms_norm_eps: 1e-6,
+            conv_kernel_size: 2,
+            moe_intermediate_size: 32,
+            n_routed_experts: 4,
+            num_experts_per_tok: 2,
+            route_scale: 1.0,
+            qk_l2_clip_threshold: 22.627416997969522,
+            rel_l2_clip_threshold: 8.0,
+            n_layers_per_attn_res_block: 2,
+            mlp_gate_softcap: 4.0,
+            mlp_up_softcap: 25.0,
+            final_logit_softcapping: 30.0,
+            loop_layer_index_start: 1,
+            loop_layer_index_end: 4,
+            loop_num_passes: 3,
+            loop_gate_rank: 4,
+            eos_token_id: None,
+        };
+        let mut kv_f32 = InklingVisitKv::new_with_quant(&cfg, 3, KvQuantMode::F32);
+        let mut kv_q8 = InklingVisitKv::new_with_quant(&cfg, 3, KvQuantMode::Q8_0);
+        let kvw = cfg.num_key_value_heads * cfg.head_dim;
+        let mut k_vec = vec![0.0f32; kvw];
+        for kh in 0..cfg.num_key_value_heads {
+            k_vec[kh * 128] = 20.0 * if kh % 2 == 0 { 1.0 } else { -1.0 }; // extreme block-0 outlier
+            for d in 1..128 {
+                k_vec[kh * 128 + d] = 0.05 * ((d as f32 * 0.37 + kh as f32).sin());
+            }
+        }
+        kv_f32.push_token(&k_vec, &k_vec);
+        kv_q8.push_token(&k_vec, &k_vec);
+
+        // Query active ONLY on blocks 1..3 (d=32..128): under old per-head Q8_0 (scale=20/127=0.157),
+        // every channel |v| <= 0.05 quantized to 0i8 (100% signal loss!). Under block-32 Q8_0, error < 2e-3!
+        for kh in 0..cfg.num_key_value_heads {
+            let mut q_hi = vec![0.0f32; 128];
+            for d in 32..128 {
+                q_hi[d] = if k_vec[kh * 128 + d] >= 0.0 { 1.0 } else { -1.0 };
+            }
+            let ref_dot = kv_f32.dot_k(0, kh, &q_hi);
+            let q8_dot = kv_q8.dot_k(0, kh, &q_hi);
+            assert!(
+                ref_dot > 1.0,
+                "test query should have strong signal on blocks 1..3, got {ref_dot}"
+            );
+            let err = (ref_dot - q8_dot).abs();
+            assert!(
+                err < 2e-3,
+                "block-32 Q8_0 failed outlier isolation on head {kh}: ref={ref_dot} q8={q8_dot} err={err}"
+            );
+        }
+
+        // 2. Full multi-head (nh=8, nkv=4, hd=128), multi-layer (6L, K=3 = 12 visits, SWA + Global)
+        //    prefill + 6-step autoregressive decode parity: F32 vs Q8_0 vs Tq4 with injected key outliers!
+        let mut body = synthetic_tiny_inkling(&cfg, 1280);
+        // Inject realistic strong key outlier row on global layers so K approaches qk_l2_clip_threshold
+        for il in [3usize, 5] {
+            let wk = body.layers[il].attn.wk.to_f32();
+            let mut wk_out = wk;
+            let h = cfg.hidden_size;
+            for kh in 0..cfg.num_key_value_heads {
+                let row = kh * cfg.head_dim;
+                for c in 0..h {
+                    wk_out[row * h + c] *= 30.0;
+                }
+            }
+            let shape = body.layers[il].attn.wk.shape.clone();
+            body.layers[il].attn.wk = Arc::new(HeldTensor::f32(shape, wk_out));
+        }
+        let tails = InklingDualTailSnapshot::from_body(&body, 2).unwrap();
+        let prompt_ids: Vec<u32> = (0..16).map(|i| 1 + ((i * 7 + 5) % 35) as u32).collect();
+
+        // Reference F32 walk parity on prefill
+        cfg.loop_num_passes = 3;
+        let walk = body.walk::<f32>(&prompt_ids, None).unwrap();
+        let walk_logits = body.logits(&walk.hidden, walk.t);
+        let v = cfg.unpadded_vocab_size;
+        let walk_last = &walk_logits[(prompt_ids.len() - 1) * v..prompt_ids.len() * v];
+
+        let run_mode = |mode: KvQuantMode| {
+            let gen = InklingDualGenerator::spawn_with_options(
+                body.clone(),
+                tails.clone(),
+                None,
+                InklingGeneratorOptions {
+                    default_max_tokens: 6,
+                    kv_quant: mode,
+                    prefill_chunk_size: 8, // 16 tokens = 2 chunks > SWA window 10
+                    override_loop_passes: None,
+                },
+            )
+            .unwrap();
+            gen.generate_from_ids(prompt_ids.clone(), FinalBranch::Reasoning, 3, 6, true)
+                .unwrap()
+        };
+
+        let t_f32 = run_mode(KvQuantMode::F32);
+        let t_q8 = run_mode(KvQuantMode::Q8_0);
+        let t_tq4 = run_mode(KvQuantMode::Tq4);
+
+        let f32_l = t_f32.first_token_logits.as_ref().unwrap();
+        let q8_l = t_q8.first_token_logits.as_ref().unwrap();
+        let tq4_l = t_tq4.first_token_logits.as_ref().unwrap();
+
+        let max_walk_f32 = walk_last
+            .iter()
+            .zip(f32_l.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(max_walk_f32 < 1e-4, "F32 prefill vs Body::walk diverged: {max_walk_f32}");
+
+        let max_q8_f32 = f32_l
+            .iter()
+            .zip(q8_l.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        let max_tq4_f32 = f32_l
+            .iter()
+            .zip(tq4_l.iter())
+            .fold(0.0f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_q8_f32 < 0.02,
+            "block-32 Q8_0 + F32 SWA diverged too far from F32 at hd=128 with key outliers: max_diff={max_q8_f32}"
+        );
+        assert!(
+            tq4_l.iter().all(|x| x.is_finite()) && max_tq4_f32 < 0.35,
+            "Tq4 + F32 SWA diverged too far from F32 at hd=128: max_diff={max_tq4_f32}"
+        );
+        assert_eq!(
+            t_q8.generated_ids, t_f32.generated_ids,
+            "6-step autoregressive decode under Q8_0 must match F32 top-1 token sequence: q8={:?} f32={:?}",
+            t_q8.generated_ids, t_f32.generated_ids
+        );
     }
 
     #[test]
@@ -1363,6 +1593,7 @@ mod tests {
                 default_max_tokens: 2,
                 kv_quant: KvQuantMode::F32,
                 prefill_chunk_size: 16,
+                ..InklingGeneratorOptions::default()
             },
         )
         .unwrap();
@@ -1410,6 +1641,8 @@ mod tests {
             EvalGenModePolicy::Auto,
             Some(2),
             2,
+            None,
+            None,
             "synthetic",
             None,
             "cpu",
@@ -1499,12 +1732,16 @@ mod tests {
                     default_max_tokens: 3,
                     kv_quant: KvQuantMode::Q8_0,
                     prefill_chunk_size: 16,
+                    ..InklingGeneratorOptions::default()
                 },
             )
             .unwrap(),
         );
         let pack = minimal_pack();
-        let chord = SmallChord::zero_init(ChordGateConfig::default(), 8, &[]).unwrap();
+        // Set a deliberately stale fixed_loop_passes=Some(1) on chord.mode_router to prove
+        // `serve.rs` prioritizes the mounted backend's actual executed K (`backend.fixed_loop_passes()`).
+        let mut chord = SmallChord::zero_init(ChordGateConfig::default(), 8, &[]).unwrap();
+        chord.mode_router.fixed_loop_passes = Some(1);
         let backend = Arc::new(StandaloneInklingBackend::new(
             "small-inkling2-test",
             "small",
@@ -1531,6 +1768,16 @@ mod tests {
         assert_eq!(ch, 200);
         assert_eq!(hbody["form"], "small");
         assert_eq!(hbody["nano_embedded"], false);
+        let expected_lp_tag = format!("loop_passes:{}", cfg.loop_num_passes);
+        assert!(
+            hbody["active_substrates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str() == Some(expected_lp_tag.as_str())),
+            "standalone /health missing {expected_lp_tag}: {:?}",
+            hbody["active_substrates"]
+        );
 
         let (c1, r1) = http_post_json(
             addr,
@@ -1539,17 +1786,19 @@ mod tests {
         );
         assert_eq!(c1, 200);
         assert_eq!(r1["final_branch"], "deterministic");
+        assert_eq!(r1["loop_passes_used"], cfg.loop_num_passes);
         assert_eq!(gen.prefix_cache_misses(), 1);
         assert_eq!(gen.prefix_cache_hits(), 0);
 
-        // Switch same prompt to reasoning (same K=2 via reasoning_effort="low") -> cache hit, 0 re-prefill!
+        // Switch same prompt to reasoning (explicit_mode="reasoning") -> pinned same native K -> cache hit, 0 re-prefill!
         let (c2, r2) = http_post_json(
             addr,
             "/v1/chat/completions",
-            r#"{"messages":[{"role":"user","content":"same prompt"}],"reasoning_effort":"low","max_tokens":3}"#,
+            r#"{"messages":[{"role":"user","content":"same prompt"}],"explicit_mode":"reasoning","max_tokens":3}"#,
         );
         assert_eq!(c2, 200);
         assert_eq!(r2["final_branch"], "reasoning");
+        assert_eq!(r2["loop_passes_used"], cfg.loop_num_passes);
         assert_eq!(gen.prefix_cache_misses(), 1);
         assert_eq!(gen.prefix_cache_hits(), 1);
         assert_ne!(
@@ -1597,6 +1846,15 @@ mod tests {
         assert_eq!(ch2, 200);
         assert_eq!(h2["form"], "chord");
         assert_eq!(h2["nano_embedded"], true);
+        assert!(
+            h2["active_substrates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s.as_str() == Some(expected_lp_tag.as_str())),
+            "embedded nano /health missing {expected_lp_tag}: {:?}",
+            h2["active_substrates"]
+        );
 
         let (cd, rd) = http_post_json(
             addr2,
@@ -1716,6 +1974,7 @@ mod tests {
             2,
             KvQuantMode::Q8_0,
             0,
+            None,
         )
         .is_err());
         assert!(build_inkling_generator_for_serve(
@@ -1725,7 +1984,194 @@ mod tests {
             2,
             KvQuantMode::Q8_0,
             4097,
+            None,
         )
         .is_err());
+        assert!(build_inkling_generator_for_serve(
+            Path::new("/nonexistent"),
+            "inkling2",
+            None,
+            2,
+            KvQuantMode::Q8_0,
+            128,
+            Some(0),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn inkling_eval_gen_pins_native_k3_across_all_categories_and_enforces_mode_aware_max_tokens() {
+        let mut cfg = tiny_cfg();
+        cfg.loop_num_passes = 3;
+        cfg.eos_token_id = None; // ensure every row decodes up to its exact mode-aware max_tokens budget
+        let mut body = synthetic_tiny_inkling(&cfg, 707);
+        let h = cfg.hidden_size;
+        let v = cfg.unpadded_vocab_size;
+        let mut lm = vec![0.0f32; v * h];
+        for i in 0..h {
+            lm[19 * h + i] = 3.0;
+            lm[20 * h + i] = -3.0;
+        }
+        body.lm_head = Arc::new(HeldTensor::f32(vec![v, h], lm));
+        let mut tails = InklingDualTailSnapshot::from_body(&body, 2).unwrap();
+        tails.reasoning.norm = Arc::new(HeldTensor::f32(vec![h], vec![2.5; h]));
+        tails.deterministic.norm = Arc::new(HeldTensor::f32(vec![h], vec![-2.5; h]));
+
+        let gen = InklingDualGenerator::spawn_with_options(
+            body,
+            tails,
+            None,
+            InklingGeneratorOptions {
+                default_max_tokens: 4,
+                kv_quant: KvQuantMode::F32,
+                prefill_chunk_size: 16,
+                override_loop_passes: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(gen.effective_loop_passes(), 3);
+
+        let rows = vec![
+            EvalGenBoardRow {
+                id: "json_01".into(),
+                category: Some("strict_json".into()),
+                prompt: "Return valid JSON only with key status.".into(),
+                system: None,
+                explicit_mode: None,
+                expected_mode: Some("deterministic".into()),
+                tool_required: None,
+            },
+            EvalGenBoardRow {
+                id: "qa_01".into(),
+                category: Some("direct_qa".into()),
+                prompt: "What is the capital of France?".into(),
+                system: None,
+                explicit_mode: None,
+                expected_mode: Some("deterministic".into()),
+                tool_required: None,
+            },
+            EvalGenBoardRow {
+                id: "tool_01".into(),
+                category: Some("direct_tool".into()),
+                prompt: "Fix the panic in src/lib.rs".into(),
+                system: None,
+                explicit_mode: None,
+                expected_mode: Some("reasoning".into()),
+                tool_required: Some(true),
+            },
+            EvalGenBoardRow {
+                id: "reas_01".into(),
+                category: Some("explicit_reasoning_ask".into()),
+                prompt: "Think step by step: explain why.".into(),
+                system: None,
+                explicit_mode: None,
+                expected_mode: Some("reasoning".into()),
+                tool_required: None,
+            },
+        ];
+
+        // 1. Default run (override_loop_passes = None) MUST run K = 3 on ALL 4 categories
+        //    (including strict_json & direct_qa) and enforce mode-aware max_tokens budgets (5 vs 2)!
+        let router = AutoModeRouter::default();
+        let (outs, summary) = run_inkling_eval_gen(
+            &gen,
+            &router,
+            &rows,
+            EvalGenModePolicy::Auto,
+            None,
+            4,
+            Some(5),
+            Some(2),
+            "synthetic-k3",
+            None,
+            "cpu",
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(summary.loop_passes, 3);
+        assert_eq!(summary.max_tokens_reasoning, Some(5));
+        assert_eq!(summary.max_tokens_deterministic, Some(2));
+        assert_eq!(summary.expected_mode_matched, 4);
+        assert_eq!(summary.expected_mode_total, 4);
+
+        for o in &outs {
+            assert_eq!(
+                o.loop_passes, 3,
+                "row {} ({}) silently downgraded loop_passes to {}",
+                o.id, o.category, o.loop_passes
+            );
+            assert!(
+                o.raw_output.contains(":k=3]"),
+                "row {} raw_output did not execute at K=3: {}",
+                o.id, o.raw_output
+            );
+            assert!(
+                o.route_reason.contains("K=3"),
+                "row {} route_reason did not reflect K=3: {}",
+                o.id, o.route_reason
+            );
+        }
+        assert_eq!(outs[0].mode_used, "deterministic");
+        assert_eq!(outs[0].gen_tokens, 2);
+        assert_eq!(outs[1].mode_used, "deterministic");
+        assert_eq!(outs[1].gen_tokens, 2);
+        assert_eq!(outs[2].mode_used, "reasoning");
+        assert_eq!(outs[2].gen_tokens, 5);
+        assert_eq!(outs[3].mode_used, "reasoning");
+        assert_eq!(outs[3].gen_tokens, 5);
+
+        // 2. Explicit override_loop_passes = Some(1) executes all rows at K = 1
+        let (outs_k1, sum_k1) = run_inkling_eval_gen(
+            &gen,
+            &router,
+            &rows,
+            EvalGenModePolicy::Auto,
+            Some(1),
+            3,
+            None,
+            None,
+            "synthetic-k1",
+            None,
+            "cpu",
+            None,
+        )
+        .unwrap();
+        assert_eq!(sum_k1.loop_passes, 1);
+        for o in &outs_k1 {
+            assert_eq!(o.loop_passes, 1);
+            assert!(o.raw_output.contains(":k=1]"));
+            assert_eq!(o.gen_tokens, 3);
+        }
+
+        // 3. Invalid mode-aware max_tokens and override_loop_passes == Some(0) fail closed
+        for (lp, mt, mtr, mtd) in [
+            (Some(0), 4, None, None),
+            (None, 0, None, None),
+            (None, 4097, None, None),
+            (None, 4, Some(0), None),
+            (None, 4, Some(4097), None),
+            (None, 4, None, Some(0)),
+            (None, 4, None, Some(4097)),
+        ] {
+            assert!(
+                run_inkling_eval_gen(
+                    &gen,
+                    &router,
+                    &rows,
+                    EvalGenModePolicy::Auto,
+                    lp,
+                    mt,
+                    mtr,
+                    mtd,
+                    "synthetic",
+                    None,
+                    "cpu",
+                    None,
+                )
+                .is_err(),
+                "expected fail-closed for lp={lp:?} mt={mt} mtr={mtr:?} mtd={mtd:?}"
+            );
+        }
     }
 }

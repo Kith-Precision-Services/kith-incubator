@@ -1202,6 +1202,61 @@ fn zeros_t<D: Device + 'static>(tape: &mut Tape<D>, name: &str, shape: &[usize])
     tape.leaf_f32(&unique_name(name), shape, &vec![0.0f32; n], Life::Step, false)
 }
 
+/// Causal relative-position bias `[nh, T, T]` on any `Tape<D>`.
+///
+/// Computes `bias[h, i, j] = rel[h, i] . rel_proj[:, i - j]` when `j <= i && i - j < ext`, else `0.0`.
+/// Slices `rel_proj` to `use_ext = t.min(ext)` and gives every query position `i` its own zero pad slot
+/// (`[T * (use_ext + 1), nh]` indexed by a `T * T` gather), bounding `Op::GetRows` backward gather fan-in
+/// to at most `T` per `(i, h)` thread instead of `nh * T * T / 2` onto a single shared pad row.
+///
+/// - `relh`: `[nh * t, d_rel]`
+/// - `rel_proj`: `[ext, d_rel]` when `proj_transposed == true`, or `[d_rel, ext]` when `false`.
+pub fn causal_rel_bias_on_tape<D: Device + 'static>(
+    tape: &mut Tape<D>,
+    relh: &Tensor,
+    rel_proj: &Tensor,
+    nh: usize,
+    t: usize,
+    ext: usize,
+    proj_transposed: bool,
+) -> CoreResult<Tensor> {
+    let use_ext = t.min(ext);
+    let table = if proj_transposed {
+        let rb_slice = if use_ext < ext {
+            tape.op(Op::GetRows { ids: ids_rc(0..use_ext) }, &[rel_proj])?
+        } else {
+            rel_proj.clone()
+        };
+        tape.op(Op::Matmul { ta: false, tb: true }, &[relh, &rb_slice])?
+    } else if use_ext < ext {
+        let rp_t = tape.op(Op::Permute { perm: sh_rc(&[1, 0]) }, &[rel_proj])?;
+        let rb_slice = tape.op(Op::GetRows { ids: ids_rc(0..use_ext) }, &[&rp_t])?;
+        tape.op(Op::Matmul { ta: false, tb: true }, &[relh, &rb_slice])?
+    } else {
+        tape.op(Op::Matmul { ta: false, tb: false }, &[relh, rel_proj])?
+    };
+    let z1 = tape.leaf_f32(&unique_name("rb_z1"), &[nh * t, 1], &vec![0.0f32; nh * t], Life::Step, false)?;
+    let table = tape.op(Op::Concat, &[&table, &z1])?;
+    let ext1 = use_ext + 1;
+    let table = tape.op(Op::Reshape { shape: sh_rc(&[nh, t, ext1]) }, &[&table])?;
+    let table = tape.op(Op::Permute { perm: sh_rc(&[1, 2, 0]) }, &[&table])?;
+    let table = tape.op(Op::Reshape { shape: sh_rc(&[t * ext1, nh]) }, &[&table])?;
+    let mut at = Vec::with_capacity(t * t);
+    for i in 0..t {
+        let row_base = i * ext1;
+        for j in 0..t {
+            if j <= i && i - j < use_ext {
+                at.push((row_base + (i - j)) as u32);
+            } else {
+                at.push((row_base + use_ext) as u32);
+            }
+        }
+    }
+    let bias = tape.op(Op::GetRows { ids: Rc::from(at) }, &[&table])?;
+    let bias = tape.op(Op::Reshape { shape: sh_rc(&[t, t, nh]) }, &[&bias])?;
+    tape.op(Op::Permute { perm: sh_rc(&[2, 0, 1]) }, &[&bias])
+}
+
 /// Depthwise causal short conv `(ConvShort(x, w) + x) / sqrt(k + 1)` with `w [C, K]` oldest-first.
 fn static_conv<D: Device + 'static>(tape: &mut Tape<D>, x: &Tensor, w: &Tensor, k: usize) -> CoreResult<Tensor> {
     let c = tape.op(Op::ConvShort, &[x, w])?;
@@ -1579,39 +1634,10 @@ impl RecutLayer {
         let s = tape.op(Op::Bmm { ta: false, tb: true }, &[&qh, &kh])?; // [nh, T, T]
         let s = tape.op(Op::Scale((hd as f64).powf(-0.5)), &[&s])?;
 
-        // Slice rel_bias to `use_ext = min(T, ext)` since max valid causal distance is T - 1!
         let ext = cfg.rel_extent_of(self.il);
-        let use_ext = t.min(ext);
-        let rb_slice = if use_ext < ext {
-            tape.op(Op::GetRows { ids: ids_rc(0..use_ext) }, &[&self.rel_bias])?
-        } else {
-            self.rel_bias.clone()
-        };
         let relh = to_heads(tape, &rel, nh, d_rel, 1)?;
         let relh = tape.op(Op::Reshape { shape: sh_rc(&[nh * t, d_rel]) }, &[&relh])?;
-        // rel_bias is [use_ext, d_rel] -> relh @ rb_slice^T = [nh * T, use_ext]
-        // Append 1 zero column via Concat and transpose to [T * (use_ext + 1), nh] so `at` has length T*T (48x smaller!).
-        let table = tape.op(Op::Matmul { ta: false, tb: true }, &[&relh, &rb_slice])?; // [nh * T, use_ext]
-        let z1 = zeros_t(tape, "rb_z1", &[nh * t, 1])?;
-        let table = tape.op(Op::Concat, &[&table, &z1])?; // [nh * T, use_ext + 1]
-        let ext1 = use_ext + 1;
-        let table = tape.op(Op::Reshape { shape: sh_rc(&[nh, t, ext1]) }, &[&table])?;
-        let table = tape.op(Op::Permute { perm: sh_rc(&[1, 2, 0]) }, &[&table])?; // [T, ext1, nh]
-        let table = tape.op(Op::Reshape { shape: sh_rc(&[t * ext1, nh]) }, &[&table])?;
-        let mut at = Vec::with_capacity(t * t);
-        for i in 0..t {
-            let row_base = i * ext1;
-            for j in 0..t {
-                if j <= i && i - j < use_ext {
-                    at.push((row_base + (i - j)) as u32);
-                } else {
-                    at.push((row_base + use_ext) as u32);
-                }
-            }
-        }
-        let bias = tape.op(Op::GetRows { ids: Rc::from(at) }, &[&table])?; // [T * T, nh]
-        let bias = tape.op(Op::Reshape { shape: sh_rc(&[t, t, nh]) }, &[&bias])?;
-        let bias = tape.op(Op::Permute { perm: sh_rc(&[2, 0, 1]) }, &[&bias])?; // [nh, T, T]
+        let bias = causal_rel_bias_on_tape(tape, &relh, &self.rel_bias, nh, t, ext, true)?;
         let s = tape.op(Op::Add, &[&s, &bias])?;
 
         let kind = if self.is_swa {
@@ -4572,5 +4598,74 @@ mod tests {
     #[test]
     fn recut_sit_special_head_e2e_metal() {
         run_tiny_special_head_sit_e2e(crate::metal::MetalDevice::new().expect("Metal device"));
+    }
+
+    #[test]
+    fn causal_rel_bias_on_tape_matches_reference_fwd_and_bwd() {
+        for &(nh, t, ext, d_rel, proj_transposed) in &[
+            (3usize, 5usize, 8usize, 4usize, true),
+            (3, 5, 8, 4, false),
+            (2, 7, 4, 3, true),
+            (2, 7, 4, 3, false),
+            (2, 4, 4, 3, false),
+        ] {
+            let mut tape = Tape::new(CpuDevice::<f32>::new());
+            let relh_v: Vec<f32> = (0..nh * t * d_rel)
+                .map(|i| ((i as f32 * 0.37).sin()) * 0.5)
+                .collect();
+            let proj_shape = if proj_transposed { [ext, d_rel] } else { [d_rel, ext] };
+            let proj_v: Vec<f32> = (0..ext * d_rel)
+                .map(|i| ((i as f32 * 0.53 + 1.0).cos()) * 0.4)
+                .collect();
+            let g_v: Vec<f32> = (0..nh * t * t)
+                .map(|i| ((i as f32 * 0.19 - 0.7).sin()) * 0.6)
+                .collect();
+
+            let relh = tape.leaf_f32("relh", &[nh * t, d_rel], &relh_v, Life::Step, true).unwrap();
+            let proj = tape.leaf_f32("proj", &proj_shape, &proj_v, Life::Step, true).unwrap();
+            let bias = causal_rel_bias_on_tape(&mut tape, &relh, &proj, nh, t, ext, proj_transposed).unwrap();
+            let g_seed: Vec<f64> = g_v.iter().map(|&v| v as f64).collect();
+            tape.backward(&bias, Some(&g_seed)).unwrap();
+
+            let got_bias = tape.read(&bias).unwrap();
+            let g_relh_t = tape.grad(&relh).unwrap();
+            let g_proj_t = tape.grad(&proj).unwrap();
+            let got_g_relh = tape.read(&g_relh_t).unwrap();
+            let got_g_proj = tape.read(&g_proj_t).unwrap();
+
+            // Exact scalar reference for forward + backward
+            let mut exp_bias = vec![0.0f64; nh * t * t];
+            let mut exp_g_relh = vec![0.0f64; nh * t * d_rel];
+            let mut exp_g_proj = vec![0.0f64; ext * d_rel];
+            for h in 0..nh {
+                for i in 0..t {
+                    for j in 0..t {
+                        let out_idx = (h * t + i) * t + j;
+                        if j <= i && i - j < ext {
+                            let dist = i - j;
+                            let gv = g_v[out_idx] as f64;
+                            let mut s = 0.0f64;
+                            for r in 0..d_rel {
+                                let ri = (h * t + i) * d_rel + r;
+                                let pi = if proj_transposed { dist * d_rel + r } else { r * ext + dist };
+                                s += (relh_v[ri] as f64) * (proj_v[pi] as f64);
+                                exp_g_relh[ri] += gv * (proj_v[pi] as f64);
+                                exp_g_proj[pi] += gv * (relh_v[ri] as f64);
+                            }
+                            exp_bias[out_idx] = s;
+                        }
+                    }
+                }
+            }
+            for (k, (&a, &b)) in got_bias.iter().zip(&exp_bias).enumerate() {
+                assert!((a - b).abs() < 1e-5, "bias[{k}] got={a} exp={b} ({nh},{t},{ext},{d_rel},{proj_transposed})");
+            }
+            for (k, (&a, &b)) in got_g_relh.iter().zip(&exp_g_relh).enumerate() {
+                assert!((a - b).abs() < 1e-4, "g_relh[{k}] got={a} exp={b} ({nh},{t},{ext},{d_rel},{proj_transposed})");
+            }
+            for (k, (&a, &b)) in got_g_proj.iter().zip(&exp_g_proj).enumerate() {
+                assert!((a - b).abs() < 1e-4, "g_proj[{k}] got={a} exp={b} ({nh},{t},{ext},{d_rel},{proj_transposed})");
+            }
+        }
     }
 }

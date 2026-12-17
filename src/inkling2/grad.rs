@@ -490,17 +490,8 @@ impl<'a, D: CpuReal + 'static> Walker<'a, D> {
         let relh = self.heads(rel, nh, d_rel, 1)?;
         let relh = self.reshape(&relh, &[nh * t, d_rel])?;
         let rp = self.w(&l.attn.rel_proj, &[d_rel, ext])?;
-        let table = self.op(Op::Matmul { ta: false, tb: false }, &[&relh, &rp])?; // [nh * T, ext]
-        let n = nh * t * ext;
-        let table = self.reshape(&table, &[n, 1])?;
-        let pad = self.zeros(&[n + 1, 1])?;
-        let table = self.op(Op::ScatterAdd { ids: ids(0..n) }, &[&pad, &table])?;
-        let at: Vec<usize> = (0..nh)
-            .flat_map(|h| (0..t).flat_map(move |i| (0..t).map(move |j| (h, i, j))))
-            .map(|(h, i, j)| if j <= i && i - j < ext { (h * t + i) * ext + (i - j) } else { n })
-            .collect();
-        let bias = self.rows(&table, at)?;
-        let bias = self.reshape(&bias, &[nh, t, t])?;
+        let bias = crate::inkling2::recut::causal_rel_bias_on_tape(&mut self.tape, &relh, &rp, nh, t, ext, false)
+            .map_err(walk_err)?;
         let s = self.add(&s, &bias)?;
         let kind = match window {
             Some(window) => MaskKind::Sliding { window, offset: 0 },

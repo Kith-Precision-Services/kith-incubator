@@ -47,7 +47,7 @@ impl Default for ServeConfig {
             host: "127.0.0.1".to_string(),
             port: 8095,
             device_label: "cpu".to_string(),
-            max_body_bytes: 1_048_576,
+            max_body_bytes: 33_554_432,
             max_queue: 64,
             timeout_ms: 30_000,
         }
@@ -121,6 +121,98 @@ pub fn estimate_vk_arena_bytes(bundle_dir: &Path, load_ns_organ: bool) -> (u64, 
     let Ok(cfg) = serde_json::from_str::<BundleConfig>(&txt) else {
         return fallback;
     };
+    if let Some(ref g4) = cfg.gemma4 {
+        let force_f32 = std::env::var("INCUBATOR_GEMMA4_F32_WEIGHTS")
+            .ok()
+            .as_deref()
+            == Some("1");
+        let w_bytes: u64 = if force_f32 { 4 } else { 2 };
+        let h = g4.hidden_size as u64;
+        let ple_d = g4.hidden_size_per_layer_input as u64;
+        let first_shared = g4.first_kv_shared_layer_idx();
+        let mut linear_elems: u64 = (g4.num_hidden_layers as u64)
+            .saturating_mul(ple_d)
+            .saturating_mul(h);
+        if let Some(ref vc) = g4.vision_config {
+            let vh = vc.hidden_size as u64;
+            let vq = (vc.num_attention_heads as u64).saturating_mul(vc.head_dim as u64);
+            let vkv = (vc.num_key_value_heads as u64).saturating_mul(vc.head_dim as u64);
+            let vffn = vc.intermediate_size as u64;
+            let patch_in = 3u64
+                .saturating_mul(vc.patch_size as u64)
+                .saturating_mul(vc.patch_size as u64);
+            let per_vis_layer = 2u64
+                .saturating_mul(vq)
+                .saturating_mul(vh)
+                .saturating_add(2u64.saturating_mul(vkv).saturating_mul(vh))
+                .saturating_add(3u64.saturating_mul(vffn).saturating_mul(vh));
+            linear_elems = linear_elems
+                .saturating_add(vh.saturating_mul(patch_in))
+                .saturating_add((vc.num_hidden_layers as u64).saturating_mul(per_vis_layer))
+                .saturating_add(h.saturating_mul(vh));
+        }
+        if let Some(ref ac) = g4.audio_config {
+            let ah = ac.hidden_size as u64;
+            let aq = (ac.num_attention_heads as u64).saturating_mul(ac.head_dim as u64);
+            let aout = ac.output_proj_dims as u64;
+            let per_aud_layer = 16u64
+                .saturating_mul(ah)
+                .saturating_mul(ah)
+                .saturating_add(5u64.saturating_mul(aq).saturating_mul(ah))
+                .saturating_add(3u64.saturating_mul(ah).saturating_mul(ah));
+            linear_elems = linear_elems
+                .saturating_add(ah.saturating_mul(ah))
+                .saturating_add((ac.num_hidden_layers as u64).saturating_mul(per_aud_layer))
+                .saturating_add(aout.saturating_mul(ah))
+                .saturating_add(h.saturating_mul(aout));
+        }
+        for i in 0..g4.num_hidden_layers {
+            let is_full = g4.is_full_layer(i);
+            let is_shared = i >= first_shared;
+            let hd = if is_full { g4.global_head_dim } else { g4.head_dim } as u64;
+            let q_out = (g4.num_attention_heads as u64).saturating_mul(hd);
+            let kv_out = (g4.num_key_value_heads as u64).saturating_mul(hd);
+            let ffn = g4.mlp_dim_for_layer(i) as u64;
+            linear_elems = linear_elems
+                .saturating_add(2u64.saturating_mul(q_out).saturating_mul(h))
+                .saturating_add(3u64.saturating_mul(ffn).saturating_mul(h));
+            if !is_shared {
+                linear_elems = linear_elems.saturating_add(2u64.saturating_mul(kv_out).saturating_mul(h));
+            }
+            if ple_d > 0 {
+                linear_elems = linear_elems.saturating_add(2u64.saturating_mul(ple_d).saturating_mul(h));
+            }
+        }
+        let lora_headroom: u64 = if cfg.has_active_head("lora_choice") {
+            160 * 1024 * 1024
+        } else {
+            0
+        };
+        let persist = linear_elems
+            .saturating_mul(w_bytes)
+            .saturating_add(lora_headroom)
+            .saturating_add(192 * 1024 * 1024)
+            .clamp(64 * 1024 * 1024, 16 * 1024 * 1024 * 1024);
+        let seq = (g4.max_seq as u64).min(2048);
+        let base_step: u64 = if seq >= 1536 {
+            2048 * 1024 * 1024
+        } else if seq > 1024 {
+            1536 * 1024 * 1024
+        } else {
+            512 * 1024 * 1024
+        };
+        let has_multimodal = g4.vision_config.is_some() || g4.audio_config.is_some();
+        let step: u64 = if has_multimodal {
+            // Vision/Audio encoders bump-allocate multi-layer activations inside one Vulkan
+            // `InferScope` before reset (`~2.8-4.5 GiB` on full-res PNGs / long WAVs).
+            base_step
+                .saturating_add(4096 * 1024 * 1024)
+                .clamp(6 * 1024 * 1024 * 1024, 8 * 1024 * 1024 * 1024)
+        } else {
+            base_step
+        };
+        return (persist, step);
+    }
     let h = cfg.trunk.hidden_size as u64;
     let f = cfg.trunk.intermediate_size as u64;
     let nl = cfg.trunk.n_layers as u64;
@@ -491,6 +583,32 @@ fn is_client_input_error(msg: &str) -> bool {
         || m.contains("question ")
         || m.contains("not representable")
         || m.contains("overflowed")
+        || m.contains("loop_passes")
+        || m.contains("outside allowed range")
+        || m.contains("unsupported media")
+        || m.contains("media ")
+        || m.contains("placeholder")
+        || m.contains("max_seq")
+        || m.contains("base64")
+        || m.contains("png")
+        || m.contains("wav")
+        || m.contains("audio")
+        || m.contains("image")
+        || m.contains("rgb24")
+        || m.contains("rgbf32")
+        || m.contains("pcm")
+        || m.contains("upper_loop")
+        || m.contains("does not have vision")
+        || m.contains("does not have audio")
+        || m.contains("deflate")
+        || m.contains("huffman")
+        || m.contains("code length")
+        || m.contains("data uri")
+        || m.contains("invalid symbol")
+        || m.contains("adler")
+        || m.contains("crc")
+        || m.contains("legacy score_pairm")
+        || m.contains("standardize")
 }
 
 fn accept_loop(
@@ -972,8 +1090,14 @@ fn parse_advise_body(raw: &[u8], is_advise: bool) -> std::result::Result<AdviseR
             }
         }
     }
+    let media: Vec<super::engine::MediaInput> = match obj.get("media") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("invalid media attachment: {e}"))?,
+    };
+
     let questions = match questions {
-        Some(m) if !m.is_empty() && !state.is_empty() => m,
+        Some(m) if !m.is_empty() && (!state.is_empty() || !media.is_empty()) => m,
         _ => return Err("state and non-empty questions object required".to_string()),
     };
 
@@ -1017,11 +1141,33 @@ fn parse_advise_body(raw: &[u8], is_advise: bool) -> std::result::Result<AdviseR
         Some(_) => return Err("want_why must be a boolean".to_string()),
     };
 
+    let loop_passes = match obj
+        .get("loop_passes")
+        .filter(|v| !v.is_null())
+        .or_else(|| obj.get("upper_loop_depth").filter(|v| !v.is_null()))
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let u = n
+                .as_u64()
+                .ok_or_else(|| "loop_passes must be a non-negative integer".to_string())?;
+            let v = usize::try_from(u)
+                .map_err(|_| "loop_passes integer overflow".to_string())?;
+            if v == 0 {
+                return Err("loop_passes must be >= 1".to_string());
+            }
+            Some(v)
+        }
+        Some(_) => return Err("loop_passes must be an integer".to_string()),
+    };
+
     Ok(AdviseRequest {
         state,
         questions,
         temps,
         want_why,
+        media,
+        loop_passes,
     })
 }
 
@@ -1206,7 +1352,10 @@ mod tests {
                 max_seq: 32,
                 rope_theta: 10000.0,
                 dtype: "bfloat16".into(),
+                n_kv_heads: None,
+                qk_norm: false,
             },
+            gemma4: None,
             loop_cfg: None,
             active_heads: vec!["choice_head".into(), "noul_pairm".into(), "score_pairm".into()],
             default_temps: DefaultTemps::default(),
@@ -1471,5 +1620,116 @@ mod tests {
         let txt = String::from_utf8_lossy(&resp);
         assert!(txt.starts_with("HTTP/1.1 408 "), "expected 408 Slowloris timeout, got: {txt:?}");
         handle.shutdown().unwrap();
+    }
+
+    #[test]
+    fn test_serve_config_32mib_default_loop_passes_and_codec_400_refusals() {
+        assert_eq!(ServeConfig::default().max_body_bytes, 33_554_432);
+
+        let err0 = parse_advise_body(
+            br#"{"state":"ok","questions":{"c":{"type":"choice","criteria":["a","b"]}},"loop_passes":0}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(err0.contains("loop_passes must be >= 1"), "got {err0}");
+
+        let parsed_alias = parse_advise_body(
+            br#"{"state":"ok","questions":{"c":{"type":"choice","criteria":["a","b"]}},"upper_loop_depth":3}"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(parsed_alias.loop_passes, Some(3));
+
+        assert!(is_client_input_error(
+            "Unsupported Media Codec: JPEG images are not supported"
+        ));
+        assert!(is_client_input_error(
+            "requested loop_passes=9 outside allowed range 1..=4"
+        ));
+        assert!(is_client_input_error(
+            "multimodal prompt (150 tokens) exceeds max_seq (128)"
+        ));
+    }
+
+    #[test]
+    fn test_estimate_vk_arena_bytes_gemma4_multimodal_step_headroom() {
+        use crate::nano::infer::bundle::{
+            BundleConfig, Gemma4AudioConfig, Gemma4TextConfig, Gemma4VisionConfig,
+        };
+
+        let td = tempfile::tempdir().unwrap();
+        write_tiny_bundle(td.path());
+        let mut cfg: BundleConfig =
+            serde_json::from_slice(&std::fs::read(td.path().join("config.json")).unwrap()).unwrap();
+        let layer_types: Vec<String> = (0..35)
+            .map(|i| {
+                if (i + 1) % 5 == 0 {
+                    "full_attention".to_string()
+                } else {
+                    "sliding_attention".to_string()
+                }
+            })
+            .collect();
+        let mut g4: Gemma4TextConfig = serde_json::from_value(json!({
+            "vocab_size": 262_144,
+            "hidden_size": 1536,
+            "num_hidden_layers": 35,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "global_head_dim": 512,
+            "intermediate_size": 6144,
+            "hidden_size_per_layer_input": 256,
+            "vocab_size_per_layer_input": 262_144,
+            "num_kv_shared_layers": 20,
+            "use_double_wide_mlp": true,
+            "sliding_window": 512,
+            "rms_norm_eps": 1e-6,
+            "final_logit_softcapping": 30.0,
+            "sliding_rope_theta": 10_000.0,
+            "full_rope_theta": 1_000_000.0,
+            "full_partial_rotary_factor": 0.25,
+            "layer_types": layer_types,
+            "max_seq": 2048,
+            "bos_token_id": 2,
+            "prompt_style": "base"
+        }))
+        .unwrap();
+
+        let cfg_path = td.path().join("config.json");
+        let eval_cfg = |c: &BundleConfig| -> (u64, u64) {
+            std::fs::write(&cfg_path, serde_json::to_vec(c).unwrap()).unwrap();
+            estimate_vk_arena_bytes(td.path(), false)
+        };
+
+        // Text-only Gemma-4 keeps existing step sizing unchanged (2 GiB at max_seq=2048, 512 MiB at 1024).
+        cfg.gemma4 = Some(g4.clone());
+        let (p_text, s_text_2048) = eval_cfg(&cfg);
+        assert_eq!(s_text_2048, 2048 * 1024 * 1024);
+        let mut g4_1024 = g4.clone();
+        g4_1024.max_seq = 1024;
+        cfg.gemma4 = Some(g4_1024);
+        assert_eq!(eval_cfg(&cfg).1, 512 * 1024 * 1024);
+
+        // Vision-enabled Gemma-4 adds multimodal step headroom (>= 6 GiB, <= 8 GiB) and increases persist.
+        g4.vision_config = Some(Gemma4VisionConfig::default());
+        cfg.gemma4 = Some(g4.clone());
+        let (p_vis, s_vis) = eval_cfg(&cfg);
+        assert!(p_vis > p_text, "vision weights must expand persist arena");
+        assert!(
+            s_vis >= 6 * 1024 * 1024 * 1024 && s_vis <= 8 * 1024 * 1024 * 1024,
+            "vision Gemma-4 step must be 6..=8 GiB, got {s_vis}"
+        );
+
+        // Audio-only Gemma-4 also gets >= 6 GiB step headroom (even at max_seq = 1024).
+        g4.vision_config = None;
+        g4.max_seq = 1024;
+        g4.audio_config = Some(Gemma4AudioConfig::default());
+        cfg.gemma4 = Some(g4);
+        let (_, s_aud) = eval_cfg(&cfg);
+        assert!(
+            s_aud >= 6 * 1024 * 1024 * 1024 && s_aud <= 8 * 1024 * 1024 * 1024,
+            "audio Gemma-4 step must be 6..=8 GiB, got {s_aud}"
+        );
     }
 }

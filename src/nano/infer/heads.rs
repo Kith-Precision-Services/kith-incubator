@@ -16,7 +16,8 @@ use super::bundle::{MmapArchive, NanoBundle};
 use super::deberta::{load_read_heads, ReadHead, UrgencyNsHead};
 use super::trunk::maxsim4;
 use super::{
-    l2_normalize_f32, linear_f32, mlp_ln_f32, mlp_plain_f32, sigmoid_f32, softmax_f32, zscore_clamp_f32,
+    gelu_exact, l2_normalize_f32, layer_norm_rows_f32, linear_f32, mlp_ln_f32, mlp_plain_f32,
+    sigmoid_f32, softmax_f32, zscore_clamp_f32,
 };
 
 const LN_EPS: f64 = 1e-5;
@@ -147,11 +148,447 @@ pub struct ScoreTrimHead {
     pub active: bool,
 }
 
-/// Complete Nano v2 decision head bank loaded from `model.safetensors` (+ `ns_enc.safetensors`).
+/// Set-centered calibrated `choice_v2` MLP head:
+/// `u_k = LayerNorm(h_k) * ln_w + ln_b`, `mu = mean_j(u_j)`,
+/// `feat_k = [u_k ; u_k - mu]` (`[2h]`), `raw_z_k = W2 · GELU(W1 · feat_k + b1) + b2`,
+/// `z_k = raw_z_k / exp(clamp(log_tau, -4, 4))`.
+pub struct ChoiceV2Head {
+    pub hidden: usize,
+    pub hid: usize,
+    pub ln_w: Vec<f32>,
+    pub ln_b: Vec<f32>,
+    pub w1: Vec<f32>,
+    pub b1: Vec<f32>,
+    pub w2: Vec<f32>,
+    pub b2: Vec<f32>,
+    pub log_tau: f32,
+    pub active: bool,
+    pub joint: bool,
+    /// When `true`, `w1` expects single-pass span-pointer features (`3 * h` additive or `4 * h`
+    /// Hadamard + bilinear); when `false`, `w1` expects legacy `2 * h` option features.
+    pub span: bool,
+    /// When `true` (implies `span == true`), `w1` has input width `4 * h`
+    /// (`[u_k, u_k - mean(u), u_dec, u_k * u_dec]`) and `wq`/`wk` (`[qk_dim, h]`) add the
+    /// scaled bilinear query-key pointer logit `dot(wq * u_dec, wk * u_k) / sqrt(qk_dim)`.
+    pub bilinear: bool,
+    pub qk_dim: usize,
+    pub wq: Vec<f32>,
+    pub wk: Vec<f32>,
+}
+
+impl ChoiceV2Head {
+    pub const LOG_TAU_MIN: f64 = -4.0;
+    pub const LOG_TAU_MAX: f64 = 4.0;
+
+    /// Clamped positive seat temperature `exp(clamp(log_tau, -4, 4))`.
+    pub fn tau(&self) -> f64 {
+        (self.log_tau as f64).clamp(Self::LOG_TAU_MIN, Self::LOG_TAU_MAX).exp()
+    }
+
+    /// Load optional `choice_v2.*` tensors from `m` (refuses half-present or non-finite weights).
+    /// Supports legacy `2 * h` (`span=false, bilinear=false`), additive span `3 * h`
+    /// (`span=true, bilinear=false`), and multiplicative bilinear span `4 * h` + `wq`/`wk`
+    /// (`span=true, bilinear=true`).
+    pub fn load_optional(m: &MmapArchive, h: usize) -> Result<Option<Self>> {
+        let required = [
+            "choice_v2.ln_w",
+            "choice_v2.ln_b",
+            "choice_v2.w1",
+            "choice_v2.b1",
+            "choice_v2.w2",
+            "choice_v2.b2",
+            "choice_v2.log_tau",
+        ];
+        let present = required.iter().filter(|k| m.contains(k)).count();
+        if present == 0 {
+            if m.contains("choice_v2.wq") || m.contains("choice_v2.wk") {
+                bail!("orphan choice_v2.wq/choice_v2.wk present without core choice_v2 tensors");
+            }
+            return Ok(None);
+        }
+        if present != required.len() {
+            let missing: Vec<&str> = required.iter().copied().filter(|k| !m.contains(k)).collect();
+            bail!("half-present choice_v2 head: missing {missing:?}");
+        }
+        let (_, ln_w) = m.read_f32("choice_v2.ln_w", Some(&[h]))?;
+        let (_, ln_b) = m.read_f32("choice_v2.ln_b", Some(&[h]))?;
+        let (s_w1, w1) = m.read_f32("choice_v2.w1", None)?;
+        let (span, bilinear) = if s_w1.len() == 2 && s_w1[0] > 0 && s_w1[1] == 2 * h {
+            (false, false)
+        } else if s_w1.len() == 2 && s_w1[0] > 0 && s_w1[1] == 3 * h {
+            (true, false)
+        } else if s_w1.len() == 2 && s_w1[0] > 0 && s_w1[1] == 4 * h {
+            (true, true)
+        } else {
+            bail!(
+                "choice_v2.w1 shape {:?}, expected [hid, {}], [hid, {}], or [hid, {}]",
+                s_w1,
+                2 * h,
+                3 * h,
+                4 * h
+            );
+        };
+        let hid = s_w1[0];
+        let (_, b1) = m.read_f32("choice_v2.b1", Some(&[hid]))?;
+        let (_, w2) = m.read_f32("choice_v2.w2", Some(&[1, hid]))?;
+        let (_, b2) = m.read_f32("choice_v2.b2", Some(&[1]))?;
+        let (s_lt, lt) = m.read_f32("choice_v2.log_tau", None)?;
+        if lt.len() != 1 || !(s_lt.is_empty() || s_lt == [1]) {
+            bail!("choice_v2.log_tau shape {:?}, expected scalar/[1]", s_lt);
+        }
+
+        let has_wq = m.contains("choice_v2.wq");
+        let has_wk = m.contains("choice_v2.wk");
+        if has_wq != has_wk {
+            bail!("half-present choice_v2 bilinear weights: wq={has_wq}, wk={has_wk}");
+        }
+        let (qk_dim, wq, wk) = if bilinear {
+            if !has_wq {
+                bail!(
+                    "choice_v2.w1 has 4*h width ({}) but choice_v2.wq/choice_v2.wk are missing",
+                    4 * h
+                );
+            }
+            let (s_wq, wq_v) = m.read_f32("choice_v2.wq", None)?;
+            let (s_wk, wk_v) = m.read_f32("choice_v2.wk", None)?;
+            if s_wq.len() != 2 || s_wq[0] == 0 || s_wq[1] != h {
+                bail!("choice_v2.wq shape {:?}, expected [qk_dim, {h}]", s_wq);
+            }
+            if s_wk != s_wq {
+                bail!("choice_v2.wk shape {:?} != choice_v2.wq shape {:?}", s_wk, s_wq);
+            }
+            (s_wq[0], wq_v, wk_v)
+        } else {
+            if has_wq {
+                bail!(
+                    "choice_v2.wq/choice_v2.wk present with non-4*h choice_v2.w1 shape {:?}",
+                    s_w1
+                );
+            }
+            (0, Vec::new(), Vec::new())
+        };
+
+        for (name, buf) in [
+            ("choice_v2.ln_w", &ln_w),
+            ("choice_v2.ln_b", &ln_b),
+            ("choice_v2.w1", &w1),
+            ("choice_v2.b1", &b1),
+            ("choice_v2.w2", &w2),
+            ("choice_v2.b2", &b2),
+            ("choice_v2.log_tau", &lt),
+            ("choice_v2.wq", &wq),
+            ("choice_v2.wk", &wk),
+        ] {
+            if buf.iter().any(|v| !v.is_finite()) {
+                bail!("{name} contains non-finite value");
+            }
+        }
+        let active = if m.contains("choice_v2_on") {
+            m.read_flag("choice_v2_on")?
+        } else {
+            true
+        };
+        let joint = if m.contains("choice_v2_joint_on") {
+            m.read_flag("choice_v2_joint_on")?
+        } else {
+            false
+        };
+        if m.contains("choice_v2_span_on") {
+            let span_flag = m.read_flag("choice_v2_span_on")?;
+            if span_flag != span {
+                bail!(
+                    "choice_v2_span_on={} contradicts choice_v2.w1 shape {:?} (expected {})",
+                    span_flag,
+                    s_w1,
+                    if span_flag { format!("{} or {}", 3 * h, 4 * h) } else { format!("{}", 2 * h) }
+                );
+            }
+        }
+        Ok(Some(Self {
+            hidden: h,
+            hid,
+            ln_w,
+            ln_b,
+            w1,
+            b1,
+            w2,
+            b2,
+            log_tau: lt[0],
+            active,
+            joint,
+            span,
+            bilinear,
+            qk_dim,
+            wq,
+            wk,
+        }))
+    }
+
+    /// Shared set-centered MLP (+ optional bilinear query-key pointer) scorer over already-LayerNorm'd
+    /// `u [K, h]` and optional global decision query `u_dec [h]`.
+    fn score_normed(&self, u: &[f32], k: usize, u_dec: Option<&[f32]>) -> Vec<f64> {
+        let h = self.hidden;
+        let mut mu = vec![0.0f64; h];
+        let inv_k = 1.0 / (k as f64);
+        for r in 0..k {
+            let ur = &u[r * h..(r + 1) * h];
+            for j in 0..h {
+                mu[j] += ur[j] as f64;
+            }
+        }
+        for v in &mut mu {
+            *v *= inv_k;
+        }
+        let in_dim = match (u_dec.is_some(), self.bilinear) {
+            (false, _) => 2 * h,
+            (true, false) => 3 * h,
+            (true, true) => 4 * h,
+        };
+        let q_proj: Option<Vec<f32>> = if self.bilinear {
+            u_dec.map(|ud| linear_f32(ud, &self.wq, None, self.qk_dim, h))
+        } else {
+            None
+        };
+        let inv_sqrt_qk = if self.qk_dim > 0 {
+            1.0 / (self.qk_dim as f64).sqrt()
+        } else {
+            0.0
+        };
+        let mut feat = vec![0.0f32; in_dim];
+        let mut out = Vec::with_capacity(k);
+        for r in 0..k {
+            let ur = &u[r * h..(r + 1) * h];
+            for j in 0..h {
+                feat[j] = ur[j];
+                feat[h + j] = (ur[j] as f64 - mu[j]) as f32;
+            }
+            if let Some(ud) = u_dec {
+                feat[2 * h..3 * h].copy_from_slice(ud);
+                if self.bilinear {
+                    for j in 0..h {
+                        feat[3 * h + j] = ur[j] * ud[j];
+                    }
+                }
+            }
+            let mut h1 = linear_f32(&feat, &self.w1, Some(&self.b1), self.hid, in_dim);
+            for v in &mut h1 {
+                *v = gelu_exact(*v);
+            }
+            let mut z = linear_f32(&h1, &self.w2, Some(&self.b2), 1, self.hid)[0] as f64;
+            if let Some(ref q) = q_proj {
+                let key_r = linear_f32(ur, &self.wk, None, self.qk_dim, h);
+                let dot: f64 = q
+                    .iter()
+                    .zip(&key_r)
+                    .map(|(&qv, &kv)| (qv as f64) * (kv as f64))
+                    .sum();
+                z += dot * inv_sqrt_qk;
+            }
+            out.push(z);
+        }
+        out
+    }
+
+    /// Compute permutation-equivariant raw logits (before temperature scaling) over `K` option vectors
+    /// for `2 * h` (`span == false`) heads.
+    pub fn raw_logits(&self, hs: &[&[f32]]) -> Result<Vec<f64>> {
+        if self.span {
+            bail!("choice_v2.raw_logits called on span-mode head; use raw_logits_span");
+        }
+        let k = hs.len();
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let h = self.hidden;
+        let mut flat = Vec::with_capacity(k * h);
+        for (i, row) in hs.iter().enumerate() {
+            if row.len() != h {
+                bail!("choice_v2.raw_logits: option {i} dim {} != expected {h}", row.len());
+            }
+            flat.extend_from_slice(row);
+        }
+        let u = layer_norm_rows_f32(&flat, k, h, &self.ln_w, &self.ln_b, LN_EPS);
+        Ok(self.score_normed(&u, k, None))
+    }
+
+    /// Compute global-query set-centered (+ optional bilinear QK) raw logits over `K` option span
+    /// vectors `h_opts` and the final `DECISION:` vector `h_dec` for span-mode (`3*h` / `4*h`) heads.
+    pub fn raw_logits_span(&self, h_opts: &[&[f32]], h_dec: &[f32]) -> Result<Vec<f64>> {
+        if !self.span {
+            bail!("choice_v2.raw_logits_span called on non-span (2*h) head; use raw_logits");
+        }
+        if self.bilinear && (self.qk_dim == 0 || self.wq.len() != self.qk_dim * self.hidden || self.wk.len() != self.qk_dim * self.hidden) {
+            bail!("choice_v2.raw_logits_span: bilinear head missing valid wq/wk matrices");
+        }
+        let k = h_opts.len();
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        let h = self.hidden;
+        if h_dec.len() != h {
+            bail!("choice_v2.raw_logits_span: h_dec dim {} != expected {h}", h_dec.len());
+        }
+        let mut flat = Vec::with_capacity(k * h);
+        for (i, row) in h_opts.iter().enumerate() {
+            if row.len() != h {
+                bail!("choice_v2.raw_logits_span: option {i} dim {} != expected {h}", row.len());
+            }
+            flat.extend_from_slice(row);
+        }
+        let u = layer_norm_rows_f32(&flat, k, h, &self.ln_w, &self.ln_b, LN_EPS);
+        let u_dec = layer_norm_rows_f32(h_dec, 1, h, &self.ln_w, &self.ln_b, LN_EPS);
+        Ok(self.score_normed(&u, k, Some(&u_dec)))
+    }
+}
+
+/// Single-pass pretrained tied-`lm_head` letter-logit decision organ (`A`..`Z`).
+///
+/// Resolves single-token IDs for `'A'..='Z'` once from `bundle.trunk_tok` and caches their
+/// frozen `embed.weight` rows (`[26, hidden]`) so each `K`-option decision scores in ONE trunk
+/// forward + `K` host dot products (`~5 us`).
+pub struct ChoiceLmHead {
+    pub hidden: usize,
+    pub log_tau: f32,
+    pub active: bool,
+    pub letter_tok_ids: [u32; 26],
+    pub letter_embeds: Vec<f32>,
+    /// Optional final logit softcapping (`cap * tanh(z / cap)`, e.g. `30.0` for Gemma-4).
+    pub softcap: Option<f64>,
+}
+
+impl ChoiceLmHead {
+    pub const LOG_TAU_MIN: f64 = -4.0;
+    pub const LOG_TAU_MAX: f64 = 4.0;
+    pub const MAX_OPTIONS: usize = 26;
+
+    /// Clamped positive seat temperature `exp(clamp(log_tau, -4, 4))`.
+    pub fn tau(&self) -> f64 {
+        (self.log_tau as f64).clamp(Self::LOG_TAU_MIN, Self::LOG_TAU_MAX).exp()
+    }
+
+    /// Resolve single-token IDs for `'A'..='Z'` using `bundle.trunk_tok`, failing closed if any
+    /// letter does not encode to exactly 1 distinct token ID (e.g. `[UNK]` collapse).
+    pub fn resolve_letter_tok_ids(bundle: &NanoBundle) -> Result<[u32; 26]> {
+        let mut out = [0u32; 26];
+        for i in 0..26usize {
+            let ch = (b'A' + i as u8) as char;
+            let s = ch.to_string();
+            let ids = bundle.encode_trunk_ids_untruncated(&s)?;
+            if ids.len() != 1 {
+                bail!(
+                    "choice_lm: letter {ch:?} encoded to {} tokens ({ids:?}), expected exactly 1",
+                    ids.len()
+                );
+            }
+            if let Some(prev_idx) = out[..i].iter().position(|&id| id == ids[0]) {
+                let prev_ch = (b'A' + prev_idx as u8) as char;
+                bail!(
+                    "choice_lm: letter {ch:?} collapsed to duplicate token id {} (same as {prev_ch:?})",
+                    ids[0]
+                );
+            }
+            out[i] = ids[0];
+        }
+        Ok(out)
+    }
+
+    /// Load optional `choice_lm` metadata & pre-gathered frozen `A`..`Z` embedding rows from `bundle`.
+    pub fn load_optional(bundle: &NanoBundle) -> Result<Option<Self>> {
+        let m = &bundle.model;
+        let has_on = m.contains("choice_lm_on");
+        let has_tau = m.contains("choice_lm.log_tau");
+        if !has_on && !has_tau {
+            return Ok(None);
+        }
+        let active = if has_on { m.read_flag("choice_lm_on")? } else { true };
+        let log_tau = if has_tau {
+            let (s_lt, lt) = m.read_f32("choice_lm.log_tau", None)?;
+            if lt.len() != 1 || !(s_lt.is_empty() || s_lt == [1]) {
+                bail!("choice_lm.log_tau shape {:?}, expected scalar/[1]", s_lt);
+            }
+            if !lt[0].is_finite() {
+                bail!("choice_lm.log_tau contains non-finite value");
+            }
+            lt[0]
+        } else {
+            0.0f32
+        };
+        let h = bundle.config.trunk.hidden_size;
+        let letter_tok_ids = Self::resolve_letter_tok_ids(bundle)?;
+        let letter_embeds = if m.contains("choice_lm.e_letters") {
+            let (_, v) = m.read_f32("choice_lm.e_letters", Some(&[26, h]))?;
+            v
+        } else {
+            let embed_key = if m.contains("model.language_model.embed_tokens.weight") {
+                "model.language_model.embed_tokens.weight"
+            } else {
+                "embed.weight"
+            };
+            let (cols, v) = m.gather_rows_f32(embed_key, &letter_tok_ids)?;
+            if cols != h {
+                bail!("choice_lm: {embed_key} hidden dim {cols} != expected {h}");
+            }
+            v
+        };
+        if letter_embeds.iter().any(|v| !v.is_finite()) {
+            bail!("choice_lm: embed letter rows contain non-finite values");
+        }
+        let softcap = bundle
+            .config
+            .gemma4
+            .as_ref()
+            .and_then(|g| g.final_logit_softcapping);
+        Ok(Some(Self {
+            hidden: h,
+            log_tau,
+            active,
+            letter_tok_ids,
+            letter_embeds,
+            softcap,
+        }))
+    }
+
+    /// Compute raw letter logits `[K]` (`z_raw[i] = softcap(dot(h_last, embed[letter_tok_ids[i]]))`)
+    /// before temperature scaling.
+    pub fn raw_logits(&self, h_last: &[f32], k: usize) -> Result<Vec<f64>> {
+        if h_last.len() != self.hidden {
+            bail!(
+                "choice_lm.raw_logits: h_last dim {} != expected {}",
+                h_last.len(),
+                self.hidden
+            );
+        }
+        if k == 0 {
+            return Ok(Vec::new());
+        }
+        if k > Self::MAX_OPTIONS {
+            bail!("choice_lm.raw_logits: option count {k} exceeds max {}", Self::MAX_OPTIONS);
+        }
+        let h = self.hidden;
+        let mut out = Vec::with_capacity(k);
+        for i in 0..k {
+            let row = &self.letter_embeds[i * h..(i + 1) * h];
+            let mut dot: f64 = h_last
+                .iter()
+                .zip(row)
+                .map(|(&a, &b)| (a as f64) * (b as f64))
+                .sum();
+            if let Some(cap) = self.softcap {
+                dot = cap * (dot / cap).tanh();
+            }
+            out.push(dot);
+        }
+        Ok(out)
+    }
+}
+
+/// Complete Nano decision head bank loaded from `model.safetensors` (+ `ns_enc.safetensors`).
 pub struct NanoHeads {
     pub hidden: usize,
     // 1. Choice & Which-Tool
-    pub choice_head_w: Vec<f32>, // [1, h]
+    pub choice_head_w: Option<Vec<f32>>, // [1, h]
+    pub choice_lm: Option<ChoiceLmHead>,
+    pub choice_v2: Option<ChoiceV2Head>,
     pub choice_pair_mu: Vec<f32>,
     pub choice_pair_sd: Vec<f32>,
     pub choice_pair_temp: f32,
@@ -163,6 +600,9 @@ pub struct NanoHeads {
     // 2. Route (profile attributes + pair)
     pub route_attr: Option<MlpLnHead>, // h -> h -> 20
     pub route_attr_on: bool,
+    /// Optional 20-element `route_attr.3.bias` vector for operator attribute-prior tweaks
+    /// (loaded even when full `route_attr` MLP is absent on Nano v3 `choice_lm` bundles).
+    pub route_attr_bias: Option<[f32; 20]>,
     pub route_pair: Option<MlpLnHead>, // 3h -> h -> 1
     pub route_pair_on: bool,
     pub route_pair_temp: f32,
@@ -170,7 +610,7 @@ pub struct NanoHeads {
     pub route_pair_tie_on: bool,
 
     // 3. Noul (pairm + v2 + neg gate + well + w5p + w5l)
-    pub noul_pairm: MlpLnHead, // 3h -> 256 -> 1
+    pub noul_pairm: Option<MlpLnHead>, // 3h -> 256 -> 1
     pub noul_pairm_mu: Vec<f32>,
     pub noul_pairm_sd: Vec<f32>,
     pub noul_pairm_mmu: Vec<f32>, // [8]
@@ -180,7 +620,7 @@ pub struct NanoHeads {
     pub noul_pairm_v2: bool,
     pub noul_pairm_gate: bool,
     pub noul_pairm_roomgate: bool,
-    pub noul_pairm_x: NoulPairmX,
+    pub noul_pairm_x: Option<NoulPairmX>,
     pub noul_well: Option<MlpLnHead>, // 5h + 8 -> 256 -> 1
     pub noul_well_on: bool,
     pub noul_w5p: Option<MlpLnHead>, // 5h + 8 -> 256 -> 1
@@ -189,7 +629,7 @@ pub struct NanoHeads {
     pub noul_w5l_on: bool,
 
     // 4. Score (score_pairm + score_trim)
-    pub score_pairm: ScorePairmHead,
+    pub score_pairm: Option<ScorePairmHead>,
     pub score_trim: Option<ScoreTrimHead>,
 
     // 5. Urgency & ReadHead bank (from ns_enc.safetensors)
@@ -207,7 +647,21 @@ impl NanoHeads {
         let h = cfg.trunk.hidden_size;
         let dt = &cfg.default_temps;
 
-        let (_, choice_head_w) = m.read_f32("choice_head.weight", Some(&[1, h]))?;
+        let choice_head_w = if m.contains("choice_head.weight") {
+            Some(m.read_f32("choice_head.weight", Some(&[1, h]))?.1)
+        } else {
+            None
+        };
+        let choice_lm = if cfg.has_active_head("choice_lm") {
+            ChoiceLmHead::load_optional(bundle)?
+        } else {
+            None
+        };
+        let choice_v2 = if cfg.has_active_head("choice_v2") {
+            ChoiceV2Head::load_optional(m, h)?
+        } else {
+            None
+        };
         let (_, choice_pair_mu) = read_or_default(m, "choice_pair_mu", h, 0.0)?;
         let (_, choice_pair_sd) = read_or_default(m, "choice_pair_sd", h, 1.0)?;
         // Apply pinned v2 seat temperature override from config.json -> default_temps.choice
@@ -245,6 +699,19 @@ impl NanoHeads {
         } else {
             (None, false)
         };
+        let route_attr_bias = if (cfg.has_active_head("route_attr") || cfg.has_active_head("choice_lm"))
+            && m.contains("route_attr.3.bias")
+        {
+            let (_, b) = m.read_f32("route_attr.3.bias", Some(&[20]))?;
+            if b.iter().any(|v| !v.is_finite()) {
+                bail!("route_attr.3.bias contains non-finite values");
+            }
+            let mut arr = [0.0f32; 20];
+            arr.copy_from_slice(&b);
+            Some(arr)
+        } else {
+            None
+        };
         let (route_pair, route_pair_on) = if cfg.has_active_head("route_pair") {
             let hd = MlpLnHead::load_optional(m, "route_pair", 3 * h, h, 1)?;
             let on = hd.is_some() && m.read_flag("route_pair_on")?;
@@ -261,43 +728,84 @@ impl NanoHeads {
             (None, false)
         };
 
-        let noul_pairm = MlpLnHead::load(m, "noul_pairm", 3 * h, 256, 1)?;
-        let (_, noul_pairm_mu) = m.read_f32("noul_pairm_mu", Some(&[h]))?;
-        let (_, noul_pairm_sd) = m.read_f32("noul_pairm_sd", Some(&[h]))?;
-        let (_, noul_pairm_mmu) = m.read_f32("noul_pairm_mmu", Some(&[8]))?;
-        let (_, noul_pairm_msd) = m.read_f32("noul_pairm_msd", Some(&[8]))?;
-        // Apply pinned v2 seat temperatures from default_temps (noul + optional noul_pairm_temp_base)
-        let noul_pairm_temp = (dt.noul as f32).max(TEMP_CLAMP);
-        let noul_pairm_temp_base = if let Some(tb) = dt.noul_pairm_temp_base {
-            (tb as f32).max(TEMP_CLAMP)
-        } else {
-            read_scalar_or(m, "noul_pairm_temp_base", 1.0)?
-        };
-        let noul_pairm_v2 = m.read_flag("noul_pairm_v2")?;
-        let noul_pairm_gate = m.read_flag("noul_pairm_gate")?;
-        let noul_pairm_roomgate = m.read_flag("noul_pairm_roomgate")?;
+        let noul_present = m.contains("noul_pairm.0.weight");
+        let (
+            noul_pairm,
+            noul_pairm_mu,
+            noul_pairm_sd,
+            noul_pairm_mmu,
+            noul_pairm_msd,
+            noul_pairm_temp,
+            noul_pairm_temp_base,
+            noul_pairm_v2,
+            noul_pairm_gate,
+            noul_pairm_roomgate,
+            noul_pairm_x,
+        ) = if noul_present {
+            let noul_pairm = MlpLnHead::load(m, "noul_pairm", 3 * h, 256, 1)?;
+            let (_, noul_pairm_mu) = m.read_f32("noul_pairm_mu", Some(&[h]))?;
+            let (_, noul_pairm_sd) = m.read_f32("noul_pairm_sd", Some(&[h]))?;
+            let (_, noul_pairm_mmu) = m.read_f32("noul_pairm_mmu", Some(&[8]))?;
+            let (_, noul_pairm_msd) = m.read_f32("noul_pairm_msd", Some(&[8]))?;
+            let noul_pairm_temp = (dt.noul as f32).max(TEMP_CLAMP);
+            let noul_pairm_temp_base = if let Some(tb) = dt.noul_pairm_temp_base {
+                (tb as f32).max(TEMP_CLAMP)
+            } else {
+                read_scalar_or(m, "noul_pairm_temp_base", 1.0)?
+            };
+            let noul_pairm_v2 = m.read_flag("noul_pairm_v2")?;
+            let noul_pairm_gate = m.read_flag("noul_pairm_gate")?;
+            let noul_pairm_roomgate = m.read_flag("noul_pairm_roomgate")?;
 
-        let (_, qatt_w) = m.read_f32("noul_pairm_x.qatt.weight", Some(&[1, h]))?;
-        let (_, qatt_b) = m.read_f32("noul_pairm_x.qatt.bias", Some(&[1]))?;
-        let (_, qproj_w) = m.read_f32("noul_pairm_x.qproj.weight", Some(&[64, h]))?;
-        let (_, qproj_b) = m.read_f32("noul_pairm_x.qproj.bias", Some(&[64]))?;
-        let (_, sproj_w) = m.read_f32("noul_pairm_x.sproj.weight", Some(&[64, h]))?;
-        let (_, sproj_b) = m.read_f32("noul_pairm_x.sproj.bias", Some(&[64]))?;
-        let (_, aproj_w) = m.read_f32("noul_pairm_x.aproj.weight", Some(&[64, h]))?;
-        let (_, aproj_b) = m.read_f32("noul_pairm_x.aproj.bias", Some(&[64]))?;
-        let j_head = MlpLnHead::load(m, "noul_pairm_x.j", 8 + 3 * 64 + 1, 128, 1)?;
-        let neg_head = MlpLnHead::load(m, "noul_pairm_x.neg", 2 * h, 64, 1)?;
-        let noul_pairm_x = NoulPairmX {
-            qatt_w,
-            qatt_b,
-            qproj_w,
-            qproj_b,
-            sproj_w,
-            sproj_b,
-            aproj_w,
-            aproj_b,
-            j: j_head,
-            neg: neg_head,
+            let (_, qatt_w) = m.read_f32("noul_pairm_x.qatt.weight", Some(&[1, h]))?;
+            let (_, qatt_b) = m.read_f32("noul_pairm_x.qatt.bias", Some(&[1]))?;
+            let (_, qproj_w) = m.read_f32("noul_pairm_x.qproj.weight", Some(&[64, h]))?;
+            let (_, qproj_b) = m.read_f32("noul_pairm_x.qproj.bias", Some(&[64]))?;
+            let (_, sproj_w) = m.read_f32("noul_pairm_x.sproj.weight", Some(&[64, h]))?;
+            let (_, sproj_b) = m.read_f32("noul_pairm_x.sproj.bias", Some(&[64]))?;
+            let (_, aproj_w) = m.read_f32("noul_pairm_x.aproj.weight", Some(&[64, h]))?;
+            let (_, aproj_b) = m.read_f32("noul_pairm_x.aproj.bias", Some(&[64]))?;
+            let j_head = MlpLnHead::load(m, "noul_pairm_x.j", 8 + 3 * 64 + 1, 128, 1)?;
+            let neg_head = MlpLnHead::load(m, "noul_pairm_x.neg", 2 * h, 64, 1)?;
+            let noul_pairm_x = NoulPairmX {
+                qatt_w,
+                qatt_b,
+                qproj_w,
+                qproj_b,
+                sproj_w,
+                sproj_b,
+                aproj_w,
+                aproj_b,
+                j: j_head,
+                neg: neg_head,
+            };
+            (
+                Some(noul_pairm),
+                noul_pairm_mu,
+                noul_pairm_sd,
+                noul_pairm_mmu,
+                noul_pairm_msd,
+                noul_pairm_temp,
+                noul_pairm_temp_base,
+                noul_pairm_v2,
+                noul_pairm_gate,
+                noul_pairm_roomgate,
+                Some(noul_pairm_x),
+            )
+        } else {
+            (
+                None,
+                vec![0.0; h],
+                vec![1.0; h],
+                vec![0.0; 8],
+                vec![1.0; 8],
+                (dt.noul as f32).max(TEMP_CLAMP),
+                1.0,
+                false,
+                false,
+                false,
+                None,
+            )
         };
 
         let (noul_well, noul_well_on) = if cfg.has_active_head("noul_well") {
@@ -322,30 +830,33 @@ impl NanoHeads {
             [0.0; 5]
         };
 
-        let score_ctx = MlpLnHead::load(m, "score_pairm.ctx", 5 * h, 256, 128)?;
-        let score_rung = MlpLnHead::load(m, "score_pairm.rung", 3 * h, 256, 128)?;
-        let (_, match0_w) = m.read_f32("score_pairm.match.0.weight", Some(&[64, 4]))?;
-        let (_, match0_b) = m.read_f32("score_pairm.match.0.bias", Some(&[64]))?;
-        let (_, match2_w) = m.read_f32("score_pairm.match.2.weight", Some(&[128, 64]))?;
-        let (_, match2_b) = m.read_f32("score_pairm.match.2.bias", Some(&[128]))?;
-        let (_, sp_mu) = m.read_f32("score_pairm_mu", Some(&[h]))?;
-        let (_, sp_sd) = m.read_f32("score_pairm_sd", Some(&[h]))?;
-        let (_, sp_mmu) = m.read_f32("score_pairm_mmu", Some(&[4]))?;
-        let (_, sp_msd) = m.read_f32("score_pairm_msd", Some(&[4]))?;
-        // Apply pinned v2 seat temperature override from default_temps.score
-        let sp_temp = (dt.score as f32).max(TEMP_CLAMP);
-        let score_pairm = ScorePairmHead {
-            ctx: score_ctx,
-            rung: score_rung,
-            match0_w,
-            match0_b,
-            match2_w,
-            match2_b,
-            mu: sp_mu,
-            sd: sp_sd,
-            mmu: sp_mmu,
-            msd: sp_msd,
-            temp: sp_temp,
+        let score_pairm = if m.contains("score_pairm.ctx.0.weight") {
+            let score_ctx = MlpLnHead::load(m, "score_pairm.ctx", 5 * h, 256, 128)?;
+            let score_rung = MlpLnHead::load(m, "score_pairm.rung", 3 * h, 256, 128)?;
+            let (_, match0_w) = m.read_f32("score_pairm.match.0.weight", Some(&[64, 4]))?;
+            let (_, match0_b) = m.read_f32("score_pairm.match.0.bias", Some(&[64]))?;
+            let (_, match2_w) = m.read_f32("score_pairm.match.2.weight", Some(&[128, 64]))?;
+            let (_, match2_b) = m.read_f32("score_pairm.match.2.bias", Some(&[128]))?;
+            let (_, sp_mu) = m.read_f32("score_pairm_mu", Some(&[h]))?;
+            let (_, sp_sd) = m.read_f32("score_pairm_sd", Some(&[h]))?;
+            let (_, sp_mmu) = m.read_f32("score_pairm_mmu", Some(&[4]))?;
+            let (_, sp_msd) = m.read_f32("score_pairm_msd", Some(&[4]))?;
+            let sp_temp = (dt.score as f32).max(TEMP_CLAMP);
+            Some(ScorePairmHead {
+                ctx: score_ctx,
+                rung: score_rung,
+                match0_w,
+                match0_b,
+                match2_w,
+                match2_b,
+                mu: sp_mu,
+                sd: sp_sd,
+                mmu: sp_mmu,
+                msd: sp_msd,
+                temp: sp_temp,
+            })
+        } else {
+            None
         };
 
         let score_trim = if cfg.has_active_head("score_trim") && m.contains("score_trim.skip.weight") {
@@ -393,6 +904,8 @@ impl NanoHeads {
         Ok(Self {
             hidden: h,
             choice_head_w,
+            choice_lm,
+            choice_v2,
             choice_pair_mu,
             choice_pair_sd,
             choice_pair_temp,
@@ -402,6 +915,7 @@ impl NanoHeads {
             which_tool,
             route_attr,
             route_attr_on,
+            route_attr_bias,
             route_pair,
             route_pair_on,
             route_pair_temp,
@@ -444,8 +958,12 @@ impl NanoHeads {
 
     /// Linear `choice_head` scalar score (`dot(choice_head.weight, pooled)`).
     pub fn choice_linear_score(&self, pooled: &[f32]) -> Result<f32> {
+        let w = self
+            .choice_head_w
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("choice_head is not loaded in this bundle"))?;
         self.check_h(pooled, "choice_linear_score")?;
-        Ok(linear_f32(pooled, &self.choice_head_w, None, 1, self.hidden)[0])
+        Ok(linear_f32(pooled, w, None, 1, self.hidden)[0])
     }
 
     fn zscore_pair_choice(&self, h_req: &[f32], h_opt: &[f32]) -> Result<Vec<f32>> {
@@ -516,8 +1034,12 @@ impl NanoHeads {
     }
 
     pub fn noul_pairm_score(&self, s_mean: &[f32], a_mean: &[f32]) -> Result<f32> {
+        let head = self
+            .noul_pairm
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("noul_pairm head is not loaded in this bundle"))?;
         let x = self.noul_pair_features(s_mean, a_mean)?;
-        self.noul_pairm.forward_scalar(&x)
+        head.forward_scalar(&x)
     }
 
     /// 8-feature match vector `[maxsim4(hd, tg), maxsim4(q, st)]` over `embed.weight` & `noul_pairm_idf`.
@@ -543,12 +1065,16 @@ impl NanoHeads {
         if h != self.hidden {
             bail!("noul_pairm_qpool: embed dim {h} != {}", self.hidden);
         }
+        let x_head = self
+            .noul_pairm_x
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("noul_pairm_x head is not loaded in this bundle"))?;
         let t = ids_q.len();
         let mut e_unit = vec![0.0f32; t * h];
         let mut logits = Vec::with_capacity(t);
         for i in 0..t {
             let u = l2_normalize_f32(&raw[i * h..(i + 1) * h]);
-            let w = linear_f32(&u, &self.noul_pairm_x.qatt_w, Some(&self.noul_pairm_x.qatt_b), 1, h)[0];
+            let w = linear_f32(&u, &x_head.qatt_w, Some(&x_head.qatt_b), 1, h)[0];
             logits.push(w);
             e_unit[i * h..(i + 1) * h].copy_from_slice(&u);
         }
@@ -575,7 +1101,11 @@ impl NanoHeads {
         let mut cat = Vec::with_capacity(2 * self.hidden);
         cat.extend_from_slice(qn);
         cat.extend_from_slice(&az);
-        let n = self.noul_pairm_x.neg.forward_scalar(&cat)?;
+        let x_head = self
+            .noul_pairm_x
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("noul_pairm_x head is not loaded in this bundle"))?;
+        let n = x_head.neg.forward_scalar(&cat)?;
         Ok(z * (1.0 - 2.0 * sigmoid_f32(n)))
     }
 
@@ -598,7 +1128,10 @@ impl NanoHeads {
             let sz = zscore_clamp_f32(s_mean, &self.noul_pairm_mu, &self.noul_pairm_sd, SD_CLAMP);
             let az = zscore_clamp_f32(a_mean, &self.noul_pairm_mu, &self.noul_pairm_sd, SD_CLAMP);
             let mz = zscore_clamp_f32(m8, &self.noul_pairm_mmu, &self.noul_pairm_msd, SD_CLAMP);
-            let x = &self.noul_pairm_x;
+            let x = self
+                .noul_pairm_x
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("noul_pairm_x head is not loaded in this bundle"))?;
             let qpr = linear_f32(qp, &x.qproj_w, Some(&x.qproj_b), 64, self.hidden);
             let spr = linear_f32(&sz, &x.sproj_w, Some(&x.sproj_b), 64, self.hidden);
             let apr = linear_f32(&az, &x.aproj_w, Some(&x.aproj_b), 64, self.hidden);
@@ -680,7 +1213,10 @@ impl NanoHeads {
                 bail!("score_pairm_raw: rung {ri} dim {} != {}", g.len(), self.hidden);
             }
         }
-        let sp = &self.score_pairm;
+        let sp = self
+            .score_pairm
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("score_pairm head is not loaded in this bundle"))?;
         let h = self.hidden;
         let z = |v: &[f32]| zscore_clamp_f32(v, &sp.mu, &sp.sd, SD_CLAMP);
         let hdz = z(hd);

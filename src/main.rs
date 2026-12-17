@@ -36,8 +36,12 @@ enum Verb {
     NanoSit(NanoSitCli),
     /// Nano v3 weight-shared loop sit (`route-attr`, `binary`, `ladder`) on CPU or Vulkan
     NanoLoopSit(NanoLoopSitCli),
+    /// Pure-Rust set-centered calibrated `choice_v2` MLP + task-scoped `lora_choice` sit (Vulkan / Metal / CPU)
+    NanoChoiceSit(NanoChoiceSitCli),
     /// Standalone pure-Rust HTTP/1.1 server for a Nano v2/v3 safetensors bundle (Metal / Vulkan / CPU, zero PyTorch)
     ServeNano(ServeNanoCli),
+    /// Mathematically fold `lora_choice` adapters into base weights of a Gemma-4 Nano bundle (streaming zero-PyTorch)
+    FoldNanoLora(FoldNanoLoraCli),
     /// Standalone pure-Rust HTTP/1.1 server for the Small Harmony Engine (dual-final + declarative graph pack, zero PyTorch)
     ServeSmall(ServeSmallCli),
     /// Nano route_attr head/LoRA sit over exported features (CPU or Vulkan)
@@ -1891,6 +1895,12 @@ struct SmallInklingEvalCli {
     /// Step device arena budget in GiB
     #[arg(long, default_value_t = 12)]
     step_gib: u64,
+    /// Optional directory to spill precomputed Phase-1 prefixes to NVMe (cuts host RAM to < 4 GiB)
+    #[arg(long)]
+    prefix_spill_dir: Option<PathBuf>,
+    /// Retain spilled Phase-1 prefix files under `--prefix-spill-dir` instead of cleaning up on exit
+    #[arg(long)]
+    keep_prefix_spill: bool,
 }
 
 fn small_inkling_eval(a: SmallInklingEvalCli) -> u8 {
@@ -1915,6 +1925,8 @@ fn small_inkling_eval(a: SmallInklingEvalCli) -> u8 {
             &a.device,
             a.persist_gib,
             a.step_gib,
+            a.prefix_spill_dir.as_deref(),
+            a.keep_prefix_spill,
         )?;
         println!("{}", serde_json::to_string_pretty(&rep)?);
         Ok(())
@@ -1954,12 +1966,19 @@ struct SmallInklingEvalGenCli {
     /// Number of duplicated tail exit layers (`1` or `2`)
     #[arg(long, default_value_t = 2)]
     k_layers: usize,
-    /// Optional fixed middle loop passes (`>= 1`); when omitted, uses AutoModeRouter's loop budget
-    #[arg(long)]
-    loop_passes: Option<usize>,
-    /// Maximum generated tokens per prompt
+    /// Optional explicit pre-serve override for middle loop passes (`>= 1`); when omitted, pins
+    /// to the model's native `loop_num_passes` (e.g. `K = 3`) across both Final 1 and Final 2
+    #[arg(long, alias = "loop-passes")]
+    override_loop_passes: Option<usize>,
+    /// Default maximum generated tokens per prompt (1..=4096)
     #[arg(long, default_value_t = 512)]
     max_tokens: usize,
+    /// Optional maximum generated tokens for Final 1 (`reasoning`) turns (1..=4096; defaults to `--max-tokens`)
+    #[arg(long)]
+    max_tokens_reasoning: Option<usize>,
+    /// Optional maximum generated tokens for Final 2 (`deterministic`) turns (1..=4096; defaults to `--max-tokens`)
+    #[arg(long)]
+    max_tokens_deterministic: Option<usize>,
     /// KV cache precision: `f32` | `q8_0` | `tq4`
     #[arg(long, default_value = "q8_0")]
     kv_quant: String,
@@ -1989,8 +2008,10 @@ fn small_inkling_eval_gen(a: SmallInklingEvalGenCli) -> u8 {
             &a.out,
             mode,
             a.k_layers,
-            a.loop_passes,
+            a.override_loop_passes,
             a.max_tokens,
+            a.max_tokens_reasoning,
+            a.max_tokens_deterministic,
             kv_quant,
             a.chunk_size,
             &a.device,
@@ -2135,9 +2156,10 @@ struct SmallChordSitCli {
     /// Duplicated tail exit layer count (`1` or `2`) when `--model` is supplied
     #[arg(long, default_value_t = 2)]
     k_layers: usize,
-    /// Native middle loop passes (`>= 1`) when `--model` is supplied
-    #[arg(long, default_value_t = 2)]
-    loop_passes: usize,
+    /// Optional explicit pre-serve override for middle loop passes (`>= 1`) when `--model` is supplied;
+    /// when omitted, pins to the model's native `loop_num_passes` (e.g. `K = 3`)
+    #[arg(long, alias = "loop-passes")]
+    override_loop_passes: Option<usize>,
     /// Exit branch (`deterministic` | `reasoning`) for hidden-state extraction
     #[arg(long, default_value = "deterministic")]
     branch: String,
@@ -2182,7 +2204,7 @@ fn small_chord_sit(a: SmallChordSitCli) -> u8 {
             lr_head: a.lr_head,
             lr_gate: a.lr_gate,
             l2_reg: a.l2_reg,
-            loop_passes: a.loop_passes,
+            loop_passes: a.override_loop_passes,
             branch,
         };
         let summary = run_small_chord_sit_cli(
@@ -2245,9 +2267,10 @@ struct SmallDecideEvalCli {
     /// Duplicated tail exit layer count (`1` or `2`)
     #[arg(long, default_value_t = 2)]
     k_layers: usize,
-    /// Native middle loop passes (`>= 1`)
-    #[arg(long, default_value_t = 2)]
-    loop_passes: usize,
+    /// Optional explicit pre-serve override for middle loop passes (`>= 1`);
+    /// when omitted, pins to the model's native `loop_num_passes` (e.g. `K = 3`)
+    #[arg(long, alias = "loop-passes")]
+    override_loop_passes: Option<usize>,
     /// Exit branch (`deterministic` | `reasoning`)
     #[arg(long, default_value = "deterministic")]
     branch: String,
@@ -2292,7 +2315,7 @@ fn small_decide_eval(a: SmallDecideEvalCli) -> u8 {
             a.limit,
             &a.head_name,
             &a.calm_label,
-            a.loop_passes,
+            a.override_loop_passes,
             branch,
         )?;
         println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -2333,10 +2356,14 @@ struct SmallInklingDualSitCli {
     /// Native middle loop passes (`>= 1`, default 3)
     #[arg(long, default_value_t = 3)]
     loop_passes: usize,
-    /// Learning rate for FinalBranch::Reasoning
+    /// Learning rate for FinalBranch::Reasoning (`0` freezes Final 1 bit-identical to base)
     #[arg(long, default_value_t = 1e-4)]
     lr_reasoning: f64,
-    /// Learning rate for FinalBranch::Deterministic
+    /// Freeze Final 1 (`Reasoning`) bit-identical to the base checkpoint (sets `lr_reasoning = 0`,
+    /// skipping Track R load, Phase-1 prefix precompute, and Phase-2 Reasoning optimizer)
+    #[arg(long)]
+    freeze_reasoning: bool,
+    /// Learning rate for FinalBranch::Deterministic (`0` freezes Final 2 bit-identical to base)
     #[arg(long, default_value_t = 1e-4)]
     lr_deterministic: f64,
     /// AdamW weight decay
@@ -2369,18 +2396,28 @@ struct SmallInklingDualSitCli {
     /// Step device arena budget in GiB
     #[arg(long, default_value_t = 16)]
     step_gib: u64,
+    /// Optional directory to spill precomputed Phase-1 prefixes to NVMe (cuts host RAM to < 4 GiB)
+    #[arg(long)]
+    prefix_spill_dir: Option<PathBuf>,
+    /// Retain spilled Phase-1 prefix files under `--prefix-spill-dir` instead of cleaning up on exit
+    #[arg(long)]
+    keep_prefix_spill: bool,
 }
 
 fn small_inkling_dual_sit(a: SmallInklingDualSitCli) -> u8 {
     use incubator::small::inkling_dual::{run_small_inkling_dual_sit_cli, InklingDualSitConfig};
     let run = || -> anyhow::Result<()> {
+        let lr_reasoning = if a.freeze_reasoning { 0.0 } else { a.lr_reasoning };
+        if lr_reasoning == 0.0 && a.track_d.is_none() {
+            anyhow::bail!("--freeze-reasoning / --lr-reasoning 0 requires --track-d");
+        }
         if a.track_r.is_none() && a.track_d.is_none() {
             anyhow::bail!("at least one of --track-r or --track-d is required");
         }
         let cfg = InklingDualSitConfig {
             k_layers: a.k_layers,
             loop_passes: a.loop_passes,
-            lr_reasoning: a.lr_reasoning,
+            lr_reasoning,
             lr_deterministic: a.lr_deterministic,
             wd: a.wd,
             grad_accum: a.grad_accum,
@@ -2401,6 +2438,8 @@ fn small_inkling_dual_sit(a: SmallInklingDualSitCli) -> u8 {
             &a.device,
             a.persist_gib,
             a.step_gib,
+            a.prefix_spill_dir.as_deref(),
+            a.keep_prefix_spill,
         )?;
         println!("{}", serde_json::to_string_pretty(&summary)?);
         Ok(())
@@ -3326,7 +3365,7 @@ struct ServeNanoCli {
     #[arg(long)]
     loop_passes: Option<usize>,
     /// Maximum accepted HTTP request body size in bytes
-    #[arg(long, default_value_t = 1_048_576)]
+    #[arg(long, default_value_t = 33_554_432)]
     max_body_bytes: usize,
     /// Maximum bounded inference queue depth before returning HTTP 503
     #[arg(long, default_value_t = 64)]
@@ -3393,6 +3432,32 @@ fn serve_nano(a: ServeNanoCli) -> u8 {
 }
 
 #[derive(Args)]
+struct FoldNanoLoraCli {
+    /// Source Nano bundle directory (either already merged with `lora_choice.*` or base bundle paired with `--adapter`)
+    #[arg(long)]
+    bundle: PathBuf,
+    /// Optional separate LoRA adapter safetensors file (if not already merged into `--bundle`)
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    /// Output directory for the folded Nano bundle (zero `lora_choice` overhead at serving time)
+    #[arg(long)]
+    out_bundle: PathBuf,
+}
+
+fn fold_nano_lora(a: FoldNanoLoraCli) -> u8 {
+    match incubator::nano::gemma4::fold_gemma4_choice_lora(&a.bundle, a.adapter.as_deref(), &a.out_bundle) {
+        Ok(summary) => {
+            println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+            0
+        }
+        Err(e) => {
+            eprintln!("fold-nano-lora: FAILED: {e}");
+            1
+        }
+    }
+}
+
+#[derive(Args)]
 struct ServeSmallCli {
     /// Directory containing declarative Harmony JSON charts (decide-switch.json, waking.graph.json, loop_dance.graph.json, ...)
     #[arg(long, alias = "graphs")]
@@ -3439,6 +3504,10 @@ struct ServeSmallCli {
     /// Default max generated tokens when omitted in `/v1/chat/completions`
     #[arg(long, default_value_t = 512)]
     default_max_tokens: usize,
+    /// Optional explicit pre-serve override for `--small-model` middle loop passes (`>= 1`);
+    /// when omitted, pins to the model's native `loop_num_passes` (e.g. `K = 3`) across both branches
+    #[arg(long)]
+    override_loop_passes: Option<usize>,
     /// Skip loading the optional DeBERTa NLI encoder (`ns_enc`) inside the embedded Nano bundle
     #[arg(long)]
     no_ns_organ: bool,
@@ -3477,9 +3546,15 @@ fn serve_small(a: ServeSmallCli) -> u8 {
         if a.dual_ckpt.is_some() && a.small_model.is_none() {
             anyhow::bail!("serve-small: --dual-ckpt requires --small-model");
         }
+        if a.override_loop_passes.is_some() && a.small_model.is_none() {
+            anyhow::bail!("serve-small: --override-loop-passes requires --small-model");
+        }
+        if a.override_loop_passes == Some(0) {
+            anyhow::bail!("serve-small: --override-loop-passes must be >= 1");
+        }
         let kv_quant = KvQuantMode::parse(&a.kv_quant)?;
         let pack = ChartPack::load_dir(&a.graph_pack)?;
-        let chord = match &a.chord_ckpt {
+        let mut chord = match &a.chord_ckpt {
             Some(p) => SmallChord::load_safetensors(p)?,
             None => SmallChord::zero_init(ChordGateConfig::default(), 16, &[])?,
         };
@@ -3500,14 +3575,17 @@ fn serve_small(a: ServeSmallCli) -> u8 {
                         mdir.display()
                     );
                 }
-                Some(build_inkling_generator_for_serve(
+                let gen = build_inkling_generator_for_serve(
                     mdir,
                     &a.arch,
                     a.dual_ckpt.as_deref(),
                     a.k_layers,
                     kv_quant,
                     a.default_max_tokens,
-                )?)
+                    a.override_loop_passes,
+                )?;
+                chord.mode_router.fixed_loop_passes = Some(gen.effective_loop_passes());
+                Some(gen)
             }
             None => None,
         };
@@ -3837,6 +3915,307 @@ fn nano_loop_sit(a: NanoLoopSitCli) -> u8 {
 }
 
 #[derive(Args)]
+struct NanoChoiceSitCli {
+    /// Nano safetensors bundle directory (`config.json`, `model.safetensors`, `tokenizers/trunk/`)
+    #[arg(long)]
+    bundle: PathBuf,
+    /// Training multi-choice JSONL (`state`, `ask`, `options`, `label`, optional `contrast_group`)
+    #[arg(long)]
+    train: PathBuf,
+    /// Held-out validation multi-choice JSONL (for `val_acc`, `val_pair_acc`, `val_brier_mc`, `val_decision_score_mc`)
+    #[arg(long)]
+    val: Option<PathBuf>,
+    /// Optional held-out calibration JSONL for post-sit scalar `log_tau` temperature fitting
+    #[arg(long)]
+    val_cal: Option<PathBuf>,
+    /// Output `.safetensors` path (saved atomically with `0o600` permissions + companion `.sheet.json`)
+    #[arg(long)]
+    out: PathBuf,
+    /// Optional base `model.safetensors` to merge `choice_v2` (+ `lora_choice`) into without touching other tensors
+    #[arg(long)]
+    merge_into: Option<PathBuf>,
+    /// Output path for merged `model.safetensors` (requires `--merge-into`)
+    #[arg(long)]
+    merged_out: Option<PathBuf>,
+    /// Device: `vk`, `metal`, or `cpu`
+    #[arg(long, default_value = "vk")]
+    device: String,
+    /// Vulkan persistent VRAM budget in GiB (`--device vk` only)
+    #[arg(long, default_value_t = 8)]
+    persist_gib: u64,
+    /// Vulkan per-step VRAM budget in GiB (`--device vk` only)
+    #[arg(long, default_value_t = 6)]
+    step_gib: u64,
+    /// Choice head architecture: `span` (`choice_v2` MLP/bilinear) or `lm` (tied `lm_head` letter-logit `A..Z`)
+    #[arg(long, default_value = "span")]
+    head_mode: String,
+    /// Hidden width of the 2-layer `choice_v2` MLP
+    #[arg(long, default_value_t = 256)]
+    hidden_mlp: usize,
+    /// Bilinear query-key pointer width `d_qk` for single-pass `4*h` head (`0` disables bilinear -> `3*h`)
+    #[arg(long, default_value_t = 256)]
+    qk_dim: usize,
+    /// Disable `lora_choice` adapter training (train `choice_v2` MLP head only)
+    #[arg(long)]
+    no_lora: bool,
+    /// LoRA rank `r` for `lora_choice` (`alpha = 2 * r`, default 16 -> alpha 32)
+    #[arg(long, default_value_t = 16)]
+    lora_r: usize,
+    /// LoRA layer/module scope: `upper-attn`, `upper-mlp`, `full-kv`, `all-attn`, or `all-mlp`
+    #[arg(long, default_value = "upper-attn")]
+    lora_scope: String,
+    /// Disable joint all-options shared prefix (revert to isolated per-option framing)
+    #[arg(long)]
+    no_joint_options: bool,
+    /// Disable single-pass span-pointer mode (revert to multi-pass per-option `CHOOSE: {k}` forwards)
+    #[arg(long)]
+    no_single_pass: bool,
+    /// Training epochs
+    #[arg(long, default_value_t = 4)]
+    epochs: usize,
+    /// Learning rate for `choice_v2` MLP head
+    #[arg(long, default_value_t = 3e-4)]
+    lr: f64,
+    /// Learning rate for `lora_choice` adapter
+    #[arg(long, default_value_t = 1e-4)]
+    lr_lora: f64,
+    /// AdamW decoupled weight decay
+    #[arg(long, default_value_t = 0.01)]
+    wd: f64,
+    /// Brier calibration loss weight (`CE + w_brier * Brier_mc`)
+    #[arg(long, default_value_t = 1.0)]
+    w_brier: f64,
+    /// Linear warmup steps (1-based cosine schedule)
+    #[arg(long, default_value_t = 20)]
+    warmup_steps: usize,
+    /// Global L2 gradient-norm clip
+    #[arg(long, default_value_t = 1.0)]
+    max_grad_norm: f64,
+    /// Questions accumulated per optimizer step
+    #[arg(long, default_value_t = 8)]
+    accumulate: usize,
+    /// Co-locate minimal-edit `contrast_group` pairs inside the same `accumulate` optimizer step
+    #[arg(long)]
+    pair_batch: bool,
+    /// Maximum token length per option (longer rows skipped with count logged)
+    #[arg(long, default_value_t = 1024)]
+    max_seq: usize,
+    /// Activation checkpoint threshold in tokens for upper trunk blocks
+    #[arg(long, default_value_t = 256)]
+    ckpt_t: usize,
+    /// Deterministic RNG seed
+    #[arg(long, default_value_t = 42)]
+    seed: i64,
+    /// Checkpoint pick rule: `decision-score`, `acc`, or `last`
+    #[arg(long, default_value = "decision-score")]
+    pick: String,
+    /// Log progress every N training rows (0 disables)
+    #[arg(long, default_value_t = 100)]
+    progress_every: usize,
+    /// Optional explicit initial `log_tau` for `--head-mode lm` (overrides Step-0 calibration init)
+    #[arg(long, allow_hyphen_values = true)]
+    init_log_tau: Option<f64>,
+    /// Mid-epoch validation & atomic best-checkpoint interval in training rows (0 = end-of-epoch only)
+    #[arg(long, default_value_t = 0)]
+    eval_every: usize,
+}
+
+fn nano_choice_sit(a: NanoChoiceSitCli) -> u8 {
+    use incubator::nano::choice_body::{
+        encode_choice_rows_lm, encode_choice_rows_span, encode_choice_rows_with_mode,
+        merge_choice_v2_into_model_safetensors, read_choice_jsonl, save_choice_sat_atomic,
+        sit_choice, validate_choice_output_paths, ChoiceHeadMode, ChoicePick, ChoiceSitConfig,
+    };
+    use incubator::nano::infer::bundle::NanoBundle;
+    use incubator::nano::lora::LoraScope;
+    use incubator::small::sit::preflight_memory_guard;
+
+    let run = || -> anyhow::Result<()> {
+        if a.merge_into.is_some() != a.merged_out.is_some() {
+            anyhow::bail!("--merge-into and --merged-out must be supplied together");
+        }
+        validate_choice_output_paths(
+            &a.bundle,
+            &a.out,
+            a.merge_into.as_deref(),
+            a.merged_out.as_deref(),
+        )?;
+        let pick = ChoicePick::parse(&a.pick)?;
+        let head_mode = ChoiceHeadMode::parse(&a.head_mode)?;
+        let lora_scope = LoraScope::parse(&a.lora_scope)?;
+        let joint_options = !a.no_joint_options;
+        let single_pass = head_mode == ChoiceHeadMode::Lm || (joint_options && !a.no_single_pass);
+        let cfg = ChoiceSitConfig {
+            head_mode,
+            hidden_mlp: a.hidden_mlp,
+            qk_dim: a.qk_dim,
+            train_lora: !a.no_lora,
+            lora_r: a.lora_r,
+            lora_scope,
+            joint_options,
+            single_pass,
+            epochs: a.epochs,
+            lr_head: a.lr,
+            lr_lora: a.lr_lora,
+            wd: a.wd,
+            w_brier: a.w_brier,
+            warmup_steps: a.warmup_steps,
+            max_grad_norm: a.max_grad_norm,
+            accumulate: a.accumulate,
+            pair_batch: a.pair_batch,
+            max_seq: a.max_seq,
+            ckpt_t: a.ckpt_t,
+            seed: a.seed,
+            pick,
+            progress_every: a.progress_every,
+            init_log_tau: a.init_log_tau,
+            eval_every: a.eval_every,
+            ckpt_out: (a.eval_every > 0).then(|| a.out.clone()),
+            ckpt_merge_into: (a.eval_every > 0).then(|| a.merge_into.clone()).flatten(),
+            ckpt_merged_out: (a.eval_every > 0).then(|| a.merged_out.clone()).flatten(),
+        };
+        cfg.validate()?;
+
+        let is_vk = a.device == "vk";
+        if is_vk && (a.persist_gib == 0 || a.step_gib == 0) {
+            anyhow::bail!("--persist-gib and --step-gib must both be >= 1 for --device vk");
+        }
+        let pre = preflight_memory_guard("nano-choice-sit", a.persist_gib, a.step_gib, is_vk, 2.0)?;
+        eprintln!("nano-choice-sit preflight OK: {}", serde_json::to_string(&pre).unwrap());
+
+        let bundle = NanoBundle::open_with_options(&a.bundle, false)?;
+        let encode_rows = |raw: &[incubator::nano::choice_body::ChoiceRow]| {
+            if cfg.head_mode == ChoiceHeadMode::Lm {
+                encode_choice_rows_lm(&bundle, raw, a.max_seq)
+            } else if cfg.single_pass {
+                encode_choice_rows_span(&bundle, raw, a.max_seq)
+            } else {
+                encode_choice_rows_with_mode(&bundle, raw, a.max_seq, cfg.joint_options)
+            }
+        };
+        let (train_enc, skip_tr) = if cfg.epochs == 0 && !a.train.exists() {
+            (Vec::new(), 0)
+        } else {
+            let train_raw = read_choice_jsonl(&a.train)?;
+            let (e, s) = encode_rows(&train_raw)?;
+            if cfg.epochs > 0 && e.is_empty() {
+                anyhow::bail!(
+                    "--train {} yielded 0 usable rows after max_seq={} (skipped {s})",
+                    a.train.display(),
+                    a.max_seq
+                );
+            }
+            (e, s)
+        };
+        let (val_enc, skip_va) = match &a.val {
+            Some(p) => {
+                let raw = read_choice_jsonl(p)?;
+                let (e, s) = encode_rows(&raw)?;
+                if e.is_empty() {
+                    anyhow::bail!(
+                        "--val {} yielded 0 usable rows after max_seq={} (skipped {s})",
+                        p.display(),
+                        a.max_seq
+                    );
+                }
+                (e, s)
+            }
+            None => (Vec::new(), 0),
+        };
+        let (cal_enc, skip_cal) = match &a.val_cal {
+            Some(p) => {
+                let raw = read_choice_jsonl(p)?;
+                let (e, s) = encode_rows(&raw)?;
+                if e.is_empty() {
+                    anyhow::bail!(
+                        "--val-cal {} yielded 0 usable rows after max_seq={} (skipped {s})",
+                        p.display(),
+                        a.max_seq
+                    );
+                }
+                (Some(e), s)
+            }
+            None => (None, 0),
+        };
+        eprintln!(
+            "nano-choice-sit: mode {} · train {} (skipped {skip_tr}) · val {} (skipped {skip_va}) · val_cal {} (skipped {skip_cal}) · device {}",
+            if cfg.head_mode == ChoiceHeadMode::Lm {
+                "choice-lm"
+            } else if cfg.single_pass {
+                "single-pass-span"
+            } else if cfg.joint_options {
+                "joint-multipass"
+            } else {
+                "isolated"
+            },
+            train_enc.len(),
+            val_enc.len(),
+            cal_enc.as_ref().map_or(0, Vec::len),
+            a.device
+        );
+
+        let mut log = |s: &str| eprintln!("{s}");
+        let sat = match a.device.as_str() {
+            "cpu" => sit_choice(
+                incubator::cpu::CpuDevice::<f32>::new(),
+                &bundle,
+                &train_enc,
+                &val_enc,
+                cal_enc.as_deref(),
+                &cfg,
+                &mut log,
+            )?,
+            "vk" => {
+                let persist_bytes = a
+                    .persist_gib
+                    .checked_shl(30)
+                    .ok_or_else(|| anyhow::anyhow!("--persist-gib {} overflows u64 bytes", a.persist_gib))?;
+                let step_bytes = a
+                    .step_gib
+                    .checked_shl(30)
+                    .ok_or_else(|| anyhow::anyhow!("--step-gib {} overflows u64 bytes", a.step_gib))?;
+                let dev = vk::devtape::VkDevice::open_with(
+                    persist_bytes,
+                    step_bytes,
+                    vk::devtape::DeviceLifts::ALL_ON,
+                )
+                .map_err(|e| anyhow::anyhow!("vk: {e}"))?;
+                sit_choice(dev, &bundle, &train_enc, &val_enc, cal_enc.as_deref(), &cfg, &mut log)?
+            }
+            #[cfg(target_os = "macos")]
+            "metal" => {
+                let dev = incubator::metal::MetalDevice::new()
+                    .map_err(|e| anyhow::anyhow!("metal: {e}"))?;
+                sit_choice(dev, &bundle, &train_enc, &val_enc, cal_enc.as_deref(), &cfg, &mut log)?
+            }
+            d => anyhow::bail!("device {d:?}: expected vk, metal (macOS), or cpu"),
+        };
+
+        let sheet_path = save_choice_sat_atomic(&a.out, &sat)?;
+        eprintln!(
+            "nano-choice-sit: wrote {} ({} tensors) and {}",
+            a.out.display(),
+            sat.entries.len(),
+            sheet_path.display()
+        );
+        if let (Some(base_m), Some(out_m)) = (&a.merge_into, &a.merged_out) {
+            let n = merge_choice_v2_into_model_safetensors(base_m, &sat, out_m)?;
+            eprintln!("nano-choice-sit: merged {n} tensors into {}", out_m.display());
+        }
+        println!("{}", serde_json::to_string_pretty(&sat.sheet).unwrap());
+        Ok(())
+    };
+
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("nano-choice-sit: FAILED: {e:#}");
+            1
+        }
+    }
+}
+
+#[derive(Args)]
 struct ContractCheckCli {
     /// Path to `sit.lock` JSON file
     #[arg(long)]
@@ -4014,7 +4393,9 @@ fn main() -> ExitCode {
         Verb::Probe { margin_gib, dry_run, local_shape } => probe_cmd(margin_gib, dry_run, local_shape),
         Verb::NanoSit(a) => nano_sit(a),
         Verb::NanoLoopSit(a) => nano_loop_sit(a),
+        Verb::NanoChoiceSit(a) => nano_choice_sit(a),
         Verb::ServeNano(a) => serve_nano(a),
+        Verb::FoldNanoLora(a) => fold_nano_lora(a),
         Verb::ServeSmall(a) => serve_small(a),
         Verb::NanoAttrSit(a) => nano_attr_sit(a),
         Verb::NanoFeats(a) => nano_feats(a),

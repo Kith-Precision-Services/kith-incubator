@@ -6,7 +6,8 @@
 // An expert no row reaches writes 0. Every element of dW is written once a dispatch: no atomics.
 //   tw = 1: W_e stored [N, K] (its layout): out[(e N + n) K + k];  tw = 0: W_e stored [K, N]: out[(e K + k) N + n]
 // Bindings: 0 x [R, K] · 1 words (u32): perm[R] · off[E + 1] (tiles after them unread) · 2 g [R, N] · 3 out (dW, W's layout).
-// Push: mode n a b c d e f (u32) · s t (f32): n = R, a = K, b = N, c = tw, e = E. groups [ceil(K / 64), ceil(N / 64), E].
+// Push: mode n a b c d e f (u32) · s t (f32): n = R, a = K, b = N, c = tw, e = E, f = e_off.
+// groups [ceil(K / 64), ceil(N / 64), e_cnt] where e_off + e_cnt <= E.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(push_constant) uniform P { uint mode; uint n; uint a; uint b; uint c; uint d; uint e; uint f; float s; float t; } p;
 layout(binding = 0) readonly buffer X { float x[]; };
@@ -21,7 +22,8 @@ void main() {
     const uint R = p.n, K = p.a, N = p.b;
     const bool tw = p.c == 1u;
     const uint tx = gl_LocalInvocationID.x, ty = gl_LocalInvocationID.y, lid = ty * 16u + tx;
-    const uint e = gl_WorkGroupID.z, k0 = gl_WorkGroupID.x * 64u, n0 = gl_WorkGroupID.y * 64u;
+    const uint e = p.f + gl_WorkGroupID.z, k0 = gl_WorkGroupID.x * 64u, n0 = gl_WorkGroupID.y * 64u;
+    if (e >= p.e) return;
     const uint q0 = wd[R + e], q1 = wd[R + e + 1u];
     float acc[4][4];
     for (uint i = 0u; i < 4u; ++i) for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;

@@ -5,7 +5,8 @@
 //! and Apple Silicon Macs with zero changes to `crate::vk` and zero extra Cargo dependencies.
 //! Buffers use `MTLResourceStorageModeShared` (zero-copy unified memory).
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 
@@ -39,22 +40,6 @@ extern "C" {
     fn mtl_buf_alloc(ctx: *mut MtlCtx, bytes: usize) -> *mut MtlBuf;
     fn mtl_buf_ptr(buf: *mut MtlBuf) -> *mut c_void;
     fn mtl_buf_free(buf: *mut MtlBuf);
-    fn mtl_dispatch_one(
-        ctx: *mut MtlCtx,
-        fn_name: *const c_char,
-        bufs: *const *mut MtlBuf,
-        nbufs: u32,
-        push_data: *const c_void,
-        push_bytes: u32,
-        gx: u32,
-        gy: u32,
-        gz: u32,
-        tx: u32,
-        ty: u32,
-        tz: u32,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> i32;
     fn mtl_batch_begin(ctx: *mut MtlCtx) -> *mut MtlBatch;
     fn mtl_batch_dispatch(
         ctx: *mut MtlCtx,
@@ -74,6 +59,24 @@ extern "C" {
         err_cap: usize,
     ) -> i32;
     fn mtl_batch_commit_wait(batch: *mut MtlBatch, err_buf: *mut c_char, err_cap: usize) -> i32;
+    fn mtl_batch_abort(batch: *mut MtlBatch);
+}
+
+const MAX_BATCH_DISPATCHES: u32 = 1024;
+const MAX_RETAINED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_POOL_BUF_BYTES: usize = 64 * 1024 * 1024;
+const MAX_POOL_TOTAL_BYTES: usize = 512 * 1024 * 1024;
+
+/// Round a reusable step buffer size up to a quarter-power-of-two size class so variable-length
+/// sequences reuse the same pooled `MTLBuffer` allocations without OS kernel VM churn.
+fn pool_size_class(bytes: usize) -> usize {
+    let b = bytes.max(256);
+    if b <= 4096 {
+        return (b + 255) & !255;
+    }
+    let pow2 = 1usize << (usize::BITS - 1 - (b - 1).leading_zeros());
+    let step = (pow2 >> 2).max(256);
+    ((b + step - 1) / step) * step
 }
 
 fn err(m: impl Into<String>) -> CoreError {
@@ -83,7 +86,68 @@ fn err(m: impl Into<String>) -> CoreError {
 struct OwnedBuf {
     raw: *mut MtlBuf,
     bytes: usize,
+    alloc_bytes: usize,
     dtype: DType,
+    reusable: bool,
+}
+
+struct BatchState {
+    active: *mut MtlBatch,
+    dispatches: u32,
+    retained: Vec<OwnedBuf>,
+    retained_bytes: usize,
+}
+
+impl BatchState {
+    fn new() -> Self {
+        Self { active: std::ptr::null_mut(), dispatches: 0, retained: Vec::new(), retained_bytes: 0 }
+    }
+}
+
+struct StepPool {
+    by_size: BTreeMap<usize, Vec<OwnedBuf>>,
+    total_bytes: usize,
+}
+
+impl StepPool {
+    fn new() -> Self {
+        Self { by_size: BTreeMap::new(), total_bytes: 0 }
+    }
+
+    fn take(&mut self, bytes: usize, dtype: DType, zero_init: bool) -> Option<OwnedBuf> {
+        let need = bytes.max(16);
+        let max_fit = need.saturating_mul(2).max(4096);
+        let key = *self.by_size.range(need..=max_fit).next()?.0;
+        let list = self.by_size.get_mut(&key)?;
+        let mut buf = list.pop()?;
+        if list.is_empty() {
+            self.by_size.remove(&key);
+        }
+        self.total_bytes = self.total_bytes.saturating_sub(buf.alloc_bytes);
+        buf.bytes = bytes;
+        buf.dtype = dtype;
+        buf.reusable = true;
+        if zero_init && bytes > 0 {
+            buf.as_u8_mut().fill(0);
+        }
+        Some(buf)
+    }
+
+    fn put(&mut self, buf: OwnedBuf) {
+        if !buf.reusable
+            || buf.alloc_bytes > MAX_POOL_BUF_BYTES
+            || self.total_bytes.saturating_add(buf.alloc_bytes) > MAX_POOL_TOTAL_BYTES
+        {
+            return;
+        }
+        self.total_bytes += buf.alloc_bytes;
+        self.by_size.entry(buf.alloc_bytes).or_default().push(buf);
+    }
+
+    fn clear(&mut self) {
+        self.by_size.clear();
+        self.total_bytes = 0;
+    }
 }
 
 impl OwnedBuf {
@@ -249,6 +313,8 @@ pub struct MetalDevice {
     ctx: *mut MtlCtx,
     arena: Arena,
     bufs: HashMap<BufId, OwnedBuf>,
+    batch: RefCell<BatchState>,
+    step_pool: RefCell<StepPool>,
     dummy: *mut MtlBuf,
     iq2xxs_grid: *mut MtlBuf,
     iq2s_grid: *mut MtlBuf,
@@ -260,6 +326,8 @@ pub struct MetalDevice {
 
 impl Drop for MetalDevice {
     fn drop(&mut self) {
+        self.abort_batch();
+        self.step_pool.borrow_mut().clear();
         self.bufs.clear();
         for p in [&mut self.iq2xs_signs, &mut self.iq2s_grid, &mut self.iq2xxs_grid, &mut self.dummy] {
             if !p.is_null() {
@@ -313,6 +381,8 @@ impl MetalDevice {
             ctx,
             arena: Arena::new(),
             bufs: HashMap::new(),
+            batch: RefCell::new(BatchState::new()),
+            step_pool: RefCell::new(StepPool::new()),
             dummy,
             iq2xxs_grid,
             iq2s_grid,
@@ -327,12 +397,46 @@ impl MetalDevice {
         self.bufs.get(&t.id).map(|b| b.raw).ok_or_else(|| err(format!("no metal buffer {}", t.id)))
     }
 
-    fn alloc_raw(&self, bytes: usize) -> Result<OwnedBuf> {
-        let raw = unsafe { mtl_buf_alloc(self.ctx, bytes) };
-        if raw.is_null() {
-            return Err(err(format!("metal alloc failed for {bytes} bytes")));
+    fn alloc_owned(&self, bytes: usize, dtype: DType, reusable: bool, zero_init: bool) -> Result<OwnedBuf> {
+        if reusable {
+            if let Some(buf) = self.step_pool.borrow_mut().take(bytes, dtype, zero_init) {
+                return Ok(buf);
+            }
         }
-        Ok(OwnedBuf { raw, bytes, dtype: DType::U8 })
+        let alloc_bytes = if reusable {
+            let bucket = pool_size_class(bytes);
+            if bucket <= MAX_POOL_BUF_BYTES { bucket } else { bytes.max(16) }
+        } else {
+            bytes.max(16)
+        };
+        let raw = unsafe { mtl_buf_alloc(self.ctx, alloc_bytes) };
+        if raw.is_null() {
+            return Err(err(format!("metal alloc failed for {alloc_bytes} bytes")));
+        }
+        Ok(OwnedBuf {
+            raw,
+            bytes,
+            alloc_bytes,
+            dtype,
+            reusable: reusable && alloc_bytes <= MAX_POOL_BUF_BYTES,
+        })
+    }
+
+    fn alloc_raw(&self, bytes: usize) -> Result<OwnedBuf> {
+        self.alloc_owned(bytes, DType::U8, bytes <= MAX_POOL_BUF_BYTES, false)
+    }
+
+    fn retain_temp(&self, buf: OwnedBuf) -> *mut MtlBuf {
+        let raw = buf.raw;
+        let mut b = self.batch.borrow_mut();
+        b.retained_bytes = b.retained_bytes.saturating_add(buf.alloc_bytes);
+        b.retained.push(buf);
+        raw
+    }
+
+    fn alloc_scratch(&self, bytes: usize) -> Result<*mut MtlBuf> {
+        let buf = self.alloc_raw(bytes)?;
+        Ok(self.retain_temp(buf))
     }
 
     fn upload_u32(&self, vals: &[u32]) -> Result<OwnedBuf> {
@@ -344,19 +448,76 @@ impl MetalDevice {
         Ok(b)
     }
 
-    fn upload_i64(&self, vals: &[i64]) -> Result<OwnedBuf> {
+    fn upload_u32_retained(&self, vals: &[u32]) -> Result<*mut MtlBuf> {
+        let b = self.upload_u32(vals)?;
+        Ok(self.retain_temp(b))
+    }
+
+    fn upload_i64_retained(&self, vals: &[i64]) -> Result<*mut MtlBuf> {
         let mut b = self.alloc_raw(vals.len() * 8)?;
         let dst = b.as_u8_mut();
         for (i, &v) in vals.iter().enumerate() {
             dst[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
         }
-        Ok(b)
+        Ok(self.retain_temp(b))
     }
 
     fn upload_f32_temp(&self, vals: &[f32]) -> Result<OwnedBuf> {
         let mut b = self.alloc_raw(vals.len() * 4)?;
         b.as_f32_mut().copy_from_slice(vals);
         Ok(b)
+    }
+
+    fn upload_f32_retained(&self, vals: &[f32]) -> Result<*mut MtlBuf> {
+        let b = self.upload_f32_temp(vals)?;
+        Ok(self.retain_temp(b))
+    }
+
+    fn recycle_retained(&self, retained: Vec<OwnedBuf>) {
+        let mut pool = self.step_pool.borrow_mut();
+        for buf in retained {
+            pool.put(buf);
+        }
+    }
+
+    fn abort_batch(&self) {
+        let (active, retained) = {
+            let mut b = self.batch.borrow_mut();
+            let active = b.active;
+            b.active = std::ptr::null_mut();
+            b.dispatches = 0;
+            b.retained_bytes = 0;
+            let retained = std::mem::take(&mut b.retained);
+            (active, retained)
+        };
+        if !active.is_null() {
+            unsafe { mtl_batch_abort(active) };
+        }
+        self.recycle_retained(retained);
+    }
+
+    /// Commit and wait for any lazily batched Metal compute commands, recycling retained step buffers.
+    pub fn flush_batch(&self) -> Result<()> {
+        let (active, retained) = {
+            let mut b = self.batch.borrow_mut();
+            let active = b.active;
+            b.active = std::ptr::null_mut();
+            b.dispatches = 0;
+            b.retained_bytes = 0;
+            let retained = std::mem::take(&mut b.retained);
+            (active, retained)
+        };
+        let mut rc = 0i32;
+        let mut err_buf = [0u8; 1024];
+        if !active.is_null() {
+            rc = unsafe { mtl_batch_commit_wait(active, err_buf.as_mut_ptr() as *mut c_char, err_buf.len()) };
+        }
+        self.recycle_retained(retained);
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char) }.to_string_lossy().into_owned();
+            return Err(err(format!("Metal batch commit failed ({rc}): {msg}")));
+        }
+        Ok(())
     }
 
     fn dispatch<P: Copy>(
@@ -367,29 +528,53 @@ impl MetalDevice {
         grid: (u32, u32, u32),
         tg: (u32, u32, u32),
     ) -> Result<()> {
+        if grid.0 == 0 || grid.1 == 0 || grid.2 == 0 {
+            return Ok(());
+        }
         let cname = CString::new(fn_name).map_err(|e| err(format!("fn name: {e}")))?;
-        let mut err_buf = vec![0u8; 1024];
-        let rc = unsafe {
-            mtl_dispatch_one(
-                self.ctx,
-                cname.as_ptr(),
-                bufs.as_ptr(),
-                bufs.len() as u32,
-                push as *const P as *const c_void,
-                std::mem::size_of::<P>() as u32,
-                grid.0,
-                grid.1,
-                grid.2,
-                tg.0,
-                tg.1,
-                tg.2,
-                err_buf.as_mut_ptr() as *mut c_char,
-                err_buf.len(),
-            )
+        let mut err_buf = [0u8; 1024];
+        let need_flush = {
+            let mut b = self.batch.borrow_mut();
+            if b.active.is_null() {
+                let batch = unsafe { mtl_batch_begin(self.ctx) };
+                if batch.is_null() {
+                    drop(b);
+                    self.abort_batch();
+                    return Err(err(format!("metal batch begin failed for {fn_name}")));
+                }
+                b.active = batch;
+                b.dispatches = 0;
+            }
+            let rc = unsafe {
+                mtl_batch_dispatch(
+                    self.ctx,
+                    b.active,
+                    cname.as_ptr(),
+                    bufs.as_ptr(),
+                    bufs.len() as u32,
+                    push as *const P as *const c_void,
+                    std::mem::size_of::<P>() as u32,
+                    grid.0,
+                    grid.1,
+                    grid.2,
+                    tg.0,
+                    tg.1,
+                    tg.2,
+                    err_buf.as_mut_ptr() as *mut c_char,
+                    err_buf.len(),
+                )
+            };
+            if rc != 0 {
+                let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char) }.to_string_lossy().into_owned();
+                drop(b);
+                self.abort_batch();
+                return Err(err(format!("metal dispatch {fn_name} failed ({rc}): {msg}")));
+            }
+            b.dispatches += 1;
+            b.dispatches >= MAX_BATCH_DISPATCHES || b.retained_bytes >= MAX_RETAINED_BYTES
         };
-        if rc != 0 {
-            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char) }.to_string_lossy().into_owned();
-            return Err(err(format!("metal dispatch {fn_name} failed ({rc}): {msg}")));
+        if need_flush {
+            self.flush_batch()?;
         }
         Ok(())
     }
@@ -455,6 +640,7 @@ impl MetalDevice {
         if max_m == 0 {
             return Ok(());
         }
+        self.flush_batch()?;
         let (in_cols, out_cols) = if is_dx { (n, k) } else { (k, n) };
         let w_scratch = self.alloc_raw(n * k * 4)?;
         let x_scratch = self.alloc_raw(max_m * in_cols * 4)?;
@@ -547,10 +733,14 @@ impl MetalDevice {
             }
         }
 
+        if run_res.is_err() {
+            unsafe { mtl_batch_abort(batch) };
+            drop(keep_ids);
+            return run_res;
+        }
         let mut err_buf = [0u8; 512];
         let rc = unsafe { mtl_batch_commit_wait(batch, err_buf.as_mut_ptr() as *mut c_char, err_buf.len()) };
         drop(keep_ids);
-        run_res?;
         if rc != 0 {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr() as *const c_char) }.to_string_lossy().into_owned();
             return Err(err(format!("Metal batch commit failed ({rc}): {msg}")));
@@ -572,7 +762,10 @@ impl MetalDevice {
             accum: u32::from(accum),
             pad: 0,
         };
-        if m >= 32 && n >= 32 && k >= 32 {
+        if m == 1 && batch == 1 && !ta && tb && k >= 64 && n >= 256 {
+            let gx = (n as u32).div_ceil(4);
+            self.dispatch("matvec_tb_f32", &[a, b, c], &p, (gx, 1, 1), (128, 1, 1))
+        } else if m >= 1 && n >= 32 && k >= 32 {
             let gx = (n as u32).div_ceil(32);
             let gy = (m as u32).div_ceil(32);
             self.dispatch("matmul_simd_f32", &[a, b, c], &p, (gx, gy, batch as u32), (128, 1, 1))
@@ -580,6 +773,34 @@ impl MetalDevice {
             let gx = (n as u32).div_ceil(16);
             let gy = (m as u32).div_ceil(16);
             self.dispatch("matmul_f32", &[a, b, c], &p, (gx, gy, batch as u32), (16, 16, 1))
+        }
+    }
+
+    fn run_mm_f16_tb(&self, a: *mut MtlBuf, b: *mut MtlBuf, c: *mut MtlBuf, m: usize, n: usize, k: usize) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let p = MmParams {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            b: 1,
+            ta: 0,
+            tb: 1,
+            accum: 0,
+            pad: 0,
+        };
+        if m == 1 && k >= 64 && n >= 64 {
+            let gx = (n as u32).div_ceil(4);
+            self.dispatch("matvec_f32_f16_tb", &[a, b, c], &p, (gx, 1, 1), (128, 1, 1))
+        } else if n >= 32 && k >= 32 {
+            let gx = (n as u32).div_ceil(32);
+            let gy = (m as u32).div_ceil(32);
+            self.dispatch("matmul_simd_f32_f16_tb", &[a, b, c], &p, (gx, gy, 1), (128, 1, 1))
+        } else {
+            let gx = (n as u32).div_ceil(16);
+            let gy = (m as u32).div_ceil(16);
+            self.dispatch("matmul_f32_f16_tb", &[a, b, c], &p, (gx, gy, 1), (16, 16, 1))
         }
     }
 
@@ -626,6 +847,7 @@ impl MetalDevice {
 
     /// Direct f32 upload (avoids f64 intermediate conversion for large weights).
     pub fn upload_f32(&mut self, t: &Tensor, data: &[f32]) -> Result<()> {
+        self.flush_batch()?;
         let buf = self.bufs.get_mut(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
         if buf.dtype != DType::F32 {
             return Err(err(format!("upload_f32 requires F32 buffer, got {:?}", buf.dtype)));
@@ -640,6 +862,7 @@ impl MetalDevice {
 
     /// Direct f32 download (zero-copy read from shared unified memory).
     pub fn download_f32(&self, t: &Tensor) -> Result<Vec<f32>> {
+        self.flush_batch()?;
         let buf = self.bufs.get(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
         if buf.dtype != DType::F32 {
             return Err(err(format!("download_f32 requires F32 buffer, got {:?}", buf.dtype)));
@@ -656,17 +879,17 @@ impl MetalDevice {
         t: usize,
         dim: usize,
         scale: f64,
-    ) -> Result<(OwnedBuf, OwnedBuf)> {
+    ) -> Result<(*mut MtlBuf, *mut MtlBuf)> {
         let d = self.dummy;
         let n = (h * t * t) as u32;
-        let raw_s = self.alloc_raw(h * t * t * 4)?;
-        self.run_mm(q_raw, k_raw, raw_s.raw, t, t, dim, h, false, true, false)?;
-        let scaled = self.alloc_raw(h * t * t * 4)?;
-        self.run_elt(raw_s.raw, d, d, scaled.raw, EltParams { mode: 3, n, s: scale as f32, ..Default::default() })?;
-        let scores = self.alloc_raw(h * t * t * 4)?;
-        self.run_elt(scaled.raw, d, d, scores.raw, EltParams { mode: 14, n, a: t as u32, b: t as u32, c: 0, d: 0, u: 0.0, ..Default::default() })?;
-        let probs = self.alloc_raw(h * t * t * 4)?;
-        self.run_rows(scores.raw, d, d, probs.raw, RowParams { mode: 2, rows: (h * t) as u32, cols: t as u32, extra: 1, extra2: 0, ..Default::default() })?;
+        let raw_s = self.alloc_scratch(h * t * t * 4)?;
+        self.run_mm(q_raw, k_raw, raw_s, t, t, dim, h, false, true, false)?;
+        let scaled = self.alloc_scratch(h * t * t * 4)?;
+        self.run_elt(raw_s, d, d, scaled, EltParams { mode: 3, n, s: scale as f32, ..Default::default() })?;
+        let scores = self.alloc_scratch(h * t * t * 4)?;
+        self.run_elt(scaled, d, d, scores, EltParams { mode: 14, n, a: t as u32, b: t as u32, c: 0, d: 0, u: 0.0, ..Default::default() })?;
+        let probs = self.alloc_scratch(h * t * t * 4)?;
+        self.run_rows(scores, d, d, probs, RowParams { mode: 2, rows: (h * t) as u32, cols: t as u32, extra: 1, extra2: 0, ..Default::default() })?;
         Ok((scores, probs))
     }
 
@@ -702,28 +925,37 @@ impl MetalDevice {
         while offset < t_len {
             let c = (t_len - offset).min(cmax);
             let hc_buf = self.upload_f32_temp(&h_all[offset * d_dim..(offset + c) * d_dim])?;
-            self.run_mm(hc_buf.raw, w_raw, z_buf.raw, c, v, d_dim, 1, false, true, false)?;
-            if let Some((s_start, s_len, sp_raw, ref z_spec_buf)) = spec_ctx {
-                self.run_mm(hc_buf.raw, sp_raw, z_spec_buf.raw, c, s_len, d_dim, 1, false, true, false)?;
-                let zs = z_spec_buf.as_f32_slice();
-                let zb = z_buf.as_f32_mut();
-                for r in 0..c {
-                    let dst = &mut zb[r * v + s_start..r * v + s_start + s_len];
-                    let src = &zs[r * s_len..(r + 1) * s_len];
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d += s;
+            let tgt_buf = self.upload_u32(&targets[offset..offset + c])?;
+            let chunk_res = (|| -> Result<()> {
+                self.run_mm(hc_buf.raw, w_raw, z_buf.raw, c, v, d_dim, 1, false, true, false)?;
+                if let Some((s_start, s_len, sp_raw, ref z_spec_buf)) = spec_ctx {
+                    self.run_mm(hc_buf.raw, sp_raw, z_spec_buf.raw, c, s_len, d_dim, 1, false, true, false)?;
+                    self.flush_batch()?;
+                    let zs = z_spec_buf.as_f32_slice();
+                    let zb = z_buf.as_f32_mut();
+                    for r in 0..c {
+                        let dst = &mut zb[r * v + s_start..r * v + s_start + s_len];
+                        let src = &zs[r * s_len..(r + 1) * s_len];
+                        for (d, &s) in dst.iter_mut().zip(src) {
+                            *d += s;
+                        }
                     }
                 }
+                let hp = HeadChunkParams {
+                    c: c as u32,
+                    v: v as u32,
+                    has_cap: u32::from(cap.is_some()),
+                    cap: cap.unwrap_or(0.0) as f32,
+                };
+                self.dispatch("lean_head_lp_f32", &[z_buf.raw, tgt_buf.raw, lp_buf.raw], &hp, (c as u32, 1, 1), (256, 1, 1))?;
+                self.flush_batch()?;
+                lp_all[offset..offset + c].copy_from_slice(&lp_buf.as_f32_slice()[..c]);
+                Ok(())
+            })();
+            if let Err(e) = chunk_res {
+                self.abort_batch();
+                return Err(e);
             }
-            let tgt_buf = self.upload_u32(&targets[offset..offset + c])?;
-            let hp = HeadChunkParams {
-                c: c as u32,
-                v: v as u32,
-                has_cap: u32::from(cap.is_some()),
-                cap: cap.unwrap_or(0.0) as f32,
-            };
-            self.dispatch("lean_head_lp_f32", &[z_buf.raw, tgt_buf.raw, lp_buf.raw], &hp, (c as u32, 1, 1), (256, 1, 1))?;
-            lp_all[offset..offset + c].copy_from_slice(&lp_buf.as_f32_slice()[..c]);
             offset += c;
         }
         self.upload_f32(out, &lp_all)
@@ -767,51 +999,62 @@ impl MetalDevice {
         while offset < t_len {
             let c = (t_len - offset).min(cmax);
             let hc_buf = self.upload_f32_temp(&h_all[offset * d_dim..(offset + c) * d_dim])?;
-            self.run_mm(hc_buf.raw, w_raw, z_buf.raw, c, v, d_dim, 1, false, true, false)?;
-            if let Some((s_start, s_len, sp_raw, ref z_spec_buf, _)) = spec_ctx {
-                self.run_mm(hc_buf.raw, sp_raw, z_spec_buf.raw, c, s_len, d_dim, 1, false, true, false)?;
-                let zs = z_spec_buf.as_f32_slice();
-                let zb = z_buf.as_f32_mut();
-                for r in 0..c {
-                    let dst = &mut zb[r * v + s_start..r * v + s_start + s_len];
-                    let src = &zs[r * s_len..(r + 1) * s_len];
-                    for (d, &s) in dst.iter_mut().zip(src) {
-                        *d += s;
-                    }
-                }
-            }
             let tgt_buf = self.upload_u32(&targets[offset..offset + c])?;
             let gc_buf = self.upload_f32_temp(&g_all[offset..offset + c])?;
-            let hp = HeadChunkParams {
-                c: c as u32,
-                v: v as u32,
-                has_cap: u32::from(cap.is_some()),
-                cap: cap.unwrap_or(0.0) as f32,
-            };
-            self.dispatch("lean_head_dz_f32", &[z_buf.raw, tgt_buf.raw, gc_buf.raw, dz_buf.raw], &hp, (c as u32, 1, 1), (256, 1, 1))?;
-            if let Some((s_start, s_len, _, _, ref mut dz_spec_buf)) = spec_ctx {
-                let dz_src = dz_buf.as_f32_slice();
-                let dz_dst = dz_spec_buf.as_f32_mut();
-                for r in 0..c {
-                    dz_dst[r * s_len..(r + 1) * s_len]
-                        .copy_from_slice(&dz_src[r * v + s_start..r * v + s_start + s_len]);
+            let chunk_res = (|| -> Result<()> {
+                self.run_mm(hc_buf.raw, w_raw, z_buf.raw, c, v, d_dim, 1, false, true, false)?;
+                if let Some((s_start, s_len, sp_raw, ref z_spec_buf, _)) = spec_ctx {
+                    self.run_mm(hc_buf.raw, sp_raw, z_spec_buf.raw, c, s_len, d_dim, 1, false, true, false)?;
+                    self.flush_batch()?;
+                    let zs = z_spec_buf.as_f32_slice();
+                    let zb = z_buf.as_f32_mut();
+                    for r in 0..c {
+                        let dst = &mut zb[r * v + s_start..r * v + s_start + s_len];
+                        let src = &zs[r * s_len..(r + 1) * s_len];
+                        for (d, &s) in dst.iter_mut().zip(src) {
+                            *d += s;
+                        }
+                    }
                 }
-            }
-            if let Some(ref mut dh_vec) = dh_all {
-                self.run_mm(dz_buf.raw, w_raw, dh_chunk.raw, c, d_dim, v, 1, false, false, false)?;
-                if let Some((_, s_len, sp_raw, _, ref dz_spec_buf)) = spec_ctx {
-                    self.run_mm(dz_spec_buf.raw, sp_raw, dh_chunk.raw, c, d_dim, s_len, 1, false, false, true)?;
+                let hp = HeadChunkParams {
+                    c: c as u32,
+                    v: v as u32,
+                    has_cap: u32::from(cap.is_some()),
+                    cap: cap.unwrap_or(0.0) as f32,
+                };
+                self.dispatch("lean_head_dz_f32", &[z_buf.raw, tgt_buf.raw, gc_buf.raw, dz_buf.raw], &hp, (c as u32, 1, 1), (256, 1, 1))?;
+                if let Some((s_start, s_len, _, _, ref mut dz_spec_buf)) = spec_ctx {
+                    self.flush_batch()?;
+                    let dz_src = dz_buf.as_f32_slice();
+                    let dz_dst = dz_spec_buf.as_f32_mut();
+                    for r in 0..c {
+                        dz_dst[r * s_len..(r + 1) * s_len]
+                            .copy_from_slice(&dz_src[r * v + s_start..r * v + s_start + s_len]);
+                    }
                 }
-                let got = &dh_chunk.as_f32_slice()[..c * d_dim];
-                for (dst, &val) in dh_vec[offset * d_dim..(offset + c) * d_dim].iter_mut().zip(got) {
-                    *dst += val;
+                if let Some(ref mut dh_vec) = dh_all {
+                    self.run_mm(dz_buf.raw, w_raw, dh_chunk.raw, c, d_dim, v, 1, false, false, false)?;
+                    if let Some((_, s_len, sp_raw, _, ref dz_spec_buf)) = spec_ctx {
+                        self.run_mm(dz_spec_buf.raw, sp_raw, dh_chunk.raw, c, d_dim, s_len, 1, false, false, true)?;
+                    }
+                    self.flush_batch()?;
+                    let got = &dh_chunk.as_f32_slice()[..c * d_dim];
+                    for (dst, &val) in dh_vec[offset * d_dim..(offset + c) * d_dim].iter_mut().zip(got) {
+                        *dst += val;
+                    }
                 }
-            }
-            if let Some(gw_t) = gw {
-                self.run_mm(dz_buf.raw, hc_buf.raw, self.raw(gw_t)?, v, d_dim, c, 1, true, false, true)?;
-            }
-            if let (Some(gsp_t), Some((_, s_len, _, _, ref dz_spec_buf))) = (gspec, spec_ctx.as_ref()) {
-                self.run_mm(dz_spec_buf.raw, hc_buf.raw, self.raw(gsp_t)?, *s_len, d_dim, c, 1, true, false, true)?;
+                if let Some(gw_t) = gw {
+                    self.run_mm(dz_buf.raw, hc_buf.raw, self.raw(gw_t)?, v, d_dim, c, 1, true, false, true)?;
+                }
+                if let (Some(gsp_t), Some((_, s_len, _, _, ref dz_spec_buf))) = (gspec, spec_ctx.as_ref()) {
+                    self.run_mm(dz_spec_buf.raw, hc_buf.raw, self.raw(gsp_t)?, *s_len, d_dim, c, 1, true, false, true)?;
+                }
+                self.flush_batch()?;
+                Ok(())
+            })();
+            if let Err(e) = chunk_res {
+                self.abort_batch();
+                return Err(e);
             }
             offset += c;
         }
@@ -820,94 +1063,28 @@ impl MetalDevice {
         }
         Ok(())
     }
-}
 
-impl Device for MetalDevice {
-    fn arena(&self) -> &Arena {
-        &self.arena
-    }
-
-    fn arena_mut(&mut self) -> &mut Arena {
-        &mut self.arena
-    }
-
-    fn alloc(&mut self, name: &str, shape: &[usize], dtype: DType, life: Life) -> Result<Tensor> {
-        if dtype != DType::F32 && dtype != DType::U8 {
-            return Err(err(format!("metal alloc: unsupported dtype {dtype:?} (F32 and U8 supported)")));
-        }
-        let n = numel(shape);
-        let bytes = n * dtype.size();
-        let id = self.arena.alloc(name, bytes, life)?;
-        let raw = unsafe { mtl_buf_alloc(self.ctx, bytes) };
-        if raw.is_null() {
-            let _ = self.arena.free(id);
-            return Err(err(format!("metal buffer alloc failed for {name} ({bytes} B)")));
-        }
-        self.bufs.insert(id, OwnedBuf { raw, bytes, dtype });
-        Ok(Tensor { id, shape: shape.to_vec(), dtype })
-    }
-
-    fn free(&mut self, id: BufId) -> Result<()> {
-        self.arena.free(id)?;
-        self.bufs.remove(&id);
-        Ok(())
-    }
-
-    fn upload(&mut self, t: &Tensor, data: &[f64]) -> Result<()> {
-        let buf = self.bufs.get_mut(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
-        if buf.dtype != DType::F32 {
-            return Err(err(format!("upload requires F32 buffer, got {:?}", buf.dtype)));
-        }
-        let dst = buf.as_f32_mut();
-        if data.len() != dst.len() {
-            return Err(err(format!("upload of {} values into {}", data.len(), dst.len())));
-        }
-        for (d, &v) in dst.iter_mut().zip(data) {
-            *d = v as f32;
-        }
-        Ok(())
-    }
-
-    fn upload_f32(&mut self, t: &Tensor, data: &[f32]) -> Result<()> {
-        let buf = self.bufs.get_mut(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
-        if buf.dtype != DType::F32 {
-            return Err(err(format!("upload_f32 requires F32 buffer, got {:?}", buf.dtype)));
-        }
-        let dst = buf.as_f32_mut();
-        if data.len() != dst.len() {
-            return Err(err(format!("upload_f32 of {} values into {}", data.len(), dst.len())));
-        }
-        dst.copy_from_slice(data);
-        Ok(())
-    }
-
-    fn upload_bytes(&mut self, t: &Tensor, data: &[u8]) -> Result<()> {
-        let buf = self.bufs.get_mut(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
-        if buf.dtype != DType::U8 {
-            return Err(err(format!("upload_bytes requires U8 buffer, got {:?}", buf.dtype)));
-        }
-        let dst = buf.as_u8_mut();
-        if data.len() != dst.len() {
-            return Err(err(format!("upload_bytes of {} into {}", data.len(), dst.len())));
-        }
-        dst.copy_from_slice(data);
-        Ok(())
-    }
-
-    fn download(&self, t: &Tensor) -> Result<Vec<f64>> {
-        let buf = self.bufs.get(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
-        if buf.dtype != DType::F32 {
-            return Err(err(format!("download requires F32 buffer, got {:?}", buf.dtype)));
-        }
-        Ok(buf.as_f32_slice().iter().map(|&v| v as f64).collect())
-    }
-
-    fn forward(&mut self, op: &Op, ins: &[&Tensor], out: &Tensor) -> Result<()> {
+    fn forward_inner(&mut self, op: &Op, ins: &[&Tensor], out: &Tensor) -> Result<()> {
         let d = self.dummy;
         match op {
             Op::Matmul { ta, tb } => {
                 let (m, k, _, n) = mm_dims(&ins[0].shape, *ta, &ins[1].shape, *tb);
-                self.run_mm(self.raw(ins[0])?, self.raw(ins[1])?, self.raw(out)?, m, n, k, 1, *ta, *tb, false)
+                if ins[1].dtype == DType::F16 {
+                    if *ta || !*tb || ins[0].dtype != DType::F32 || out.dtype != DType::F32 {
+                        return Err(err(format!(
+                            "metal matmul f16 requires ta=false, tb=true, F32 inputs/out; got ta={ta} tb={tb} in0={:?} out={:?}",
+                            ins[0].dtype, out.dtype
+                        )));
+                    }
+                    self.run_mm_f16_tb(self.raw(ins[0])?, self.raw(ins[1])?, self.raw(out)?, m, n, k)
+                } else if ins[0].dtype != DType::F32 || ins[1].dtype != DType::F32 || out.dtype != DType::F32 {
+                    Err(err(format!(
+                        "metal matmul requires F32 tensors (or F16 RHS with tb=true), got {:?} x {:?} -> {:?}",
+                        ins[0].dtype, ins[1].dtype, out.dtype
+                    )))
+                } else {
+                    self.run_mm(self.raw(ins[0])?, self.raw(ins[1])?, self.raw(out)?, m, n, k, 1, *ta, *tb, false)
+                }
             }
             Op::Bmm { ta, tb } => {
                 let b: usize = ins[0].shape[..ins[0].shape.len() - 2].iter().product();
@@ -952,14 +1129,13 @@ impl Device for MetalDevice {
                 let n = numel(&out.shape) as u32;
                 let tq = out.shape[out.shape.len() - 2] as u32;
                 let tk = out.shape[out.shape.len() - 1] as u32;
-                let _keep_guard;
                 let (c, d_win, off, kb) = match kind {
                     MaskKind::Causal { offset } => (0u32, 0u32, *offset as f32, d),
                     MaskKind::Sliding { window, offset } => (1u32, *window as u32, *offset as f32, d),
                     MaskKind::Keep(bits) => {
                         let kf: Vec<f32> = bits.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect();
-                        _keep_guard = self.upload_f32_temp(&kf)?;
-                        (2u32, 0u32, 0.0f32, _keep_guard.raw)
+                        let kb = self.upload_f32_retained(&kf)?;
+                        (2u32, 0u32, 0.0f32, kb)
                     }
                 };
                 self.run_elt(self.raw(ins[0])?, kb, d, self.raw(out)?, EltParams { mode: 14, n, a: tq, b: tk, c, d: d_win, u: off, ..Default::default() })
@@ -987,7 +1163,7 @@ impl Device for MetalDevice {
             Op::Attention { scale } => {
                 let (h, t, dim) = (ins[0].shape[0], ins[0].shape[1], ins[0].shape[2]);
                 let (_scores, probs) = self.attn_causal_probs(self.raw(ins[0])?, self.raw(ins[1])?, h, t, dim, *scale)?;
-                self.run_mm(probs.raw, self.raw(ins[2])?, self.raw(out)?, t, dim, t, h, false, false, false)
+                self.run_mm(probs, self.raw(ins[2])?, self.raw(out)?, t, dim, t, h, false, false, false)
             }
             Op::SoftmaxSink => {
                 let cols = *ins[0].shape.last().unwrap();
@@ -1021,27 +1197,27 @@ impl Device for MetalDevice {
                 self.run_rows(self.raw(ins[0])?, d, d, self.raw(out)?, RowParams { mode: 10, rows: rows as u32, cols: cols as u32, eps: *eps as f32, ..Default::default() })
             }
             Op::GetRows { ids } => {
-                let id_buf = self.upload_u32(ids)?;
+                let id_buf = self.upload_u32_retained(ids)?;
                 let n = ids.len() as u32;
                 let dim = ins[0].shape[1] as u32;
                 let p = IndexParams { mode: 0, n, d: dim, ..Default::default() };
-                self.dispatch("index_f32", &[self.raw(ins[0])?, d, id_buf.raw, self.raw(out)?], &p, ((n * dim).div_ceil(256), 1, 1), (256, 1, 1))
+                self.dispatch("index_f32", &[self.raw(ins[0])?, d, id_buf, self.raw(out)?], &p, ((n * dim).div_ceil(256), 1, 1), (256, 1, 1))
             }
             Op::ScatterAdd { ids } => {
                 let total = numel(&out.shape) as u32;
                 self.run_elt(self.raw(ins[0])?, d, d, self.raw(out)?, EltParams { mode: 0, n: total, ..Default::default() })?;
-                let id_buf = self.upload_u32(ids)?;
+                let id_buf = self.upload_u32_retained(ids)?;
                 let n = ids.len() as u32;
                 let dim = ins[0].shape[1] as u32;
                 let p = IndexParams { mode: 1, n, d: dim, ..Default::default() };
-                self.dispatch("index_f32", &[self.raw(ins[1])?, d, id_buf.raw, self.raw(out)?], &p, ((n * dim).div_ceil(256), 1, 1), (256, 1, 1))
+                self.dispatch("index_f32", &[self.raw(ins[1])?, d, id_buf, self.raw(out)?], &p, ((n * dim).div_ceil(256), 1, 1), (256, 1, 1))
             }
             Op::GatherTarget { ids } => {
-                let id_buf = self.upload_u32(ids)?;
+                let id_buf = self.upload_u32_retained(ids)?;
                 let n = ids.len() as u32;
                 let v = ins[0].shape[1] as u32;
                 let p = IndexParams { mode: 2, n, d: v, ..Default::default() };
-                self.dispatch("index_f32", &[self.raw(ins[0])?, d, id_buf.raw, self.raw(out)?], &p, (n.div_ceil(256), 1, 1), (256, 1, 1))
+                self.dispatch("index_f32", &[self.raw(ins[0])?, d, id_buf, self.raw(out)?], &p, (n.div_ceil(256), 1, 1), (256, 1, 1))
             }
             Op::Concat => {
                 let da = *ins[0].shape.last().unwrap() as u32;
@@ -1060,10 +1236,10 @@ impl Device for MetalDevice {
             }
             Op::Rope { pos, theta, neox } => {
                 let (t, h, dim) = (ins[0].shape[0] as u32, ins[0].shape[1] as u32, ins[0].shape[2] as u32);
-                let pos_buf = self.upload_i64(pos)?;
+                let pos_buf = self.upload_i64_retained(pos)?;
                 let p = RopeParams { t, h, d: dim, neox: u32::from(*neox), backward: 0, use_table: 0, theta: *theta as f32, accum: 0 };
                 let total = t * h * (dim / 2);
-                self.dispatch("rope_f32", &[self.raw(ins[0])?, pos_buf.raw, d, self.raw(out)?], &p, (total.div_ceil(256), 1, 1), (256, 1, 1))
+                self.dispatch("rope_f32", &[self.raw(ins[0])?, pos_buf, d, self.raw(out)?], &p, (total.div_ceil(256), 1, 1), (256, 1, 1))
             }
             Op::RopeTable => {
                 let (t, h, dim) = (ins[0].shape[0] as u32, ins[0].shape[1] as u32, ins[0].shape[2] as u32);
@@ -1081,15 +1257,15 @@ impl Device for MetalDevice {
                 let k = ins[0].shape[1] as u32;
                 let e = ins[1].shape[0] as u32;
                 let n = (if *tw { ins[1].shape[1] } else { ins[1].shape[2] }) as u32;
-                let id_buf = self.upload_u32(ids)?;
+                let id_buf = self.upload_u32_retained(ids)?;
                 let p = GroupedParams { r, e, k, n, tw: u32::from(*tw), mode: 0 };
-                self.dispatch("grouped_mm_f32", &[self.raw(ins[0])?, self.raw(ins[1])?, id_buf.raw, self.raw(out)?], &p, (n.div_ceil(16), r.div_ceil(16), 1), (16, 16, 1))
+                self.dispatch("grouped_mm_f32", &[self.raw(ins[0])?, self.raw(ins[1])?, id_buf, self.raw(out)?], &p, (n.div_ceil(16), r.div_ceil(16), 1), (16, 16, 1))
             }
             Op::GroupedMatmulMxfp4 { ids, e, n, k } => {
                 let r = ins[0].shape[0] as u32;
-                let id_buf = self.upload_u32(ids)?;
+                let id_buf = self.upload_u32_retained(ids)?;
                 let p = GroupedParams { r, e: *e as u32, k: *k as u32, n: *n as u32, tw: 1, mode: 0 };
-                self.dispatch("grouped_mm_mxfp4_f32", &[self.raw(ins[0])?, self.raw(ins[1])?, id_buf.raw, self.raw(out)?], &p, ((*n as u32).div_ceil(16), r.div_ceil(16), 1), (16, 16, 1))
+                self.dispatch("grouped_mm_mxfp4_f32", &[self.raw(ins[0])?, self.raw(ins[1])?, id_buf, self.raw(out)?], &p, ((*n as u32).div_ceil(16), r.div_ceil(16), 1), (16, 16, 1))
             }
             Op::GroupedMatmulIq2Xxs { ids, e, n, k } => {
                 self.run_grouped_iq2(true, false, self.raw(ins[0])?, self.raw(ins[1])?, ids, self.raw(out)?, *e, *n, *k)
@@ -1106,10 +1282,16 @@ impl Device for MetalDevice {
         }
     }
 
-    fn backward(&mut self, op: &Op, ins: &[&Tensor], gout: &Tensor, gins: &[Option<&Tensor>]) -> Result<()> {
+    fn backward_inner(&mut self, op: &Op, ins: &[&Tensor], gout: &Tensor, gins: &[Option<&Tensor>]) -> Result<()> {
         let d = self.dummy;
         let res: Result<()> = match op {
             Op::Matmul { ta, tb } => {
+                if ins[0].dtype != DType::F32 || ins[1].dtype != DType::F32 || gout.dtype != DType::F32 {
+                    return Err(err(format!(
+                        "metal matmul backward requires F32 tensors, got in0={:?} in1={:?} gout={:?}",
+                        ins[0].dtype, ins[1].dtype, gout.dtype
+                    )));
+                }
                 let (m, k, _, n) = mm_dims(&ins[0].shape, *ta, &ins[1].shape, *tb);
                 let (a, b, g) = (self.raw(ins[0])?, self.raw(ins[1])?, self.raw(gout)?);
                 if let Some(ga) = gins[0] {
@@ -1223,14 +1405,13 @@ impl Device for MetalDevice {
                     let n = numel(&gout.shape) as u32;
                     let tq = gout.shape[gout.shape.len() - 2] as u32;
                     let tk = gout.shape[gout.shape.len() - 1] as u32;
-                    let _keep_guard;
                     let (c, d_win, off, kb) = match kind {
                         MaskKind::Causal { offset } => (0u32, 0u32, *offset as f32, d),
                         MaskKind::Sliding { window, offset } => (1u32, *window as u32, *offset as f32, d),
                         MaskKind::Keep(bits) => {
                             let kf: Vec<f32> = bits.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect();
-                            _keep_guard = self.upload_f32_temp(&kf)?;
-                            (2u32, 0u32, 0.0f32, _keep_guard.raw)
+                            let kb = self.upload_f32_retained(&kf)?;
+                            (2u32, 0u32, 0.0f32, kb)
                         }
                     };
                     self.run_elt(self.raw(gout)?, kb, d, self.raw(gx)?, EltParams { mode: 15, n, a: tq, b: tk, c, d: d_win, u: off, accum: 1, ..Default::default() })?;
@@ -1277,16 +1458,16 @@ impl Device for MetalDevice {
                 let (q_raw, k_raw, v_raw, g_raw) = (self.raw(ins[0])?, self.raw(ins[1])?, self.raw(ins[2])?, self.raw(gout)?);
                 let (scores, probs) = self.attn_causal_probs(q_raw, k_raw, h, t, dim, *scale)?;
                 if let Some(gv) = gins[2] {
-                    self.run_mm(probs.raw, g_raw, self.raw(gv)?, t, dim, t, h, true, false, true)?;
+                    self.run_mm(probs, g_raw, self.raw(gv)?, t, dim, t, h, true, false, true)?;
                 }
                 if gins[0].is_some() || gins[1].is_some() {
                     let n = (h * t * t) as u32;
                     let rows = (h * t) as u32;
-                    let dp = self.alloc_raw(h * t * t * 4)?;
-                    self.run_mm(g_raw, v_raw, dp.raw, t, t, dim, h, false, true, false)?;
-                    let ds_sm = self.alloc_raw(h * t * t * 4)?;
-                    self.run_elt(d, d, d, ds_sm.raw, EltParams { mode: 3, n, s: 0.0, ..Default::default() })?;
-                    let per_row = self.alloc_raw(h * t * 4)?;
+                    let dp = self.alloc_scratch(h * t * t * 4)?;
+                    self.run_mm(g_raw, v_raw, dp, t, t, dim, h, false, true, false)?;
+                    let ds_sm = self.alloc_scratch(h * t * t * 4)?;
+                    self.run_elt(d, d, d, ds_sm, EltParams { mode: 3, n, s: 0.0, ..Default::default() })?;
+                    let per_row = self.alloc_scratch(h * t * 4)?;
                     let p = SoftmaxSinkBwdParams {
                         rows,
                         cols: t as u32,
@@ -1296,16 +1477,16 @@ impl Device for MetalDevice {
                         want_dsink: 0,
                     };
                     let tg = if t <= 64 { 64 } else if t <= 128 { 128 } else { 256 };
-                    self.dispatch("softmax_sink_bwd_f32", &[scores.raw, d, dp.raw, ds_sm.raw, per_row.raw], &p, (rows, 1, 1), (tg, 1, 1))?;
-                    let ds_masked = self.alloc_raw(h * t * t * 4)?;
-                    self.run_elt(ds_sm.raw, d, d, ds_masked.raw, EltParams { mode: 15, n, a: t as u32, b: t as u32, c: 0, d: 0, u: 0.0, accum: 0, ..Default::default() })?;
-                    let ds = self.alloc_raw(h * t * t * 4)?;
-                    self.run_elt(ds_masked.raw, d, d, ds.raw, EltParams { mode: 3, n, s: *scale as f32, ..Default::default() })?;
+                    self.dispatch("softmax_sink_bwd_f32", &[scores, d, dp, ds_sm, per_row], &p, (rows, 1, 1), (tg, 1, 1))?;
+                    let ds_masked = self.alloc_scratch(h * t * t * 4)?;
+                    self.run_elt(ds_sm, d, d, ds_masked, EltParams { mode: 15, n, a: t as u32, b: t as u32, c: 0, d: 0, u: 0.0, accum: 0, ..Default::default() })?;
+                    let ds = self.alloc_scratch(h * t * t * 4)?;
+                    self.run_elt(ds_masked, d, d, ds, EltParams { mode: 3, n, s: *scale as f32, ..Default::default() })?;
                     if let Some(gq) = gins[0] {
-                        self.run_mm(ds.raw, k_raw, self.raw(gq)?, t, dim, t, h, false, false, true)?;
+                        self.run_mm(ds, k_raw, self.raw(gq)?, t, dim, t, h, false, false, true)?;
                     }
                     if let Some(gk) = gins[1] {
-                        self.run_mm(ds.raw, q_raw, self.raw(gk)?, t, dim, t, h, true, false, true)?;
+                        self.run_mm(ds, q_raw, self.raw(gk)?, t, dim, t, h, true, false, true)?;
                     }
                 }
                 Ok(())
@@ -1321,7 +1502,7 @@ impl Device for MetalDevice {
                 if want_dx || want_dsink {
                     let sink_buf = if has_sink { self.raw(ins[1])? } else { d };
                     let dx_buf = if let Some(gx) = gins[0] { self.raw(gx)? } else { d };
-                    let per_row = self.alloc_raw(rows * 4)?;
+                    let per_row = self.alloc_scratch(rows * 4)?;
                     let p = SoftmaxSinkBwdParams {
                         rows: rows as u32,
                         cols: cols as u32,
@@ -1331,10 +1512,10 @@ impl Device for MetalDevice {
                         want_dsink: u32::from(want_dsink),
                     };
                     let tg = if cols <= 64 { 64 } else if cols <= 128 { 128 } else { 256 };
-                    self.dispatch("softmax_sink_bwd_f32", &[self.raw(ins[0])?, sink_buf, self.raw(gout)?, dx_buf, per_row.raw], &p, (rows as u32, 1, 1), (tg, 1, 1))?;
+                    self.dispatch("softmax_sink_bwd_f32", &[self.raw(ins[0])?, sink_buf, self.raw(gout)?, dx_buf, per_row], &p, (rows as u32, 1, 1), (tg, 1, 1))?;
                     if let Some(gs) = gins.get(1).and_then(|x| *x) {
                         let rp = ReduceHeadsParams { heads: heads as u32, rows_per_head: rph as u32 };
-                        self.dispatch("reduce_dsink_f32", &[per_row.raw, self.raw(gs)?], &rp, ((heads as u32).div_ceil(64), 1, 1), (64, 1, 1))?;
+                        self.dispatch("reduce_dsink_f32", &[per_row, self.raw(gs)?], &rp, ((heads as u32).div_ceil(64), 1, 1), (64, 1, 1))?;
                     }
                 }
                 Ok(())
@@ -1373,11 +1554,11 @@ impl Device for MetalDevice {
             }
             Op::GetRows { ids } => {
                 if let Some(gt) = gins[0] {
-                    let id_buf = self.upload_u32(ids)?;
+                    let id_buf = self.upload_u32_retained(ids)?;
                     let n = ids.len() as u32;
                     let dim = ins[0].shape[1] as u32;
                     let p = IndexParams { mode: 1, n, d: dim, ..Default::default() };
-                    self.dispatch("index_f32", &[self.raw(gout)?, d, id_buf.raw, self.raw(gt)?], &p, ((n * dim).div_ceil(256), 1, 1), (256, 1, 1))?;
+                    self.dispatch("index_f32", &[self.raw(gout)?, d, id_buf, self.raw(gt)?], &p, ((n * dim).div_ceil(256), 1, 1), (256, 1, 1))?;
                 }
                 Ok(())
             }
@@ -1387,23 +1568,23 @@ impl Device for MetalDevice {
                     self.run_elt(self.raw(gout)?, d, d, self.raw(gb)?, EltParams { mode: 0, n: total, accum: 1, ..Default::default() })?;
                 }
                 if let Some(gs) = gins[1] {
-                    let id_buf = self.upload_u32(ids)?;
+                    let id_buf = self.upload_u32_retained(ids)?;
                     let n = ids.len() as u32;
                     let dim = ins[1].shape[1] as u32;
-                    let tmp = self.alloc_raw((n * dim) as usize * 4)?;
+                    let tmp = self.alloc_scratch((n * dim) as usize * 4)?;
                     let p = IndexParams { mode: 0, n, d: dim, ..Default::default() };
-                    self.dispatch("index_f32", &[self.raw(gout)?, d, id_buf.raw, tmp.raw], &p, ((n * dim).div_ceil(256), 1, 1), (256, 1, 1))?;
-                    self.run_elt(tmp.raw, d, d, self.raw(gs)?, EltParams { mode: 0, n: n * dim, accum: 1, ..Default::default() })?;
+                    self.dispatch("index_f32", &[self.raw(gout)?, d, id_buf, tmp], &p, ((n * dim).div_ceil(256), 1, 1), (256, 1, 1))?;
+                    self.run_elt(tmp, d, d, self.raw(gs)?, EltParams { mode: 0, n: n * dim, accum: 1, ..Default::default() })?;
                 }
                 Ok(())
             }
             Op::GatherTarget { ids } => {
                 if let Some(gx) = gins[0] {
-                    let id_buf = self.upload_u32(ids)?;
+                    let id_buf = self.upload_u32_retained(ids)?;
                     let n = ids.len() as u32;
                     let v = ins[0].shape[1] as u32;
                     let p = IndexParams { mode: 3, n, d: v, ..Default::default() };
-                    self.dispatch("index_f32", &[self.raw(gout)?, d, id_buf.raw, self.raw(gx)?], &p, (n.div_ceil(256), 1, 1), (256, 1, 1))?;
+                    self.dispatch("index_f32", &[self.raw(gout)?, d, id_buf, self.raw(gx)?], &p, (n.div_ceil(256), 1, 1), (256, 1, 1))?;
                 }
                 Ok(())
             }
@@ -1436,10 +1617,10 @@ impl Device for MetalDevice {
             Op::Rope { pos, theta, neox } => {
                 if let Some(gx) = gins[0] {
                     let (t, h, dim) = (ins[0].shape[0] as u32, ins[0].shape[1] as u32, ins[0].shape[2] as u32);
-                    let pos_buf = self.upload_i64(pos)?;
+                    let pos_buf = self.upload_i64_retained(pos)?;
                     let p = RopeParams { t, h, d: dim, neox: u32::from(*neox), backward: 1, use_table: 0, theta: *theta as f32, accum: 1 };
                     let total = t * h * (dim / 2);
-                    self.dispatch("rope_f32", &[self.raw(gout)?, pos_buf.raw, d, self.raw(gx)?], &p, (total.div_ceil(256), 1, 1), (256, 1, 1))?;
+                    self.dispatch("rope_f32", &[self.raw(gout)?, pos_buf, d, self.raw(gx)?], &p, (total.div_ceil(256), 1, 1), (256, 1, 1))?;
                 }
                 Ok(())
             }
@@ -1469,14 +1650,14 @@ impl Device for MetalDevice {
                 let k = ins[0].shape[1] as u32;
                 let e = ins[1].shape[0] as u32;
                 let n = (if *tw { ins[1].shape[1] } else { ins[1].shape[2] }) as u32;
-                let id_buf = self.upload_u32(ids)?;
+                let id_buf = self.upload_u32_retained(ids)?;
                 if let Some(gx) = gins[0] {
                     let p = GroupedParams { r, e, k, n, tw: u32::from(*tw), mode: 1 };
-                    self.dispatch("grouped_mm_f32", &[self.raw(gout)?, self.raw(ins[1])?, id_buf.raw, self.raw(gx)?], &p, (k.div_ceil(16), r.div_ceil(16), 1), (16, 16, 1))?;
+                    self.dispatch("grouped_mm_f32", &[self.raw(gout)?, self.raw(ins[1])?, id_buf, self.raw(gx)?], &p, (k.div_ceil(16), r.div_ceil(16), 1), (16, 16, 1))?;
                 }
                 if let Some(gw) = gins[1] {
                     let p = GroupedParams { r, e, k, n, tw: u32::from(*tw), mode: 2 };
-                    self.dispatch("grouped_mm_f32", &[self.raw(ins[0])?, self.raw(gout)?, id_buf.raw, self.raw(gw)?], &p, ((k * n).div_ceil(16), e.div_ceil(16), 1), (16, 16, 1))?;
+                    self.dispatch("grouped_mm_f32", &[self.raw(ins[0])?, self.raw(gout)?, id_buf, self.raw(gw)?], &p, ((k * n).div_ceil(16), e.div_ceil(16), 1), (16, 16, 1))?;
                 }
                 Ok(())
             }
@@ -1486,9 +1667,9 @@ impl Device for MetalDevice {
                 }
                 if let Some(gx) = gins[0] {
                     let r = ins[0].shape[0] as u32;
-                    let id_buf = self.upload_u32(ids)?;
+                    let id_buf = self.upload_u32_retained(ids)?;
                     let p = GroupedParams { r, e: *e as u32, k: *k as u32, n: *n as u32, tw: 1, mode: 1 };
-                    self.dispatch("grouped_mm_mxfp4_f32", &[self.raw(gout)?, self.raw(ins[1])?, id_buf.raw, self.raw(gx)?], &p, ((*k as u32).div_ceil(16), r.div_ceil(16), 1), (16, 16, 1))?;
+                    self.dispatch("grouped_mm_mxfp4_f32", &[self.raw(gout)?, self.raw(ins[1])?, id_buf, self.raw(gx)?], &p, ((*k as u32).div_ceil(16), r.div_ceil(16), 1), (16, 16, 1))?;
                 }
                 Ok(())
             }
@@ -1539,6 +1720,137 @@ impl Device for MetalDevice {
                     }
                 }
             }
+        }
+        res
+    }
+}
+
+impl Device for MetalDevice {
+    fn arena(&self) -> &Arena {
+        &self.arena
+    }
+
+    fn arena_mut(&mut self) -> &mut Arena {
+        &mut self.arena
+    }
+
+    fn alloc(&mut self, name: &str, shape: &[usize], dtype: DType, life: Life) -> Result<Tensor> {
+        if !matches!(dtype, DType::F32 | DType::F16 | DType::U8) {
+            return Err(err(format!("metal alloc: unsupported dtype {dtype:?} (F32, F16, and U8 supported)")));
+        }
+        let n = numel(shape);
+        let bytes = n * dtype.size();
+        let id = self.arena.alloc(name, bytes, life)?;
+        let reusable = life == Life::Step && bytes <= MAX_POOL_BUF_BYTES;
+        // Forward op outputs (`op#seq`, never `grad:*`) are completely overwritten before read;
+        // grad buffers (`grad:*`, including `grad:op#seq`) and leaves must be zero-initialized.
+        let zero_init = name.starts_with("grad:") || !name.contains('#');
+        let buf = match self.alloc_owned(bytes, dtype, reusable, zero_init) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = self.arena.free(id);
+                return Err(e);
+            }
+        };
+        self.bufs.insert(id, buf);
+        Ok(Tensor { id, shape: shape.to_vec(), dtype })
+    }
+
+    fn free(&mut self, id: BufId) -> Result<()> {
+        self.arena.free(id)?;
+        if let Some(buf) = self.bufs.remove(&id) {
+            let need_flush = {
+                let mut b = self.batch.borrow_mut();
+                if !b.active.is_null() {
+                    b.retained_bytes = b.retained_bytes.saturating_add(buf.alloc_bytes);
+                    b.retained.push(buf);
+                    b.retained_bytes >= MAX_RETAINED_BYTES
+                } else {
+                    drop(b);
+                    self.step_pool.borrow_mut().put(buf);
+                    false
+                }
+            };
+            if need_flush {
+                self.flush_batch()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn upload(&mut self, t: &Tensor, data: &[f64]) -> Result<()> {
+        self.flush_batch()?;
+        let buf = self.bufs.get_mut(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
+        if buf.dtype != DType::F32 {
+            return Err(err(format!("upload requires F32 buffer, got {:?}", buf.dtype)));
+        }
+        let dst = buf.as_f32_mut();
+        if data.len() != dst.len() {
+            return Err(err(format!("upload of {} values into {}", data.len(), dst.len())));
+        }
+        for (d, &v) in dst.iter_mut().zip(data) {
+            *d = v as f32;
+        }
+        Ok(())
+    }
+
+    fn upload_f32(&mut self, t: &Tensor, data: &[f32]) -> Result<()> {
+        self.flush_batch()?;
+        let buf = self.bufs.get_mut(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
+        if buf.dtype != DType::F32 {
+            return Err(err(format!("upload_f32 requires F32 buffer, got {:?}", buf.dtype)));
+        }
+        let dst = buf.as_f32_mut();
+        if data.len() != dst.len() {
+            return Err(err(format!("upload_f32 of {} values into {}", data.len(), dst.len())));
+        }
+        dst.copy_from_slice(data);
+        Ok(())
+    }
+
+    fn upload_bytes(&mut self, t: &Tensor, data: &[u8]) -> Result<()> {
+        self.flush_batch()?;
+        let buf = self.bufs.get_mut(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
+        if !matches!(buf.dtype, DType::U8 | DType::F16) {
+            return Err(err(format!("upload_bytes requires U8 or F16 buffer, got {:?}", buf.dtype)));
+        }
+        let dst = buf.as_u8_mut();
+        if data.len() != dst.len() {
+            return Err(err(format!("upload_bytes of {} into {}", data.len(), dst.len())));
+        }
+        dst.copy_from_slice(data);
+        Ok(())
+    }
+
+    fn download(&self, t: &Tensor) -> Result<Vec<f64>> {
+        self.flush_batch()?;
+        let buf = self.bufs.get(&t.id).ok_or_else(|| err(format!("no metal buffer {}", t.id)))?;
+        if buf.dtype != DType::F32 {
+            return Err(err(format!("download requires F32 buffer, got {:?}", buf.dtype)));
+        }
+        Ok(buf.as_f32_slice().iter().map(|&v| v as f64).collect())
+    }
+
+    fn download_f32(&self, t: &Tensor) -> Result<Vec<f32>> {
+        MetalDevice::download_f32(self, t)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.flush_batch()
+    }
+
+    fn forward(&mut self, op: &Op, ins: &[&Tensor], out: &Tensor) -> Result<()> {
+        let res = self.forward_inner(op, ins, out);
+        if res.is_err() {
+            self.abort_batch();
+        }
+        res
+    }
+
+    fn backward(&mut self, op: &Op, ins: &[&Tensor], gout: &Tensor, gins: &[Option<&Tensor>]) -> Result<()> {
+        let res = self.backward_inner(op, ins, gout, gins);
+        if res.is_err() {
+            self.abort_batch();
         }
         res
     }
@@ -1688,8 +2000,8 @@ mod tests {
 
     #[test]
     fn metal_parity_matmul_small_and_simd_large() {
-        // Small path (16x16) and large SIMD path (32x32 simdgroup_float8x8) in all 4 transpose modes
-        for &(m, k, n) in &[(7, 11, 5), (64, 96, 48), (37, 67, 53)] {
+        // Small path (16x16), skinny-M SIMD path (m < 32 with n,k >= 32), and large SIMD path (32x32)
+        for &(m, k, n) in &[(1, 64, 48), (7, 11, 5), (7, 64, 96), (19, 96, 64), (31, 67, 53), (64, 96, 48), (37, 67, 53)] {
             for &(ta, tb) in &[(false, false), (false, true), (true, false), (true, true)] {
                 let sa = if ta { [k, m] } else { [m, k] };
                 let sb = if tb { [n, k] } else { [k, n] };
@@ -1820,6 +2132,209 @@ mod tests {
         ] {
             let err = max_abs_diff(&cpu.dev.download(&cg).unwrap(), &mtl.dev.download(&mg).unwrap());
             assert!(err <= 2e-4, "attention {name} diff {err:.3e}");
+        }
+    }
+
+    #[test]
+    fn metal_lazy_batch_retained_free_and_drop_safety() {
+        let mut cpu = CpuDevice::<f64>::new();
+        let mut mtl = MetalDevice::new().unwrap();
+        let x_data = vals(5 * 64, 301);
+        let w1_data = vals(64 * 48, 302);
+        let w2_data = vals(48 * 32, 303);
+
+        let cx = cpu.alloc("x", &[5, 64], DType::F32, Life::Step).unwrap();
+        let cw1 = cpu.alloc("w1", &[48, 64], DType::F32, Life::Persistent).unwrap();
+        let cw2 = cpu.alloc("w2", &[32, 48], DType::F32, Life::Persistent).unwrap();
+        let ch = cpu.alloc("h", &[5, 48], DType::F32, Life::Step).unwrap();
+        let cs = cpu.alloc("s", &[5, 48], DType::F32, Life::Step).unwrap();
+        let cy = cpu.alloc("y", &[5, 32], DType::F32, Life::Step).unwrap();
+        cpu.upload(&cx, &x_data).unwrap();
+        cpu.upload(&cw1, &w1_data).unwrap();
+        cpu.upload(&cw2, &w2_data).unwrap();
+        cpu.forward(&Op::Matmul { ta: false, tb: true }, &[&cx, &cw1], &ch).unwrap();
+        cpu.forward(&Op::Silu, &[&ch], &cs).unwrap();
+        cpu.forward(&Op::Matmul { ta: false, tb: true }, &[&cs, &cw2], &cy).unwrap();
+        let want = cpu.download(&cy).unwrap();
+
+        let mx = mtl.alloc("x", &[5, 64], DType::F32, Life::Step).unwrap();
+        let mw1 = mtl.alloc("w1", &[48, 64], DType::F32, Life::Persistent).unwrap();
+        let mw2 = mtl.alloc("w2", &[32, 48], DType::F32, Life::Persistent).unwrap();
+        let mh = mtl.alloc("h", &[5, 48], DType::F32, Life::Step).unwrap();
+        let ms = mtl.alloc("s", &[5, 48], DType::F32, Life::Step).unwrap();
+        let my = mtl.alloc("y", &[5, 32], DType::F32, Life::Step).unwrap();
+        mtl.upload(&mx, &x_data).unwrap();
+        mtl.upload(&mw1, &w1_data).unwrap();
+        mtl.upload(&mw2, &w2_data).unwrap();
+        mtl.forward(&Op::Matmul { ta: false, tb: true }, &[&mx, &mw1], &mh).unwrap();
+        mtl.forward(&Op::Silu, &[&mh], &ms).unwrap();
+        // Free intermediates while batch is still open — must retain until flush!
+        mtl.free(mx.id).unwrap();
+        mtl.free(mh.id).unwrap();
+        mtl.forward(&Op::Matmul { ta: false, tb: true }, &[&ms, &mw2], &my).unwrap();
+        mtl.free(ms.id).unwrap();
+        assert!(mtl.batch.borrow().dispatches >= 3, "ops should stay batched before download");
+
+        let got = mtl.download(&my).unwrap();
+        assert_eq!(mtl.batch.borrow().dispatches, 0, "download must flush active batch");
+        let err = max_abs_diff(&want, &got);
+        assert!(err <= 2e-4, "batched + early-free diff {err:.3e}");
+
+        // Second device dropped with open uncommitted batch must abort cleanly
+        let mut mtl2 = MetalDevice::new().unwrap();
+        let a = mtl2.alloc("a", &[3, 64], DType::F32, Life::Step).unwrap();
+        let b = mtl2.alloc("b", &[3, 64], DType::F32, Life::Step).unwrap();
+        mtl2.upload(&a, &vals(3 * 64, 401)).unwrap();
+        mtl2.forward(&Op::Silu, &[&a], &b).unwrap();
+        assert!(mtl2.batch.borrow().dispatches >= 1);
+        drop(mtl2);
+    }
+
+    #[test]
+    fn metal_lean_head_error_aborts_batch_cleanly_without_uaf() {
+        let mut mtl = MetalDevice::new().unwrap();
+        let (t_len, d_dim, vocab) = (4usize, 32usize, 64usize);
+        let h = mtl.alloc("h", &[t_len, d_dim], DType::F32, Life::Step).unwrap();
+        let w = mtl.alloc("w", &[vocab, d_dim], DType::F32, Life::Persistent).unwrap();
+        let gout = mtl.alloc("gout", &[t_len], DType::F32, Life::Step).unwrap();
+        let stale_gw = mtl.alloc("gw", &[vocab, d_dim], DType::F32, Life::Step).unwrap();
+        mtl.upload(&h, &vals(t_len * d_dim, 501)).unwrap();
+        mtl.upload(&w, &vals(vocab * d_dim, 502)).unwrap();
+        mtl.upload(&gout, &vals(t_len, 503)).unwrap();
+        // Free gw before LeanHead backward so self.raw(gw_t)? fails AFTER chunk GPU dispatches are queued
+        mtl.free(stale_gw.id).unwrap();
+
+        let op = Op::LeanHead { targets: Rc::from(vec![1u32, 2, 3, 4]), chunk: 4, cap: None };
+        let res = mtl.backward(&op, &[&h, &w], &gout, &[None, Some(&stale_gw)]);
+        assert!(res.is_err(), "stale gw must error");
+        assert!(mtl.batch.borrow().active.is_null(), "batch must be aborted on LeanHead error");
+        assert_eq!(mtl.batch.borrow().dispatches, 0);
+
+        // Subsequent work on the same MetalDevice must succeed cleanly with exact CPU parity
+        let mut cpu = CpuDevice::<f64>::new();
+        let x_v = vals(3 * 32, 601);
+        let w_v = vals(32 * 32, 602);
+        let cx = cpu.alloc("x", &[3, 32], DType::F32, Life::Step).unwrap();
+        let cw = cpu.alloc("w", &[32, 32], DType::F32, Life::Persistent).unwrap();
+        let cy = cpu.alloc("y", &[3, 32], DType::F32, Life::Step).unwrap();
+        cpu.upload(&cx, &x_v).unwrap();
+        cpu.upload(&cw, &w_v).unwrap();
+        cpu.forward(&Op::Matmul { ta: false, tb: true }, &[&cx, &cw], &cy).unwrap();
+        let want = cpu.download(&cy).unwrap();
+
+        let mx = mtl.alloc("x2", &[3, 32], DType::F32, Life::Step).unwrap();
+        let mw = mtl.alloc("w2", &[32, 32], DType::F32, Life::Persistent).unwrap();
+        let my = mtl.alloc("y2", &[3, 32], DType::F32, Life::Step).unwrap();
+        mtl.upload(&mx, &x_v).unwrap();
+        mtl.upload(&mw, &w_v).unwrap();
+        mtl.forward(&Op::Matmul { ta: false, tb: true }, &[&mx, &mw], &my).unwrap();
+        let got = mtl.download(&my).unwrap();
+        assert!(max_abs_diff(&want, &got) <= 1e-4);
+    }
+
+    #[test]
+    fn metal_parity_matvec_tb_and_size_class_step_pool() {
+        // 1. M=1 tb=true GEMV (`matvec_tb_f32`) with non-multiple K=193 and N=261 (fwd + bwd accum)
+        check_op(
+            "matvec_tb_193x261",
+            Op::Matmul { ta: false, tb: true },
+            &[&[1, 193], &[261, 193]],
+            &[vals(193, 701), vals(261 * 193, 702)],
+            2e-4,
+        );
+        // 2. Coalesced `matmul_simd_f32` across all 4 (ta, tb) transpose modes on non-multiples
+        for (ta, tb, sa, sb, seed) in [
+            (false, false, [37usize, 67usize], [67usize, 71usize], 711u64),
+            (false, true, [37, 67], [71, 67], 712),
+            (true, false, [67, 37], [67, 71], 713),
+            (true, true, [67, 37], [71, 67], 714),
+        ] {
+            check_op(
+                &format!("mm_simd_ta{ta}_tb{tb}"),
+                Op::Matmul { ta, tb },
+                &[&sa, &sb],
+                &[vals(sa[0] * sa[1], seed), vals(sb[0] * sb[1], seed + 100)],
+                3e-4,
+            );
+        }
+        // 3. Size-class StepPool best-fit reuse + grad:* zero-init guarantee
+        let mut mtl = MetalDevice::new().unwrap();
+        let b1 = mtl.alloc("op#1", &[2000], DType::F32, Life::Step).unwrap();
+        mtl.upload_f32(&b1, &vec![42.0f32; 2000]).unwrap();
+        mtl.free(b1.id).unwrap();
+        assert!(mtl.step_pool.borrow().total_bytes >= 8000);
+        // Slightly smaller variable-length request MUST reuse pooled buffer AND zero-init on `grad:op#1`!
+        let g1 = mtl.alloc("grad:op#1", &[1700], DType::F32, Life::Step).unwrap();
+        let gvals = mtl.download_f32(&g1).unwrap();
+        assert!(gvals.iter().all(|&v| v == 0.0), "grad:op#1 reused from StepPool must be zero-initialized");
+        assert_eq!(mtl.step_pool.borrow().total_bytes, 0, "StepPool best-fit should have reused the pooled buffer");
+    }
+
+    #[test]
+    fn metal_parity_f32_x_f16_matvec_and_simd_gemm() {
+        let mut mtl = MetalDevice::new().unwrap();
+        let mut cpu = CpuDevice::<f32>::new();
+        for (tag, m, n, k, seed) in [
+            ("matvec_f16_vec4", 1usize, 128usize, 256usize, 801u64),
+            ("matvec_f16_scalar_k", 1, 70, 130, 802),
+            ("simd_f16_edge", 37, 96, 128, 803),
+            ("fallback_f16_small", 3, 14, 12, 804),
+        ] {
+            let a_vals: Vec<f32> = vals(m * k, seed).into_iter().map(|v| v as f32).collect();
+            let b_vals: Vec<f32> = vals(n * k, seed + 50).into_iter().map(|v| v as f32).collect();
+            let mut b_f16_bytes = Vec::with_capacity(b_vals.len() * 2);
+            for &v in &b_vals {
+                b_f16_bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            }
+
+            // CPU F16 reference
+            let ca = cpu.alloc("ca", &[m, k], DType::F32, Life::Step).unwrap();
+            let cb = cpu.alloc("cb", &[n, k], DType::F16, Life::Persistent).unwrap();
+            let cy = cpu.alloc("cy", &[m, n], DType::F32, Life::Step).unwrap();
+            cpu.upload_f32(&ca, &a_vals).unwrap();
+            cpu.upload_bytes(&cb, &b_f16_bytes).unwrap();
+            cpu.forward(&Op::Matmul { ta: false, tb: true }, &[&ca, &cb], &cy).unwrap();
+            let want_cpu_f16 = cpu.download(&cy).unwrap();
+            cpu.free(cy.id).unwrap();
+            cpu.free(cb.id).unwrap();
+            cpu.free(ca.id).unwrap();
+
+            // Exact F64 reference against F32 weights (measures F16 quantization error too)
+            let mut ref_f32 = vec![0.0f64; m * n];
+            for mi in 0..m {
+                for ni in 0..n {
+                    let mut acc = 0.0f64;
+                    for ki in 0..k {
+                        acc += (a_vals[mi * k + ki] as f64) * (b_vals[ni * k + ki] as f64);
+                    }
+                    ref_f32[mi * n + ni] = acc;
+                }
+            }
+
+            // Metal F16
+            let ma = mtl.alloc("ma", &[m, k], DType::F32, Life::Step).unwrap();
+            let mb = mtl.alloc("mb", &[n, k], DType::F16, Life::Persistent).unwrap();
+            let my = mtl.alloc("my", &[m, n], DType::F32, Life::Step).unwrap();
+            mtl.upload_f32(&ma, &a_vals).unwrap();
+            mtl.upload_bytes(&mb, &b_f16_bytes).unwrap();
+            mtl.forward(&Op::Matmul { ta: false, tb: true }, &[&ma, &mb], &my).unwrap();
+            let got_mtl_f16 = mtl.download(&my).unwrap();
+            mtl.free(my.id).unwrap();
+            mtl.free(mb.id).unwrap();
+            mtl.free(ma.id).unwrap();
+
+            let d_f16 = max_abs_diff(&want_cpu_f16, &got_mtl_f16);
+            let d_f32 = max_abs_diff(&ref_f32, &got_mtl_f16);
+            // `matmul_simd_f32_f16_tb` narrows A to half for hardware `simdgroup_half8x8 -> float` MMA
+            let tol_f16 = if m > 1 && n >= 32 && k >= 32 { 5e-3 } else { 2e-4 };
+            assert!(
+                d_f16 <= tol_f16,
+                "{tag}: Metal F16 vs CPU F16 diff {d_f16:.3e} > {tol_f16:.1e}"
+            );
+            assert!(
+                d_f32 <= 2e-2,
+                "{tag}: Metal F16 vs F32 ref diff {d_f32:.3e} > 2e-2"
+            );
         }
     }
 }

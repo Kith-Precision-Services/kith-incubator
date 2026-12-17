@@ -388,6 +388,12 @@ pub struct AutoModeRouter {
     pub moderate_threshold: f64,
     pub urgency_threshold: f64,
     pub simple_tool_conf: f64,
+    /// Optional fixed middle loop pass count pinned for fixed-K looped architectures (e.g. `K = 3`
+    /// on 24-layer `6..18 × 3` looped bodies pre-trained exclusively at native `loop_num_passes`).
+    /// When `Some(k)`, every routing path preserves `k` instead of downgrading Final 2 or
+    /// low-effort turns to `K = 1` / `K = 2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_loop_passes: Option<usize>,
 }
 
 impl Default for AutoModeRouter {
@@ -397,11 +403,17 @@ impl Default for AutoModeRouter {
             moderate_threshold: 0.40,
             urgency_threshold: 0.70,
             simple_tool_conf: 0.85,
+            fixed_loop_passes: None,
         }
     }
 }
 
 impl AutoModeRouter {
+    pub fn with_fixed_loop_passes(mut self, k: usize) -> Self {
+        self.fixed_loop_passes = Some(k);
+        self
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (name, v) in [
             ("deep_threshold", self.deep_threshold),
@@ -420,6 +432,9 @@ impl AutoModeRouter {
                 self.deep_threshold
             );
         }
+        if self.fixed_loop_passes == Some(0) {
+            bail!("auto_mode_router.fixed_loop_passes must be >= 1 when set");
+        }
         Ok(())
     }
 
@@ -429,7 +444,26 @@ impl AutoModeRouter {
         reasoning_effort: Option<&str>,
         sig: &NanoModeSignals,
     ) -> Result<ModeRouteDecision> {
+        self.route_with_fixed_loop_passes(
+            explicit_mode,
+            reasoning_effort,
+            sig,
+            self.fixed_loop_passes,
+        )
+    }
+
+    pub fn route_with_fixed_loop_passes(
+        &self,
+        explicit_mode: FinalMode,
+        reasoning_effort: Option<&str>,
+        sig: &NanoModeSignals,
+        fixed_loop_passes: Option<usize>,
+    ) -> Result<ModeRouteDecision> {
         self.validate()?;
+        if fixed_loop_passes == Some(0) {
+            bail!("fixed_loop_passes must be >= 1 when set");
+        }
+        let pin = |dynamic_k: usize| fixed_loop_passes.unwrap_or(dynamic_k).max(1);
         for (name, v) in [
             ("route_depth", sig.route_depth),
             ("route_stakes", sig.route_stakes),
@@ -446,7 +480,7 @@ impl AutoModeRouter {
             FinalMode::Reasoning => {
                 return Ok(ModeRouteDecision {
                     branch: FinalBranch::Reasoning,
-                    loop_budget: 3,
+                    loop_budget: pin(3),
                     auto_routed: false,
                     mode_probe: ModeProbeSignals::default(),
                     reason: "explicit explicit_mode=reasoning".into(),
@@ -455,7 +489,7 @@ impl AutoModeRouter {
             FinalMode::Deterministic => {
                 return Ok(ModeRouteDecision {
                     branch: FinalBranch::Deterministic,
-                    loop_budget: 1,
+                    loop_budget: pin(1),
                     auto_routed: false,
                     mode_probe: ModeProbeSignals::default(),
                     reason: "explicit explicit_mode=deterministic".into(),
@@ -475,7 +509,7 @@ impl AutoModeRouter {
                 };
                 return Ok(ModeRouteDecision {
                     branch,
-                    loop_budget: budget,
+                    loop_budget: pin(budget),
                     auto_routed: false,
                     mode_probe: ModeProbeSignals::default(),
                     reason: format!("reasoning_effort={}", trimmed.to_ascii_lowercase()),
@@ -515,36 +549,39 @@ impl AutoModeRouter {
         };
 
         let (branch, loop_budget, reason) = if deep {
+            let k = pin(3);
             let why = if sig.explicit_think_requested {
-                "nano auto: explicit think request -> reasoning K=3"
+                format!("nano auto: explicit think request -> reasoning K={k}")
             } else if tool_action {
-                "nano auto: coding/planning/tool-use -> reasoning K=3"
+                format!("nano auto: coding/planning/tool-use -> reasoning K={k}")
             } else if active_down {
-                "nano auto: unrecovered JournalState::Down -> reasoning K=3"
+                format!("nano auto: unrecovered JournalState::Down -> reasoning K={k}")
             } else if sig.urgency_score >= self.urgency_threshold {
-                "nano auto: high urgency -> reasoning K=3"
+                format!("nano auto: high urgency -> reasoning K={k}")
             } else {
-                "nano auto: deep planning/stakes -> reasoning K=3"
+                format!("nano auto: deep planning/stakes -> reasoning K={k}")
             };
-            (FinalBranch::Reasoning, 3, why.to_string())
+            (FinalBranch::Reasoning, k, why)
         } else if moderate {
+            let k = pin(2);
             (
                 FinalBranch::Reasoning,
-                2,
-                "nano auto: moderate reasoning -> reasoning K=2".to_string(),
+                k,
+                format!("nano auto: moderate reasoning -> reasoning K={k}"),
             )
         } else if simple_direct {
+            let k = pin(1);
             (
                 FinalBranch::Deterministic,
-                1,
-                "nano auto: direct JSON or simple no-tool lookup -> deterministic K=1"
-                    .to_string(),
+                k,
+                format!("nano auto: direct JSON or simple no-tool lookup -> deterministic K={k}"),
             )
         } else {
+            let k = pin(2);
             (
                 FinalBranch::Deterministic,
-                2,
-                "nano auto: default simple lookup -> deterministic K=2".to_string(),
+                k,
+                format!("nano auto: default simple lookup -> deterministic K={k}"),
             )
         };
 
@@ -1459,5 +1496,36 @@ mod tests {
         // 6. Reject NaN signal fail-closed
         let nan_sig = NanoModeSignals { route_depth: f64::NAN, ..Default::default() };
         assert!(router.route(FinalMode::Auto, None, &nan_sig).is_err());
+
+        // 7. Pinned fixed_loop_passes (e.g. K=3 for fixed-K looped architectures) preserves K=3
+        //    across strict_json, direct_qa, explicit_mode=deterministic, reasoning_effort=none/low,
+        //    while preserving branch selection and failing closed on 0.
+        let pinned = AutoModeRouter::default().with_fixed_loop_passes(3);
+        let p_det = pinned.route(FinalMode::Deterministic, None, &deep_sig).unwrap();
+        assert_eq!(p_det.branch, FinalBranch::Deterministic);
+        assert_eq!(p_det.loop_budget, 3);
+        let p_none = pinned.route(FinalMode::Auto, Some("none"), &simple_sig).unwrap();
+        assert_eq!(p_none.branch, FinalBranch::Deterministic);
+        assert_eq!(p_none.loop_budget, 3);
+        let p_low = pinned.route(FinalMode::Auto, Some("low"), &simple_sig).unwrap();
+        assert_eq!(p_low.branch, FinalBranch::Reasoning);
+        assert_eq!(p_low.loop_budget, 3);
+        let p_json = pinned.route(FinalMode::Auto, None, &simple_sig).unwrap();
+        assert_eq!(p_json.branch, FinalBranch::Deterministic);
+        assert_eq!(p_json.loop_budget, 3);
+        assert!(p_json.reason.contains("K=3"));
+        let p_qa = pinned.route(FinalMode::Auto, None, &NanoModeSignals::default()).unwrap();
+        assert_eq!(p_qa.branch, FinalBranch::Deterministic);
+        assert_eq!(p_qa.loop_budget, 3);
+        assert!(p_qa.reason.contains("K=3"));
+        assert!(AutoModeRouter::default().with_fixed_loop_passes(0).validate().is_err());
+        assert!(router.route_with_fixed_loop_passes(FinalMode::Auto, None, &simple_sig, Some(0)).is_err());
+
+        // 8. Legacy JSON without `fixed_loop_passes` deserializes cleanly as `None`
+        let legacy: AutoModeRouter = serde_json::from_str(
+            r#"{"deep_threshold":0.65,"moderate_threshold":0.4,"urgency_threshold":0.7,"simple_tool_conf":0.85}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.fixed_loop_passes, None);
     }
 }
