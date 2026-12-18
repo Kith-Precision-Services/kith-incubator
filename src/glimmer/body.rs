@@ -377,7 +377,18 @@ impl GlimmerBody {
         let g_size = self.cfg.kv_group_size();
         let attn_scale = 1.0 / (hd as f64).sqrt();
 
-        for l in (0..self.cfg.num_hidden_layers).rev() {
+        let mut first_trainable = self.cfg.num_hidden_layers;
+        for (l, ll) in lora.layers.iter().enumerate() {
+            if ll.has_any() {
+                first_trainable = l;
+                break;
+            }
+        }
+        if first_trainable == self.cfg.num_hidden_layers {
+            return Ok((total_loss * inv_n, n_sup, grads));
+        }
+
+        for l in (first_trainable..self.cfg.num_hidden_layers).rev() {
             let layer = &self.layers[l];
             let lc = &cache.layers[l];
             let ll = &lora.layers[l];
@@ -859,6 +870,20 @@ impl GlimmerLoraTargets {
             ff_down: false,
         }
     }
+
+    /// House Extra & Register-Kit recipe: `self_attn.o_proj` only.
+    pub fn o_proj_only() -> Self {
+        Self {
+            q: false,
+            k: false,
+            v: false,
+            gate: false,
+            o: true,
+            ff_gate: false,
+            ff_up: false,
+            ff_down: false,
+        }
+    }
 }
 
 /// One rank-`r` LoRA factor pair: `delta = scale * (x @ A^T) @ B^T`.
@@ -1009,9 +1034,36 @@ pub struct GlimmerLoraGrads {
     pub layers: Vec<LayerLoraGrads>,
 }
 
+impl LayerLora {
+    pub fn has_any(&self) -> bool {
+        self.q.is_some()
+            || self.k.is_some()
+            || self.v.is_some()
+            || self.gate.is_some()
+            || self.o.is_some()
+            || self.ff_gate.is_some()
+            || self.ff_up.is_some()
+            || self.ff_down.is_some()
+    }
+}
+
 impl GlimmerLora {
     pub fn init(
         cfg: &GlimmerConfig,
+        rank: usize,
+        alpha: f64,
+        targets: &GlimmerLoraTargets,
+        seed: u64,
+    ) -> Self {
+        Self::init_layers(cfg, 0, cfg.num_hidden_layers.saturating_sub(1), rank, alpha, targets, seed)
+    }
+
+    /// Initialize trainable LoRA matrices strictly on inclusive layer range `start..=end`.
+    /// Layers outside the range carry `None` everywhere so backward stops early at `start`.
+    pub fn init_layers(
+        cfg: &GlimmerConfig,
+        start: usize,
+        end: usize,
         rank: usize,
         alpha: f64,
         targets: &GlimmerLoraTargets,
@@ -1026,16 +1078,17 @@ impl GlimmerLora {
             on.then(|| GlimmerLoraMat::new(i, o, rank, alpha, rng))
         };
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for _ in 0..cfg.num_hidden_layers {
+        for l in 0..cfg.num_hidden_layers {
+            let active = l >= start && l <= end;
             layers.push(LayerLora {
-                q: opt(targets.q, h, qd, &mut rng),
-                k: opt(targets.k, h, kvd, &mut rng),
-                v: opt(targets.v, h, kvd, &mut rng),
-                gate: opt(targets.gate, h, qd, &mut rng),
-                o: opt(targets.o, qd, h, &mut rng),
-                ff_gate: opt(targets.ff_gate, h, inter, &mut rng),
-                ff_up: opt(targets.ff_up, h, inter, &mut rng),
-                ff_down: opt(targets.ff_down, inter, h, &mut rng),
+                q: opt(active && targets.q, h, qd, &mut rng),
+                k: opt(active && targets.k, h, kvd, &mut rng),
+                v: opt(active && targets.v, h, kvd, &mut rng),
+                gate: opt(active && targets.gate, h, qd, &mut rng),
+                o: opt(active && targets.o, qd, h, &mut rng),
+                ff_gate: opt(active && targets.ff_gate, h, inter, &mut rng),
+                ff_up: opt(active && targets.ff_up, h, inter, &mut rng),
+                ff_down: opt(active && targets.ff_down, inter, h, &mut rng),
             });
         }
         Self {
@@ -1325,5 +1378,32 @@ mod tests {
                 assert!((l1[pos * v + j] - l2[pos * v + j]).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn layer_band_o_proj_only_matches_early_stop_and_export_count() {
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 21);
+        let mut lora = GlimmerLora::init_layers(&cfg, 2, 3, 8, 16.0, &GlimmerLoraTargets::o_proj_only(), 3);
+        let mut rng = ChaCha8Rng::seed_from_u64(55);
+        lora.for_each_mut(|m| {
+            for b in &mut m.b {
+                *b = (rng.next_u32() as f32 / u32::MAX as f32 * 2.0 - 1.0) * 0.02;
+            }
+        });
+        assert!(!lora.layers[0].has_any());
+        assert!(!lora.layers[1].has_any());
+        assert!(lora.layers[2].o.is_some() && lora.layers[2].q.is_none());
+        assert!(lora.layers[3].o.is_some() && lora.layers[3].ff_down.is_none());
+        // 2 layers * 1 proj (`o_proj`) * 2 tensors (`lora_A`, `lora_B`) = 4 tensors.
+        assert_eq!(lora.export_named().len(), 4);
+
+        let tokens = vec![1, 5, 9, 13, 2];
+        let mask = vec![false, true, true, true, false];
+        let (_, _, grads) = body.forward_loss_and_grads(&tokens, &mask, &lora).unwrap();
+        assert!(grads.layers[0].o.is_none() && grads.layers[1].o.is_none());
+        let g3 = grads.layers[3].o.as_ref().unwrap();
+        assert!(g3.b.iter().any(|&v| v.abs() > 0.0));
+        assert!(g3.a.iter().any(|&v| v.abs() > 0.0));
     }
 }

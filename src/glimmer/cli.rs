@@ -70,6 +70,13 @@ pub struct GlimmerSftCli {
     pub grad_clip: f64,
     #[arg(long, default_value_t = 0.0)]
     pub weight_decay: f64,
+    /// Inclusive layer band (`start-end`, e.g. `48-51` for House Extra or `40-47` for Register Kit).
+    /// Defaults to all layers when omitted.
+    #[arg(long)]
+    pub layers: Option<String>,
+    /// Adapt `self_attn.o_proj` only (House Extra / Register Kit recipe)
+    #[arg(long)]
+    pub o_proj_only: bool,
     #[arg(long)]
     pub attn_only: bool,
     #[arg(long, default_value_t = 42)]
@@ -317,12 +324,18 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         bail!("no rows in {}", a.rows.display());
     }
     let body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
-    let targets = if a.attn_only {
+    let targets = if a.o_proj_only {
+        GlimmerLoraTargets::o_proj_only()
+    } else if a.attn_only {
         GlimmerLoraTargets::attn_only()
     } else {
         GlimmerLoraTargets::all()
     };
-    let mut lora = GlimmerLora::init(&cfg, a.rank, a.alpha, &targets, a.seed);
+    let (l_start, l_end) = match a.layers.as_deref() {
+        Some(spec) => parse_layer_range(spec, cfg.num_hidden_layers)?,
+        None => (0, cfg.num_hidden_layers - 1),
+    };
+    let mut lora = GlimmerLora::init_layers(&cfg, l_start, l_end, a.rank, a.alpha, &targets, a.seed);
     let mut opt = GlimmerAdamW::zeros_like(&lora);
     let scfg = GlimmerSitConfig {
         lr: a.lr,
@@ -360,8 +373,23 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         "steps": steps,
         "first_loss": first_loss.unwrap_or(0.0),
         "last_loss": last_loss,
+        "layers": format!("{l_start}-{l_end}"),
+        "o_proj_only": a.o_proj_only,
         "out": a.out.display().to_string(),
     }))
+}
+
+fn parse_layer_range(spec: &str, num_layers: usize) -> Result<(usize, usize)> {
+    let (lo_s, hi_s) = match spec.split_once('-') {
+        Some((l, h)) => (l.trim(), h.trim()),
+        None => (spec.trim(), spec.trim()),
+    };
+    let lo: usize = lo_s.parse().with_context(|| format!("bad layer start {lo_s:?} in {spec:?}"))?;
+    let hi: usize = hi_s.parse().with_context(|| format!("bad layer end {hi_s:?} in {spec:?}"))?;
+    if lo > hi || hi >= num_layers {
+        bail!("invalid layer range {lo}..={hi} for num_hidden_layers={num_layers}");
+    }
+    Ok((lo, hi))
 }
 
 fn load_sit_rows(path: &Path) -> Result<Vec<GlimmerSitRow>> {
