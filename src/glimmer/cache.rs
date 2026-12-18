@@ -16,7 +16,7 @@ use safetensors::tensor::{Dtype as StDtype, TensorView};
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
-use crate::glimmer::body::{GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads};
+use crate::glimmer::body::{GlimmerBackend, GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads};
 use crate::glimmer::config::GlimmerConfig;
 use crate::glimmer::load::ShardedSafetensors;
 use crate::glimmer::sit::GlimmerSitRow;
@@ -119,8 +119,9 @@ pub fn build_hidden_cache(
     rows: &[GlimmerSitRow],
     split_layer: usize,
     out_dir: &Path,
+    backend: GlimmerBackend<'_>,
 ) -> Result<()> {
-    use crate::glimmer::body::{forward_embed_norm, forward_one_layer_f64, Bf16Mat};
+    use crate::glimmer::body::{forward_embed_norm, forward_one_layer_on, Bf16Mat};
     cfg.validate()?;
     if split_layer == 0 || split_layer >= cfg.num_hidden_layers {
         bail!(
@@ -146,11 +147,19 @@ pub fn build_hidden_cache(
     drop(embed);
 
     for l in 0..split_layer {
+        let t0 = std::time::Instant::now();
         let layer = load_single_layer(&mut st, cfg, l)?;
         for (ri, r) in rows.iter().enumerate() {
-            states[ri] = forward_one_layer_f64(cfg, &layer, l, r.ids.len(), &states[ri], None, None);
+            states[ri] =
+                forward_one_layer_on(cfg, &layer, l, r.ids.len(), &states[ri], None, None, backend)?;
         }
-        eprintln!("glimmer-cache layer={l}/{} done", split_layer - 1);
+        // Release streamed layer weights from GPU before loading the next layer (peak ≈ 1 layer).
+        backend.clear_weight_cache();
+        eprintln!(
+            "glimmer-cache layer={l}/{} done in {:.2}s",
+            split_layer - 1,
+            t0.elapsed().as_secs_f64()
+        );
     }
 
     write_hidden_cache(out_dir, split_layer, h, rows, &states)
@@ -277,12 +286,22 @@ impl GlimmerTail {
         lora: &GlimmerLora,
         keep_lora: Option<&GlimmerLora>,
     ) -> Result<(f64, usize, GlimmerLoraGrads)> {
+        self.forward_loss_and_grads_on(row, lora, keep_lora, GlimmerBackend::Cpu)
+    }
+
+    pub fn forward_loss_and_grads_on(
+        &self,
+        row: &CachedHiddenRow,
+        lora: &GlimmerLora,
+        keep_lora: Option<&GlimmerLora>,
+        backend: GlimmerBackend<'_>,
+    ) -> Result<(f64, usize, GlimmerLoraGrads)> {
         let h0: Vec<f64> = row
             .h_bf16
             .iter()
             .map(|&b| bf16::from_bits(b).to_f32() as f64)
             .collect();
-        crate::glimmer::body::tail_loss_and_grads(
+        crate::glimmer::body::tail_loss_and_grads_on(
             &self.cfg,
             self.start_layer,
             &self.layers,
@@ -293,6 +312,7 @@ impl GlimmerTail {
             &h0,
             lora,
             keep_lora,
+            backend,
         )
     }
 }

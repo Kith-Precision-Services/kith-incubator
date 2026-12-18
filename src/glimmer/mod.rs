@@ -23,8 +23,8 @@ pub mod sit;
 pub mod template;
 
 pub use body::{
-    GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads, GlimmerLoraTargets, LayerLora,
-    LayerLoraGrads,
+    GlimmerBackend, GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads, GlimmerLoraTargets,
+    LayerLora, LayerLoraGrads,
 };
 pub use cache::{build_hidden_cache, load_hidden_cache, CachedHiddenRow, GlimmerTail};
 pub use cli::{run_cache_cli, run_sft_cli, run_translate_cli, GlimmerCacheCli, GlimmerSftCli, GlimmerTranslateCli};

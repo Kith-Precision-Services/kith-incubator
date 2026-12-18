@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use safetensors::tensor::{Dtype as StDtype, TensorView};
 use serde::{Deserialize, Serialize};
 
-use crate::glimmer::body::{GlimmerBody, GlimmerLora, GlimmerLoraGrads};
+use crate::glimmer::body::{GlimmerBackend, GlimmerBody, GlimmerLora, GlimmerLoraGrads};
 use crate::glimmer::cache::{CachedHiddenRow, GlimmerTail};
 use crate::glimmer::orth::OrthSubspace;
 
@@ -209,6 +209,20 @@ pub fn run_glimmer_tail_sft_step(
     keep_lora: Option<&GlimmerLora>,
     orth: Option<&OrthSubspace>,
 ) -> Result<f64> {
+    run_glimmer_tail_sft_step_on(tail, lora, opt, batch, cfg, keep_lora, orth, GlimmerBackend::Cpu)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_glimmer_tail_sft_step_on(
+    tail: &GlimmerTail,
+    lora: &mut GlimmerLora,
+    opt: &mut GlimmerAdamW,
+    batch: &[CachedHiddenRow],
+    cfg: &GlimmerSitConfig,
+    keep_lora: Option<&GlimmerLora>,
+    orth: Option<&OrthSubspace>,
+    backend: GlimmerBackend<'_>,
+) -> Result<f64> {
     if batch.is_empty() {
         return Ok(0.0);
     }
@@ -216,7 +230,7 @@ pub fn run_glimmer_tail_sft_step(
     let mut total_loss = 0.0f64;
     let mut used = 0usize;
     for row in batch {
-        let (loss, n_sup, grads) = tail.forward_loss_and_grads(row, lora, keep_lora)?;
+        let (loss, n_sup, grads) = tail.forward_loss_and_grads_on(row, lora, keep_lora, backend)?;
         if n_sup > 0 {
             accum.add_scaled(&grads, 1.0);
             total_loss += loss;

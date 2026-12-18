@@ -12,12 +12,12 @@ use clap::Args;
 use serde_json::{json, Map, Value};
 use tokenizers::Tokenizer;
 
-use crate::glimmer::body::{GlimmerBody, GlimmerLora, GlimmerLoraTargets};
+use crate::glimmer::body::{GlimmerBackend, GlimmerBody, GlimmerLora, GlimmerLoraTargets};
 use crate::glimmer::cache::{build_hidden_cache, load_hidden_cache, load_sit_rows_file, GlimmerTail};
 use crate::glimmer::config::GlimmerConfig;
 use crate::glimmer::orth::{load_lora_safetensors, OrthSubspace};
 use crate::glimmer::sit::{
-    run_glimmer_sft_step, run_glimmer_tail_sft_step, save_lora_safetensors, GlimmerAdamW,
+    run_glimmer_sft_step, run_glimmer_tail_sft_step_on, save_lora_safetensors, GlimmerAdamW,
     GlimmerSitConfig,
 };
 use crate::glimmer::template::{render_conversation, ChatMessage, RenderedTurn, ToolCall};
@@ -36,6 +36,9 @@ pub struct GlimmerCacheCli {
     /// Output directory receiving `hid.safetensors` and `meta.json`
     #[arg(long)]
     pub out_dir: PathBuf,
+    /// Compute backend: `metal` (default on macOS) or `cpu`
+    #[arg(long, default_value = if cfg!(target_os = "macos") { "metal" } else { "cpu" })]
+    pub device: String,
 }
 
 #[derive(Args)]
@@ -118,6 +121,9 @@ pub struct GlimmerSftCli {
     pub o_proj_only: bool,
     #[arg(long)]
     pub attn_only: bool,
+    /// Compute backend: `metal` (default on macOS) or `cpu`
+    #[arg(long, default_value = if cfg!(target_os = "macos") { "metal" } else { "cpu" })]
+    pub device: String,
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
 }
@@ -353,13 +359,56 @@ pub fn run_translate_cli(a: GlimmerTranslateCli) -> Result<Value> {
     }))
 }
 
+enum OwnedBackend {
+    Cpu,
+    #[cfg(target_os = "macos")]
+    Metal(crate::glimmer::metal_mm::GlimmerMetal),
+}
+
+impl OwnedBackend {
+    fn open(device: &str) -> Result<Self> {
+        match device.to_ascii_lowercase().as_str() {
+            "cpu" => Ok(OwnedBackend::Cpu),
+            "metal" => {
+                #[cfg(target_os = "macos")]
+                {
+                    Ok(OwnedBackend::Metal(crate::glimmer::metal_mm::GlimmerMetal::new()?))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    bail!("--device metal is only available on macOS")
+                }
+            }
+            other => bail!("unsupported --device {other:?}; expected `metal` or `cpu`"),
+        }
+    }
+
+    fn as_ref(&self) -> GlimmerBackend<'_> {
+        match self {
+            OwnedBackend::Cpu => GlimmerBackend::Cpu,
+            #[cfg(target_os = "macos")]
+            OwnedBackend::Metal(m) => GlimmerBackend::Metal(m),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            OwnedBackend::Cpu => "cpu",
+            #[cfg(target_os = "macos")]
+            OwnedBackend::Metal(_) => "metal",
+        }
+    }
+}
+
 pub fn run_cache_cli(a: GlimmerCacheCli) -> Result<Value> {
     let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
     let rows = load_sit_rows_file(&a.rows)?;
-    build_hidden_cache(&a.model_dir, &cfg, &rows, a.split_layer, &a.out_dir)?;
+    let backend = OwnedBackend::open(&a.device)?;
+    build_hidden_cache(&a.model_dir, &cfg, &rows, a.split_layer, &a.out_dir, backend.as_ref())?;
     Ok(json!({
         "ok": true,
         "verb": "glimmer-cache",
+        "device": backend.name(),
         "model_dir": a.model_dir.display().to_string(),
         "split_layer": a.split_layer,
         "rows": rows.len(),
@@ -407,6 +456,7 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         ..Default::default()
     };
 
+    let backend = OwnedBackend::open(&a.device)?;
     let mut steps = 0usize;
     let mut first_loss = None;
     let mut last_loss = 0.0f64;
@@ -426,7 +476,8 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         let tail = GlimmerTail::load_from_dir(&a.model_dir, cfg.clone(), split_layer)?;
         for epoch in 0..a.epochs {
             for chunk in cached_rows.chunks(a.grad_accum) {
-                let loss = run_glimmer_tail_sft_step(
+                let t0 = std::time::Instant::now();
+                let loss = run_glimmer_tail_sft_step_on(
                     &tail,
                     &mut lora,
                     &mut opt,
@@ -434,13 +485,20 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
                     &scfg,
                     keep_lora.as_ref(),
                     orth_sub.as_ref(),
+                    backend.as_ref(),
                 )?;
                 steps += 1;
                 if first_loss.is_none() {
                     first_loss = Some(loss);
                 }
                 last_loss = loss;
-                eprintln!("glimmer-sft(tail@{split_layer}) epoch={} step={} loss={loss:.5}", epoch + 1, steps);
+                eprintln!(
+                    "glimmer-sft(tail@{split_layer}, {}) epoch={} step={} loss={loss:.5} ({:.2}s)",
+                    backend.name(),
+                    epoch + 1,
+                    steps,
+                    t0.elapsed().as_secs_f64()
+                );
             }
         }
     } else {
@@ -456,7 +514,7 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         let body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
         for epoch in 0..a.epochs {
             for chunk in rows.chunks(a.grad_accum) {
-                let loss = if keep_lora.is_some() || orth_sub.is_some() {
+                let loss = if keep_lora.is_some() || orth_sub.is_some() || backend.name() == "metal" {
                     let tail = GlimmerTail::from_body(&body, 0);
                     let cached: Vec<_> = chunk
                         .iter()
@@ -469,7 +527,7 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    run_glimmer_tail_sft_step(
+                    run_glimmer_tail_sft_step_on(
                         &tail,
                         &mut lora,
                         &mut opt,
@@ -477,6 +535,7 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
                         &scfg,
                         keep_lora.as_ref(),
                         orth_sub.as_ref(),
+                        backend.as_ref(),
                     )?
                 } else {
                     run_glimmer_sft_step(&body, &mut lora, &mut opt, chunk, &scfg)?
@@ -486,7 +545,7 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
                     first_loss = Some(loss);
                 }
                 last_loss = loss;
-                eprintln!("glimmer-sft epoch={} step={} loss={loss:.5}", epoch + 1, steps);
+                eprintln!("glimmer-sft({}) epoch={} step={} loss={loss:.5}", backend.name(), epoch + 1, steps);
             }
         }
     }
@@ -503,6 +562,7 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
     Ok(json!({
         "ok": true,
         "verb": "glimmer-sft",
+        "device": backend.name(),
         "model_dir": a.model_dir.display().to_string(),
         "rows": n_rows,
         "epochs": a.epochs,

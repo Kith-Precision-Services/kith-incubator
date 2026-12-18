@@ -31,6 +31,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::glimmer::config::GlimmerConfig;
 use crate::glimmer::load::ShardedSafetensors;
+#[cfg(target_os = "macos")]
+use crate::glimmer::metal_mm::GlimmerMetal;
+
+/// Compute backend for BF16 linear projections inside Muse Glimmer 1.5.
+#[derive(Clone, Copy)]
+pub enum GlimmerBackend<'a> {
+    Cpu,
+    #[cfg(target_os = "macos")]
+    Metal(&'a GlimmerMetal),
+}
+
+impl<'a> GlimmerBackend<'a> {
+    /// Release any cached GPU weight buffers (no-op on CPU).
+    pub fn clear_weight_cache(&self) {
+        match self {
+            GlimmerBackend::Cpu => {}
+            #[cfg(target_os = "macos")]
+            GlimmerBackend::Metal(m) => m.clear_weight_cache(),
+        }
+    }
+}
 
 /// Dense weight matrix stored compactly in BF16 (`[out_dim, in_dim]` row-major).
 #[derive(Clone, Debug)]
@@ -97,6 +118,31 @@ impl Bf16Mat {
                     dxr[c] += g * bf16::from_bits(wr[c]).to_f32() as f64;
                 }
             }
+        }
+    }
+
+    pub fn matmul_t_on(&self, x: &[f64], t: usize, backend: GlimmerBackend<'_>) -> Result<Vec<f64>> {
+        match backend {
+            GlimmerBackend::Cpu => Ok(self.matmul_t(x, t)),
+            #[cfg(target_os = "macos")]
+            GlimmerBackend::Metal(m) => m.matmul_t(x, &self.data, t, self.out_dim, self.in_dim),
+        }
+    }
+
+    pub fn matmul_add_dx_on(
+        &self,
+        dy: &[f64],
+        t: usize,
+        dx: &mut [f64],
+        backend: GlimmerBackend<'_>,
+    ) -> Result<()> {
+        match backend {
+            GlimmerBackend::Cpu => {
+                self.matmul_add_dx(dy, t, dx);
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            GlimmerBackend::Metal(m) => m.matmul_add_dx(dy, &self.data, t, self.out_dim, self.in_dim, dx),
         }
     }
 }
@@ -358,6 +404,21 @@ pub(crate) fn forward_embed_norm(
 }
 
 /// Shared single-layer forward pass (no backward cache) used by streaming `glimmer-cache`.
+pub(crate) fn forward_one_layer_on(
+    cfg: &GlimmerConfig,
+    layer: &GlimmerLayer,
+    layer_idx: usize,
+    t: usize,
+    x: &[f64],
+    lora: Option<&LayerLora>,
+    keep: Option<&LayerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<Vec<f64>> {
+    let (y, _) = forward_layer_inner(cfg, layer, layer_idx, t, x, lora, keep, backend)?;
+    Ok(y)
+}
+
+#[cfg(test)]
 pub(crate) fn forward_one_layer_f64(
     cfg: &GlimmerConfig,
     layer: &GlimmerLayer,
@@ -367,8 +428,7 @@ pub(crate) fn forward_one_layer_f64(
     lora: Option<&LayerLora>,
     keep: Option<&LayerLora>,
 ) -> Vec<f64> {
-    let (y, _) = forward_layer_inner(cfg, layer, layer_idx, t, x, lora, keep);
-    y
+    forward_one_layer_on(cfg, layer, layer_idx, t, x, lora, keep, GlimmerBackend::Cpu).unwrap()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -380,7 +440,8 @@ fn forward_layer_inner(
     x: &[f64],
     ll: Option<&LayerLora>,
     kl: Option<&LayerLora>,
-) -> (Vec<f64>, LayerCache) {
+    backend: GlimmerBackend<'_>,
+) -> Result<(Vec<f64>, LayerCache)> {
     let h = cfg.hidden_size;
     let qd = cfg.q_dim();
     let kvd = cfg.kv_dim();
@@ -394,10 +455,10 @@ fn forward_layer_inner(
     let inp_sa = x.to_vec();
     let attn_inp = rms_norm_forward(&inp_sa, Some(&layer.input_norm), cfg.rms_norm_eps, t, h);
 
-    let mut q = layer.q_proj.matmul_t(&attn_inp, t);
-    let mut k = layer.k_proj.matmul_t(&attn_inp, t);
-    let mut v = layer.v_proj.matmul_t(&attn_inp, t);
-    let mut gate_pre = layer.gate_proj.matmul_t(&attn_inp, t);
+    let mut q = layer.q_proj.matmul_t_on(&attn_inp, t, backend)?;
+    let mut k = layer.k_proj.matmul_t_on(&attn_inp, t, backend)?;
+    let mut v = layer.v_proj.matmul_t_on(&attn_inp, t, backend)?;
+    let mut gate_pre = layer.gate_proj.matmul_t_on(&attn_inp, t, backend)?;
     for src in [ll, kl].into_iter().flatten() {
         if let Some(m) = &src.q {
             m.add_forward(&attn_inp, t, &mut q);
@@ -468,7 +529,7 @@ fn forward_layer_inner(
 
     let gate: Vec<f64> = gate_pre.iter().map(|&z| sigmoid(z)).collect();
     let gated: Vec<f64> = (0..t * qd).map(|idx| attn_out[idx] * gate[idx]).collect();
-    let mut ao = layer.o_proj.matmul_t(&gated, t);
+    let mut ao = layer.o_proj.matmul_t_on(&gated, t, backend)?;
     for src in [ll, kl].into_iter().flatten() {
         if let Some(m) = &src.o {
             m.add_forward(&gated, t, &mut ao);
@@ -478,8 +539,8 @@ fn forward_layer_inner(
     let ffn_inp: Vec<f64> = (0..t * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
 
     let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, t, h);
-    let mut fg = layer.ff_gate_proj.matmul_t(&fn_in, t);
-    let mut fu = layer.ff_up_proj.matmul_t(&fn_in, t);
+    let mut fg = layer.ff_gate_proj.matmul_t_on(&fn_in, t, backend)?;
+    let mut fu = layer.ff_up_proj.matmul_t_on(&fn_in, t, backend)?;
     for src in [ll, kl].into_iter().flatten() {
         if let Some(m) = &src.ff_gate {
             m.add_forward(&fn_in, t, &mut fg);
@@ -491,7 +552,7 @@ fn forward_layer_inner(
     let fm: Vec<f64> = (0..t * inter)
         .map(|idx| fg[idx] * sigmoid(fg[idx]) * fu[idx])
         .collect();
-    let mut fo = layer.ff_down_proj.matmul_t(&fm, t);
+    let mut fo = layer.ff_down_proj.matmul_t_on(&fm, t, backend)?;
     for src in [ll, kl].into_iter().flatten() {
         if let Some(m) = &src.ff_down {
             m.add_forward(&fm, t, &mut fo);
@@ -500,7 +561,7 @@ fn forward_layer_inner(
     let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, t, h);
     let out: Vec<f64> = (0..t * h).map(|idx| ffn_inp[idx] + fo_norm[idx]).collect();
 
-    (
+    Ok((
         out,
         LayerCache {
             inp_sa,
@@ -521,7 +582,34 @@ fn forward_layer_inner(
             fm,
             fo,
         },
-    )
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_tail_hidden_with_cache(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    t: usize,
+    h0: &[f64],
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<ForwardCache> {
+    let mut x = h0.to_vec();
+    let mut layer_caches = Vec::with_capacity(layers.len());
+    for (offset, layer) in layers.iter().enumerate() {
+        let l = start_layer + offset;
+        let ll = lora.map(|a| &a.layers[l]);
+        let kl = keep_lora.map(|a| &a.layers[l]);
+        let (next_x, lc) = forward_layer_inner(cfg, layer, l, t, &x, ll, kl, backend)?;
+        x = next_x;
+        layer_caches.push(lc);
+    }
+    Ok(ForwardCache {
+        pre_out_norm: x,
+        layers: layer_caches,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,18 +625,17 @@ fn forward_tail_with_cache(
     keep_lora: Option<&GlimmerLora>,
 ) -> Result<(Vec<f64>, ForwardCache)> {
     let h = cfg.hidden_size;
-    let mut x = h0.to_vec();
-    let mut layer_caches = Vec::with_capacity(layers.len());
-    for (offset, layer) in layers.iter().enumerate() {
-        let l = start_layer + offset;
-        let ll = lora.map(|a| &a.layers[l]);
-        let kl = keep_lora.map(|a| &a.layers[l]);
-        let (next_x, lc) = forward_layer_inner(cfg, layer, l, t, &x, ll, kl);
-        x = next_x;
-        layer_caches.push(lc);
-    }
-    let pre_out_norm = x;
-    let out_normed = rms_norm_forward(&pre_out_norm, Some(output_norm), cfg.rms_norm_eps, t, h);
+    let cache = forward_tail_hidden_with_cache(
+        cfg,
+        start_layer,
+        layers,
+        t,
+        h0,
+        lora,
+        keep_lora,
+        GlimmerBackend::Cpu,
+    )?;
+    let out_normed = rms_norm_forward(&cache.pre_out_norm, Some(output_norm), cfg.rms_norm_eps, t, h);
     let mut logits = lm_head.matmul_t(&out_normed, t);
     let om = cfg.output_multiplier;
     let cap = cfg.final_logit_softcapping;
@@ -559,13 +646,7 @@ fn forward_tail_with_cache(
         }
         *l = z;
     }
-    Ok((
-        logits,
-        ForwardCache {
-            pre_out_norm,
-            layers: layer_caches,
-        },
-    ))
+    Ok((logits, cache))
 }
 
 /// Shared tail forward + exact analytical backward used by both `GlimmerBody` (`start_layer = 0`)
@@ -583,6 +664,38 @@ pub(crate) fn tail_loss_and_grads(
     lora: &GlimmerLora,
     keep_lora: Option<&GlimmerLora>,
 ) -> Result<(f64, usize, GlimmerLoraGrads)> {
+    tail_loss_and_grads_on(
+        cfg,
+        start_layer,
+        layers,
+        output_norm,
+        lm_head,
+        tokens,
+        loss_mask,
+        h0,
+        lora,
+        keep_lora,
+        GlimmerBackend::Cpu,
+    )
+}
+
+/// Backend-parameterized tail forward + backward (`Cpu` or `Metal`).
+/// Evaluates `lm_head` strictly on supervised positions (`loss_mask[pos] == true`), skipping
+/// prompt positions entirely with zero mathematical change.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_loss_and_grads_on(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    lm_head: &Bf16Mat,
+    tokens: &[u32],
+    loss_mask: &[bool],
+    h0: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<(f64, usize, GlimmerLoraGrads)> {
     let t = tokens.len();
     if t < 2 {
         bail!("need at least 2 tokens for causal LM loss");
@@ -590,60 +703,81 @@ pub(crate) fn tail_loss_and_grads(
     if loss_mask.len() != t {
         bail!("loss_mask len ({}) != tokens len ({t})", loss_mask.len());
     }
-    let n_sup = loss_mask[..t - 1].iter().filter(|&&m| m).count();
+    let sup_positions: Vec<usize> = (0..t - 1).filter(|&p| loss_mask[p]).collect();
+    let n_sup = sup_positions.len();
     let mut grads = GlimmerLoraGrads::zeros_like(lora);
     if n_sup == 0 {
         return Ok((0.0, 0, grads));
     }
 
-    let (logits, cache) =
-        forward_tail_with_cache(cfg, start_layer, layers, output_norm, lm_head, t, h0, Some(lora), keep_lora)?;
+    let cache = forward_tail_hidden_with_cache(
+        cfg,
+        start_layer,
+        layers,
+        t,
+        h0,
+        Some(lora),
+        keep_lora,
+        backend,
+    )?;
     let v = cfg.vocab_size;
     let h = cfg.hidden_size;
-    let inv_n = 1.0 / (n_sup as f64);
-    let mut total_loss = 0.0f64;
+    let out_normed = rms_norm_forward(&cache.pre_out_norm, Some(output_norm), cfg.rms_norm_eps, t, h);
 
-    let mut d_h = vec![0.0f64; t * h];
-    for pos in 0..t - 1 {
-        if !loss_mask[pos] {
-            continue;
-        }
+    // Run `lm_head` strictly on supervised positions (massive win on 202k vocab!).
+    let mut sup_in = Vec::with_capacity(n_sup * h);
+    for &pos in &sup_positions {
         let target = tokens[pos + 1] as usize;
         if target >= v {
             bail!("target token {target} out of vocab {v}");
         }
-        let row = &logits[pos * v..(pos + 1) * v];
+        sup_in.extend_from_slice(&out_normed[pos * h..(pos + 1) * h]);
+    }
+    let mut sup_logits = lm_head.matmul_t_on(&sup_in, n_sup, backend)?;
+    let om = cfg.output_multiplier;
+    let cap = cfg.final_logit_softcapping;
+    for l in &mut sup_logits {
+        let mut z = *l * om;
+        if cap > 0.0 {
+            z = cap * (z / cap).tanh();
+        }
+        *l = z;
+    }
+
+    let inv_n = 1.0 / (n_sup as f64);
+    let mut total_loss = 0.0f64;
+    let mut d_sup_logits = vec![0.0f64; n_sup * v];
+    for (si, &pos) in sup_positions.iter().enumerate() {
+        let target = tokens[pos + 1] as usize;
+        let row = &sup_logits[si * v..(si + 1) * v];
         let max_l = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mut probs = vec![0.0f64; v];
         let mut sum_exp = 0.0f64;
+        let d_row = &mut d_sup_logits[si * v..(si + 1) * v];
         for j in 0..v {
             let e = (row[j] - max_l).exp();
-            probs[j] = e;
+            d_row[j] = e;
             sum_exp += e;
         }
         let inv_s = 1.0 / sum_exp;
-        for p in &mut probs {
-            *p *= inv_s;
+        for d in d_row.iter_mut() {
+            *d *= inv_s;
         }
-        total_loss += -probs[target].max(1e-30).ln();
-
-        let mut d_row = probs;
+        total_loss += -d_row[target].max(1e-30).ln();
         d_row[target] -= 1.0;
-        for g in &mut d_row {
-            *g *= inv_n;
-        }
-        let cap = cfg.final_logit_softcapping;
-        if cap > 0.0 {
-            for j in 0..v {
+        for j in 0..v {
+            let mut g = d_row[j] * inv_n;
+            if cap > 0.0 {
                 let s = row[j] / cap;
-                d_row[j] *= 1.0 - s * s;
+                g *= 1.0 - s * s;
             }
+            d_row[j] = g * om;
         }
-        let om = cfg.output_multiplier;
-        for g in &mut d_row {
-            *g *= om;
-        }
-        lm_head.matmul_add_dx(&d_row, 1, &mut d_h[pos * h..(pos + 1) * h]);
+    }
+    let mut d_sup_h = vec![0.0f64; n_sup * h];
+    lm_head.matmul_add_dx_on(&d_sup_logits, n_sup, &mut d_sup_h, backend)?;
+    let mut d_h = vec![0.0f64; t * h];
+    for (si, &pos) in sup_positions.iter().enumerate() {
+        d_h[pos * h..(pos + 1) * h].copy_from_slice(&d_sup_h[si * h..(si + 1) * h]);
     }
 
     let mut d_x = vec![0.0f64; t * h];
@@ -694,7 +828,7 @@ pub(crate) fn tail_loss_and_grads(
         let mut d_ffn_inp = d_x.clone();
 
         let mut d_fm = vec![0.0f64; t * inter];
-        layer.ff_down_proj.matmul_add_dx(&d_fo, t, &mut d_fm);
+        layer.ff_down_proj.matmul_add_dx_on(&d_fo, t, &mut d_fm, backend)?;
         if let (Some(a), Some(g)) = (&ll.ff_down, &mut lg.ff_down) {
             a.backward(&lc.fm, &d_fo, t, &mut d_fm, g);
         }
@@ -713,8 +847,8 @@ pub(crate) fn tail_loss_and_grads(
         }
 
         let mut d_fn_in = vec![0.0f64; t * h];
-        layer.ff_gate_proj.matmul_add_dx(&d_fg, t, &mut d_fn_in);
-        layer.ff_up_proj.matmul_add_dx(&d_fu, t, &mut d_fn_in);
+        layer.ff_gate_proj.matmul_add_dx_on(&d_fg, t, &mut d_fn_in, backend)?;
+        layer.ff_up_proj.matmul_add_dx_on(&d_fu, t, &mut d_fn_in, backend)?;
         if let (Some(a), Some(g)) = (&ll.ff_gate, &mut lg.ff_gate) {
             a.backward(&lc.fn_in, &d_fg, t, &mut d_fn_in, g);
         }
@@ -735,7 +869,7 @@ pub(crate) fn tail_loss_and_grads(
         let mut d_inp_sa = d_ffn_inp;
 
         let mut d_gated = vec![0.0f64; t * qd];
-        layer.o_proj.matmul_add_dx(&d_ao, t, &mut d_gated);
+        layer.o_proj.matmul_add_dx_on(&d_ao, t, &mut d_gated, backend)?;
         if let (Some(a), Some(g)) = (&ll.o, &mut lg.o) {
             a.backward(&lc.gated, &d_ao, t, &mut d_gated, g);
         }
@@ -827,10 +961,10 @@ pub(crate) fn tail_loss_and_grads(
         rms_norm_backward(&lc.k, None, cfg.rms_norm_eps, t * n_kv, hd, &d_kn, &mut d_k);
 
         let mut d_attn_inp = vec![0.0f64; t * h];
-        layer.q_proj.matmul_add_dx(&d_q, t, &mut d_attn_inp);
-        layer.k_proj.matmul_add_dx(&d_k, t, &mut d_attn_inp);
-        layer.v_proj.matmul_add_dx(&d_v, t, &mut d_attn_inp);
-        layer.gate_proj.matmul_add_dx(&d_gate_pre, t, &mut d_attn_inp);
+        layer.q_proj.matmul_add_dx_on(&d_q, t, &mut d_attn_inp, backend)?;
+        layer.k_proj.matmul_add_dx_on(&d_k, t, &mut d_attn_inp, backend)?;
+        layer.v_proj.matmul_add_dx_on(&d_v, t, &mut d_attn_inp, backend)?;
+        layer.gate_proj.matmul_add_dx_on(&d_gate_pre, t, &mut d_attn_inp, backend)?;
         if let (Some(a), Some(g)) = (&ll.q, &mut lg.q) {
             a.backward(&lc.attn_inp, &d_q, t, &mut d_attn_inp, g);
         }
