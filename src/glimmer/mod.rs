@@ -12,9 +12,13 @@
 //! - Clean LoRA forward, exact analytical backward, AdamW SFT sit, and safetensors adapter export.
 
 pub mod body;
+pub mod cache;
 pub mod cli;
 pub mod config;
 pub mod load;
+#[cfg(target_os = "macos")]
+pub mod metal_mm;
+pub mod orth;
 pub mod sit;
 pub mod template;
 
@@ -22,10 +26,14 @@ pub use body::{
     GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads, GlimmerLoraTargets, LayerLora,
     LayerLoraGrads,
 };
-pub use cli::{run_sft_cli, run_translate_cli, GlimmerSftCli, GlimmerTranslateCli};
+pub use cache::{build_hidden_cache, load_hidden_cache, CachedHiddenRow, GlimmerTail};
+pub use cli::{run_cache_cli, run_sft_cli, run_translate_cli, GlimmerCacheCli, GlimmerSftCli, GlimmerTranslateCli};
 pub use config::{GlimmerConfig, LayerKind};
 pub use load::ShardedSafetensors;
-pub use sit::{run_glimmer_sft_step, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
+#[cfg(target_os = "macos")]
+pub use metal_mm::GlimmerMetal;
+pub use orth::{load_lora_safetensors, OrthSubspace};
+pub use sit::{run_glimmer_sft_step, run_glimmer_tail_sft_step, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
 pub use template::{
     escape_attr, escape_header, escape_text, render_atem_call, render_conversation, ChatMessage,
     RenderedTurn, ToolCall,

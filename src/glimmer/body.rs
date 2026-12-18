@@ -289,320 +289,31 @@ impl GlimmerBody {
         loss_mask: &[bool],
         lora: &GlimmerLora,
     ) -> Result<(f64, usize, GlimmerLoraGrads)> {
-        let t = tokens.len();
-        if t < 2 {
-            bail!("need at least 2 tokens for causal LM loss");
-        }
-        if loss_mask.len() != t {
-            bail!("loss_mask len ({}) != tokens len ({t})", loss_mask.len());
-        }
-        let n_sup = loss_mask[..t - 1].iter().filter(|&&m| m).count();
-        let mut grads = GlimmerLoraGrads::zeros_like(lora);
-        if n_sup == 0 {
-            return Ok((0.0, 0, grads));
-        }
+        self.forward_loss_and_grads_with_keep(tokens, loss_mask, lora, None)
+    }
 
-        let (logits, cache) = self.forward_with_cache(tokens, Some(lora))?;
-        let v = self.cfg.vocab_size;
-        let h = self.cfg.hidden_size;
-        let inv_n = 1.0 / (n_sup as f64);
-        let mut total_loss = 0.0f64;
-
-        // d_h_final: [T, H]
-        let mut d_h = vec![0.0f64; t * h];
-        for pos in 0..t - 1 {
-            if !loss_mask[pos] {
-                continue;
-            }
-            let target = tokens[pos + 1] as usize;
-            if target >= v {
-                bail!("target token {target} out of vocab {v}");
-            }
-            let row = &logits[pos * v..(pos + 1) * v];
-            let max_l = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mut probs = vec![0.0f64; v];
-            let mut sum_exp = 0.0f64;
-            for j in 0..v {
-                let e = (row[j] - max_l).exp();
-                probs[j] = e;
-                sum_exp += e;
-            }
-            let inv_s = 1.0 / sum_exp;
-            for p in &mut probs {
-                *p *= inv_s;
-            }
-            total_loss += -probs[target].max(1e-30).ln();
-
-            // dL/d(softcapped_logit)
-            let mut d_row = probs;
-            d_row[target] -= 1.0;
-            for g in &mut d_row {
-                *g *= inv_n;
-            }
-            // Backprop through softcap: y = cap * tanh(x / cap) -> dy/dx = 1 - (y / cap)^2
-            let cap = self.cfg.final_logit_softcapping;
-            if cap > 0.0 {
-                for j in 0..v {
-                    let s = row[j] / cap;
-                    d_row[j] *= 1.0 - s * s;
-                }
-            }
-            // Backprop through output_multiplier
-            let om = self.cfg.output_multiplier;
-            for g in &mut d_row {
-                *g *= om;
-            }
-            self.lm_head
-                .matmul_add_dx(&d_row, 1, &mut d_h[pos * h..(pos + 1) * h]);
-        }
-
-        // Backprop through final RMSNorm (unshifted)
-        let mut d_x = vec![0.0f64; t * h];
-        rms_norm_backward(
-            &cache.pre_out_norm,
-            Some(&self.output_norm),
-            self.cfg.rms_norm_eps,
-            t,
-            h,
-            &d_h,
-            &mut d_x,
-        );
-
-        let n_heads = self.cfg.num_attention_heads;
-        let n_kv = self.cfg.num_key_value_heads;
-        let hd = self.cfg.head_dim;
-        let qd = self.cfg.q_dim();
-        let kvd = self.cfg.kv_dim();
-        let inter = self.cfg.intermediate_size;
-        let g_size = self.cfg.kv_group_size();
-        let attn_scale = 1.0 / (hd as f64).sqrt();
-
-        let mut first_trainable = self.cfg.num_hidden_layers;
-        for (l, ll) in lora.layers.iter().enumerate() {
-            if ll.has_any() {
-                first_trainable = l;
-                break;
-            }
-        }
-        if first_trainable == self.cfg.num_hidden_layers {
-            return Ok((total_loss * inv_n, n_sup, grads));
-        }
-
-        for l in (first_trainable..self.cfg.num_hidden_layers).rev() {
-            let layer = &self.layers[l];
-            let lc = &cache.layers[l];
-            let ll = &lora.layers[l];
-            let lg = &mut grads.layers[l];
-
-            // h = ffn_inp + post_ffn_norm(fo)
-            let mut d_fo = vec![0.0f64; t * h];
-            rms_norm_backward(
-                &lc.fo,
-                Some(&layer.post_ffn_norm),
-                self.cfg.post_norm_eps,
-                t,
-                h,
-                &d_x,
-                &mut d_fo,
-            );
-            let mut d_ffn_inp = d_x.clone();
-
-            // fo = ff_down(fm)
-            let mut d_fm = vec![0.0f64; t * inter];
-            layer.ff_down_proj.matmul_add_dx(&d_fo, t, &mut d_fm);
-            if let (Some(a), Some(g)) = (&ll.ff_down, &mut lg.ff_down) {
-                a.backward(&lc.fm, &d_fo, t, &mut d_fm, g);
-            }
-
-            // fm = silu(fg) * fu
-            let mut d_fg = vec![0.0f64; t * inter];
-            let mut d_fu = vec![0.0f64; t * inter];
-            for idx in 0..t * inter {
-                let s = sigmoid(lc.fg[idx]);
-                let silu_g = lc.fg[idx] * s;
-                let d_silu = s * (1.0 + lc.fg[idx] * (1.0 - s));
-                d_fu[idx] = d_fm[idx] * silu_g;
-                d_fg[idx] = d_fm[idx] * lc.fu[idx] * d_silu;
-            }
-
-            // fg = ff_gate(fn_in), fu = ff_up(fn_in)
-            let mut d_fn_in = vec![0.0f64; t * h];
-            layer.ff_gate_proj.matmul_add_dx(&d_fg, t, &mut d_fn_in);
-            layer.ff_up_proj.matmul_add_dx(&d_fu, t, &mut d_fn_in);
-            if let (Some(a), Some(g)) = (&ll.ff_gate, &mut lg.ff_gate) {
-                a.backward(&lc.fn_in, &d_fg, t, &mut d_fn_in, g);
-            }
-            if let (Some(a), Some(g)) = (&ll.ff_up, &mut lg.ff_up) {
-                a.backward(&lc.fn_in, &d_fu, t, &mut d_fn_in, g);
-            }
-
-            // pre-FFN norm
-            rms_norm_backward(
-                &lc.ffn_inp,
-                Some(&layer.pre_ffn_norm),
-                self.cfg.rms_norm_eps,
-                t,
-                h,
-                &d_fn_in,
-                &mut d_ffn_inp,
-            );
-
-            // ffn_inp = inp_sa + post_attn_norm(ao)
-            let mut d_ao = vec![0.0f64; t * h];
-            rms_norm_backward(
-                &lc.ao,
-                Some(&layer.post_attn_norm),
-                self.cfg.post_norm_eps,
-                t,
-                h,
-                &d_ffn_inp,
-                &mut d_ao,
-            );
-            let mut d_inp_sa = d_ffn_inp;
-
-            // ao = o_proj(gated)
-            let mut d_gated = vec![0.0f64; t * qd];
-            layer.o_proj.matmul_add_dx(&d_ao, t, &mut d_gated);
-            if let (Some(a), Some(g)) = (&ll.o, &mut lg.o) {
-                a.backward(&lc.gated, &d_ao, t, &mut d_gated, g);
-            }
-
-            // gated = attn_out * gate, gate = sigmoid(gate_pre)
-            let mut d_attn_out = vec![0.0f64; t * qd];
-            let mut d_gate_pre = vec![0.0f64; t * qd];
-            for idx in 0..t * qd {
-                let g = lc.gate[idx];
-                d_attn_out[idx] = d_gated[idx] * g;
-                d_gate_pre[idx] = d_gated[idx] * lc.attn_out[idx] * g * (1.0 - g);
-            }
-
-            // SDPA backward (GQA)
-            let window = if self.cfg.is_sliding(l) {
-                Some(self.cfg.sliding_window)
-            } else {
-                None
-            };
-            let mut d_qr = vec![0.0f64; t * qd];
-            let mut d_kr = vec![0.0f64; t * kvd];
-            let mut d_v = vec![0.0f64; t * kvd];
-            for qh in 0..n_heads {
-                let kvh = qh / g_size;
-                for i in 0..t {
-                    let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
-                    let len = i - s_start + 1;
-                    let mut probs = vec![0.0f64; len];
-                    let mut max_s = f64::NEG_INFINITY;
-                    let q_off = i * qd + qh * hd;
-                    for (idx, j) in (s_start..=i).enumerate() {
-                        let k_off = j * kvd + kvh * hd;
-                        let mut dot = 0.0f64;
-                        for d in 0..hd {
-                            dot += lc.qr[q_off + d] * lc.kr[k_off + d];
-                        }
-                        let s = dot * attn_scale;
-                        probs[idx] = s;
-                        if s > max_s {
-                            max_s = s;
-                        }
-                    }
-                    let mut sum_e = 0.0f64;
-                    for p in &mut probs {
-                        *p = (*p - max_s).exp();
-                        sum_e += *p;
-                    }
-                    let inv_e = 1.0 / sum_e;
-                    for p in &mut probs {
-                        *p *= inv_e;
-                    }
-                    let out_off = i * qd + qh * hd;
-                    let mut d_probs = vec![0.0f64; len];
-                    let mut dot_dp = 0.0f64;
-                    for (idx, j) in (s_start..=i).enumerate() {
-                        let v_off = j * kvd + kvh * hd;
-                        let mut dp = 0.0f64;
-                        for d in 0..hd {
-                            dp += d_attn_out[out_off + d] * lc.v[v_off + d];
-                            d_v[v_off + d] += probs[idx] * d_attn_out[out_off + d];
-                        }
-                        d_probs[idx] = dp;
-                        dot_dp += probs[idx] * dp;
-                    }
-                    for (idx, j) in (s_start..=i).enumerate() {
-                        let ds = probs[idx] * (d_probs[idx] - dot_dp) * attn_scale;
-                        let k_off = j * kvd + kvh * hd;
-                        for d in 0..hd {
-                            d_qr[q_off + d] += ds * lc.kr[k_off + d];
-                            d_kr[k_off + d] += ds * lc.qr[q_off + d];
-                        }
-                    }
-                }
-            }
-
-            // RoPE backward (inverse rotate_half)
-            let (mut d_qn, mut d_kn) = (d_qr, d_kr);
-            if let Some(theta) = self.cfg.rope_theta(l) {
-                apply_rotate_half_rope(&mut d_qn, t, n_heads, hd, theta, true);
-                apply_rotate_half_rope(&mut d_kn, t, n_kv, hd, theta, true);
-            }
-
-            // QK-norm backward (Q scaled by qk_scale_factor, K unscaled)
-            for s in &mut d_qn {
-                *s *= self.cfg.qk_scale_factor;
-            }
-            let mut d_q = vec![0.0f64; t * qd];
-            let mut d_k = vec![0.0f64; t * kvd];
-            rms_norm_backward(
-                &lc.q,
-                None,
-                self.cfg.rms_norm_eps,
-                t * n_heads,
-                hd,
-                &d_qn,
-                &mut d_q,
-            );
-            rms_norm_backward(
-                &lc.k,
-                None,
-                self.cfg.rms_norm_eps,
-                t * n_kv,
-                hd,
-                &d_kn,
-                &mut d_k,
-            );
-
-            // q, k, v, gate projections
-            let mut d_attn_inp = vec![0.0f64; t * h];
-            layer.q_proj.matmul_add_dx(&d_q, t, &mut d_attn_inp);
-            layer.k_proj.matmul_add_dx(&d_k, t, &mut d_attn_inp);
-            layer.v_proj.matmul_add_dx(&d_v, t, &mut d_attn_inp);
-            layer.gate_proj.matmul_add_dx(&d_gate_pre, t, &mut d_attn_inp);
-            if let (Some(a), Some(g)) = (&ll.q, &mut lg.q) {
-                a.backward(&lc.attn_inp, &d_q, t, &mut d_attn_inp, g);
-            }
-            if let (Some(a), Some(g)) = (&ll.k, &mut lg.k) {
-                a.backward(&lc.attn_inp, &d_k, t, &mut d_attn_inp, g);
-            }
-            if let (Some(a), Some(g)) = (&ll.v, &mut lg.v) {
-                a.backward(&lc.attn_inp, &d_v, t, &mut d_attn_inp, g);
-            }
-            if let (Some(a), Some(g)) = (&ll.gate, &mut lg.gate) {
-                a.backward(&lc.attn_inp, &d_gate_pre, t, &mut d_attn_inp, g);
-            }
-
-            // pre-attention norm
-            rms_norm_backward(
-                &lc.inp_sa,
-                Some(&layer.input_norm),
-                self.cfg.rms_norm_eps,
-                t,
-                h,
-                &d_attn_inp,
-                &mut d_inp_sa,
-            );
-            d_x = d_inp_sa;
-        }
-
-        Ok((total_loss * inv_n, n_sup, grads))
+    /// Forward + backward while optionally carrying a frozen parent `keep_lora` (e.g. House Extra
+    /// on layers `48..=51` while training Register Kit on layers `40..=47`).
+    pub fn forward_loss_and_grads_with_keep(
+        &self,
+        tokens: &[u32],
+        loss_mask: &[bool],
+        lora: &GlimmerLora,
+        keep_lora: Option<&GlimmerLora>,
+    ) -> Result<(f64, usize, GlimmerLoraGrads)> {
+        let h0 = forward_embed_norm(&self.cfg, &self.embed_tokens, tokens)?;
+        tail_loss_and_grads(
+            &self.cfg,
+            0,
+            &self.layers,
+            &self.output_norm,
+            &self.lm_head,
+            tokens,
+            loss_mask,
+            &h0,
+            lora,
+            keep_lora,
+        )
     }
 
     fn forward_with_cache(
@@ -610,200 +321,546 @@ impl GlimmerBody {
         tokens: &[u32],
         lora: Option<&GlimmerLora>,
     ) -> Result<(Vec<f64>, ForwardCache)> {
-        let t = tokens.len();
-        let h = self.cfg.hidden_size;
-        let qd = self.cfg.q_dim();
-        let kvd = self.cfg.kv_dim();
-        let n_heads = self.cfg.num_attention_heads;
-        let n_kv = self.cfg.num_key_value_heads;
-        let hd = self.cfg.head_dim;
-        let inter = self.cfg.intermediate_size;
-        let g_size = self.cfg.kv_group_size();
-        let attn_scale = 1.0 / (hd as f64).sqrt();
-
-        let mut raw_emb = vec![0.0f64; t * h];
-        for (i, &tok) in tokens.iter().enumerate() {
-            let ti = tok as usize;
-            if ti >= self.cfg.vocab_size {
-                bail!("token id {ti} out of vocab {}", self.cfg.vocab_size);
-            }
-            for c in 0..h {
-                raw_emb[i * h + c] = self.embed_tokens.get_f64(ti, c);
-            }
-        }
-        // Released Muse Glimmer applies a scaleless RMSNorm immediately after token lookup.
-        let mut x = rms_norm_forward(&raw_emb, None, self.cfg.rms_norm_eps, t, h);
-        let mut layer_caches = Vec::with_capacity(self.cfg.num_hidden_layers);
-
-        for l in 0..self.cfg.num_hidden_layers {
-            let layer = &self.layers[l];
-            let ll = lora.map(|a| &a.layers[l]);
-            let inp_sa = x.clone();
-            let attn_inp = rms_norm_forward(
-                &inp_sa,
-                Some(&layer.input_norm),
-                self.cfg.rms_norm_eps,
-                t,
-                h,
-            );
-
-            let mut q = layer.q_proj.matmul_t(&attn_inp, t);
-            let mut k = layer.k_proj.matmul_t(&attn_inp, t);
-            let mut v = layer.v_proj.matmul_t(&attn_inp, t);
-            let mut gate_pre = layer.gate_proj.matmul_t(&attn_inp, t);
-            if let Some(a) = ll {
-                if let Some(m) = &a.q {
-                    m.add_forward(&attn_inp, t, &mut q);
-                }
-                if let Some(m) = &a.k {
-                    m.add_forward(&attn_inp, t, &mut k);
-                }
-                if let Some(m) = &a.v {
-                    m.add_forward(&attn_inp, t, &mut v);
-                }
-                if let Some(m) = &a.gate {
-                    m.add_forward(&attn_inp, t, &mut gate_pre);
-                }
-            }
-
-            let mut qr = rms_norm_forward(&q, None, self.cfg.rms_norm_eps, t * n_heads, hd);
-            for s in &mut qr {
-                *s *= self.cfg.qk_scale_factor;
-            }
-            let mut kr = rms_norm_forward(&k, None, self.cfg.rms_norm_eps, t * n_kv, hd);
-            if let Some(theta) = self.cfg.rope_theta(l) {
-                apply_rotate_half_rope(&mut qr, t, n_heads, hd, theta, false);
-                apply_rotate_half_rope(&mut kr, t, n_kv, hd, theta, false);
-            }
-
-            let window = if self.cfg.is_sliding(l) {
-                Some(self.cfg.sliding_window)
-            } else {
-                None
-            };
-            let mut attn_out = vec![0.0f64; t * qd];
-            for qh in 0..n_heads {
-                let kvh = qh / g_size;
-                for i in 0..t {
-                    let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
-                    let len = i - s_start + 1;
-                    let mut probs = vec![0.0f64; len];
-                    let mut max_s = f64::NEG_INFINITY;
-                    let q_off = i * qd + qh * hd;
-                    for (idx, j) in (s_start..=i).enumerate() {
-                        let k_off = j * kvd + kvh * hd;
-                        let mut dot = 0.0f64;
-                        for d in 0..hd {
-                            dot += qr[q_off + d] * kr[k_off + d];
-                        }
-                        let s = dot * attn_scale;
-                        probs[idx] = s;
-                        if s > max_s {
-                            max_s = s;
-                        }
-                    }
-                    let mut sum_e = 0.0f64;
-                    for p in &mut probs {
-                        *p = (*p - max_s).exp();
-                        sum_e += *p;
-                    }
-                    let inv_e = 1.0 / sum_e;
-                    let out_off = i * qd + qh * hd;
-                    for (idx, j) in (s_start..=i).enumerate() {
-                        let w = probs[idx] * inv_e;
-                        let v_off = j * kvd + kvh * hd;
-                        for d in 0..hd {
-                            attn_out[out_off + d] += w * v[v_off + d];
-                        }
-                    }
-                }
-            }
-
-            let gate: Vec<f64> = gate_pre.iter().map(|&z| sigmoid(z)).collect();
-            let gated: Vec<f64> = (0..t * qd).map(|idx| attn_out[idx] * gate[idx]).collect();
-            let mut ao = layer.o_proj.matmul_t(&gated, t);
-            if let Some(m) = ll.and_then(|a| a.o.as_ref()) {
-                m.add_forward(&gated, t, &mut ao);
-            }
-            let ao_norm =
-                rms_norm_forward(&ao, Some(&layer.post_attn_norm), self.cfg.post_norm_eps, t, h);
-            let ffn_inp: Vec<f64> = (0..t * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
-
-            let fn_in = rms_norm_forward(
-                &ffn_inp,
-                Some(&layer.pre_ffn_norm),
-                self.cfg.rms_norm_eps,
-                t,
-                h,
-            );
-            let mut fg = layer.ff_gate_proj.matmul_t(&fn_in, t);
-            let mut fu = layer.ff_up_proj.matmul_t(&fn_in, t);
-            if let Some(a) = ll {
-                if let Some(m) = &a.ff_gate {
-                    m.add_forward(&fn_in, t, &mut fg);
-                }
-                if let Some(m) = &a.ff_up {
-                    m.add_forward(&fn_in, t, &mut fu);
-                }
-            }
-            let fm: Vec<f64> = (0..t * inter)
-                .map(|idx| fg[idx] * sigmoid(fg[idx]) * fu[idx])
-                .collect();
-            let mut fo = layer.ff_down_proj.matmul_t(&fm, t);
-            if let Some(m) = ll.and_then(|a| a.ff_down.as_ref()) {
-                m.add_forward(&fm, t, &mut fo);
-            }
-            let fo_norm =
-                rms_norm_forward(&fo, Some(&layer.post_ffn_norm), self.cfg.post_norm_eps, t, h);
-            x = (0..t * h).map(|idx| ffn_inp[idx] + fo_norm[idx]).collect();
-
-            layer_caches.push(LayerCache {
-                inp_sa,
-                attn_inp,
-                q,
-                k,
-                qr,
-                kr,
-                v,
-                attn_out,
-                gate,
-                gated,
-                ao,
-                ffn_inp,
-                fn_in,
-                fg,
-                fu,
-                fm,
-                fo,
-            });
-        }
-
-        let pre_out_norm = x;
-        let out_normed = rms_norm_forward(
-            &pre_out_norm,
-            Some(&self.output_norm),
-            self.cfg.rms_norm_eps,
-            t,
-            h,
-        );
-        let mut logits = self.lm_head.matmul_t(&out_normed, t);
-        let om = self.cfg.output_multiplier;
-        let cap = self.cfg.final_logit_softcapping;
-        for l in &mut logits {
-            let mut z = *l * om;
-            if cap > 0.0 {
-                z = cap * (z / cap).tanh();
-            }
-            *l = z;
-        }
-        Ok((
-            logits,
-            ForwardCache {
-                pre_out_norm,
-                layers: layer_caches,
-            },
-        ))
+        let h0 = forward_embed_norm(&self.cfg, &self.embed_tokens, tokens)?;
+        forward_tail_with_cache(
+            &self.cfg,
+            0,
+            &self.layers,
+            &self.output_norm,
+            &self.lm_head,
+            tokens.len(),
+            &h0,
+            lora,
+            None,
+        )
     }
+}
+
+/// Shared embedding lookup + scaleless RMSNorm (`embd_norm`) entering layer 0.
+pub(crate) fn forward_embed_norm(
+    cfg: &GlimmerConfig,
+    embed_tokens: &Bf16Mat,
+    tokens: &[u32],
+) -> Result<Vec<f64>> {
+    let t = tokens.len();
+    let h = cfg.hidden_size;
+    let mut raw_emb = vec![0.0f64; t * h];
+    for (i, &tok) in tokens.iter().enumerate() {
+        let ti = tok as usize;
+        if ti >= cfg.vocab_size {
+            bail!("token id {ti} out of vocab {}", cfg.vocab_size);
+        }
+        for c in 0..h {
+            raw_emb[i * h + c] = embed_tokens.get_f64(ti, c);
+        }
+    }
+    Ok(rms_norm_forward(&raw_emb, None, cfg.rms_norm_eps, t, h))
+}
+
+/// Shared single-layer forward pass (no backward cache) used by streaming `glimmer-cache`.
+pub(crate) fn forward_one_layer_f64(
+    cfg: &GlimmerConfig,
+    layer: &GlimmerLayer,
+    layer_idx: usize,
+    t: usize,
+    x: &[f64],
+    lora: Option<&LayerLora>,
+    keep: Option<&LayerLora>,
+) -> Vec<f64> {
+    let (y, _) = forward_layer_inner(cfg, layer, layer_idx, t, x, lora, keep);
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_layer_inner(
+    cfg: &GlimmerConfig,
+    layer: &GlimmerLayer,
+    l: usize,
+    t: usize,
+    x: &[f64],
+    ll: Option<&LayerLora>,
+    kl: Option<&LayerLora>,
+) -> (Vec<f64>, LayerCache) {
+    let h = cfg.hidden_size;
+    let qd = cfg.q_dim();
+    let kvd = cfg.kv_dim();
+    let n_heads = cfg.num_attention_heads;
+    let n_kv = cfg.num_key_value_heads;
+    let hd = cfg.head_dim;
+    let inter = cfg.intermediate_size;
+    let g_size = cfg.kv_group_size();
+    let attn_scale = 1.0 / (hd as f64).sqrt();
+
+    let inp_sa = x.to_vec();
+    let attn_inp = rms_norm_forward(&inp_sa, Some(&layer.input_norm), cfg.rms_norm_eps, t, h);
+
+    let mut q = layer.q_proj.matmul_t(&attn_inp, t);
+    let mut k = layer.k_proj.matmul_t(&attn_inp, t);
+    let mut v = layer.v_proj.matmul_t(&attn_inp, t);
+    let mut gate_pre = layer.gate_proj.matmul_t(&attn_inp, t);
+    for src in [ll, kl].into_iter().flatten() {
+        if let Some(m) = &src.q {
+            m.add_forward(&attn_inp, t, &mut q);
+        }
+        if let Some(m) = &src.k {
+            m.add_forward(&attn_inp, t, &mut k);
+        }
+        if let Some(m) = &src.v {
+            m.add_forward(&attn_inp, t, &mut v);
+        }
+        if let Some(m) = &src.gate {
+            m.add_forward(&attn_inp, t, &mut gate_pre);
+        }
+    }
+
+    let mut qr = rms_norm_forward(&q, None, cfg.rms_norm_eps, t * n_heads, hd);
+    for s in &mut qr {
+        *s *= cfg.qk_scale_factor;
+    }
+    let mut kr = rms_norm_forward(&k, None, cfg.rms_norm_eps, t * n_kv, hd);
+    if let Some(theta) = cfg.rope_theta(l) {
+        apply_rotate_half_rope(&mut qr, t, n_heads, hd, theta, false);
+        apply_rotate_half_rope(&mut kr, t, n_kv, hd, theta, false);
+    }
+
+    let window = if cfg.is_sliding(l) {
+        Some(cfg.sliding_window)
+    } else {
+        None
+    };
+    let mut attn_out = vec![0.0f64; t * qd];
+    for qh in 0..n_heads {
+        let kvh = qh / g_size;
+        for i in 0..t {
+            let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
+            let len = i - s_start + 1;
+            let mut probs = vec![0.0f64; len];
+            let mut max_s = f64::NEG_INFINITY;
+            let q_off = i * qd + qh * hd;
+            for (idx, j) in (s_start..=i).enumerate() {
+                let k_off = j * kvd + kvh * hd;
+                let mut dot = 0.0f64;
+                for d in 0..hd {
+                    dot += qr[q_off + d] * kr[k_off + d];
+                }
+                let s = dot * attn_scale;
+                probs[idx] = s;
+                if s > max_s {
+                    max_s = s;
+                }
+            }
+            let mut sum_e = 0.0f64;
+            for p in &mut probs {
+                *p = (*p - max_s).exp();
+                sum_e += *p;
+            }
+            let inv_e = 1.0 / sum_e;
+            let out_off = i * qd + qh * hd;
+            for (idx, j) in (s_start..=i).enumerate() {
+                let w = probs[idx] * inv_e;
+                let v_off = j * kvd + kvh * hd;
+                for d in 0..hd {
+                    attn_out[out_off + d] += w * v[v_off + d];
+                }
+            }
+        }
+    }
+
+    let gate: Vec<f64> = gate_pre.iter().map(|&z| sigmoid(z)).collect();
+    let gated: Vec<f64> = (0..t * qd).map(|idx| attn_out[idx] * gate[idx]).collect();
+    let mut ao = layer.o_proj.matmul_t(&gated, t);
+    for src in [ll, kl].into_iter().flatten() {
+        if let Some(m) = &src.o {
+            m.add_forward(&gated, t, &mut ao);
+        }
+    }
+    let ao_norm = rms_norm_forward(&ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, t, h);
+    let ffn_inp: Vec<f64> = (0..t * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
+
+    let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, t, h);
+    let mut fg = layer.ff_gate_proj.matmul_t(&fn_in, t);
+    let mut fu = layer.ff_up_proj.matmul_t(&fn_in, t);
+    for src in [ll, kl].into_iter().flatten() {
+        if let Some(m) = &src.ff_gate {
+            m.add_forward(&fn_in, t, &mut fg);
+        }
+        if let Some(m) = &src.ff_up {
+            m.add_forward(&fn_in, t, &mut fu);
+        }
+    }
+    let fm: Vec<f64> = (0..t * inter)
+        .map(|idx| fg[idx] * sigmoid(fg[idx]) * fu[idx])
+        .collect();
+    let mut fo = layer.ff_down_proj.matmul_t(&fm, t);
+    for src in [ll, kl].into_iter().flatten() {
+        if let Some(m) = &src.ff_down {
+            m.add_forward(&fm, t, &mut fo);
+        }
+    }
+    let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, t, h);
+    let out: Vec<f64> = (0..t * h).map(|idx| ffn_inp[idx] + fo_norm[idx]).collect();
+
+    (
+        out,
+        LayerCache {
+            inp_sa,
+            attn_inp,
+            q,
+            k,
+            qr,
+            kr,
+            v,
+            attn_out,
+            gate,
+            gated,
+            ao,
+            ffn_inp,
+            fn_in,
+            fg,
+            fu,
+            fm,
+            fo,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_tail_with_cache(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    lm_head: &Bf16Mat,
+    t: usize,
+    h0: &[f64],
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+) -> Result<(Vec<f64>, ForwardCache)> {
+    let h = cfg.hidden_size;
+    let mut x = h0.to_vec();
+    let mut layer_caches = Vec::with_capacity(layers.len());
+    for (offset, layer) in layers.iter().enumerate() {
+        let l = start_layer + offset;
+        let ll = lora.map(|a| &a.layers[l]);
+        let kl = keep_lora.map(|a| &a.layers[l]);
+        let (next_x, lc) = forward_layer_inner(cfg, layer, l, t, &x, ll, kl);
+        x = next_x;
+        layer_caches.push(lc);
+    }
+    let pre_out_norm = x;
+    let out_normed = rms_norm_forward(&pre_out_norm, Some(output_norm), cfg.rms_norm_eps, t, h);
+    let mut logits = lm_head.matmul_t(&out_normed, t);
+    let om = cfg.output_multiplier;
+    let cap = cfg.final_logit_softcapping;
+    for l in &mut logits {
+        let mut z = *l * om;
+        if cap > 0.0 {
+            z = cap * (z / cap).tanh();
+        }
+        *l = z;
+    }
+    Ok((
+        logits,
+        ForwardCache {
+            pre_out_norm,
+            layers: layer_caches,
+        },
+    ))
+}
+
+/// Shared tail forward + exact analytical backward used by both `GlimmerBody` (`start_layer = 0`)
+/// and `GlimmerTail` (`start_layer = split_layer`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_loss_and_grads(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    lm_head: &Bf16Mat,
+    tokens: &[u32],
+    loss_mask: &[bool],
+    h0: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+) -> Result<(f64, usize, GlimmerLoraGrads)> {
+    let t = tokens.len();
+    if t < 2 {
+        bail!("need at least 2 tokens for causal LM loss");
+    }
+    if loss_mask.len() != t {
+        bail!("loss_mask len ({}) != tokens len ({t})", loss_mask.len());
+    }
+    let n_sup = loss_mask[..t - 1].iter().filter(|&&m| m).count();
+    let mut grads = GlimmerLoraGrads::zeros_like(lora);
+    if n_sup == 0 {
+        return Ok((0.0, 0, grads));
+    }
+
+    let (logits, cache) =
+        forward_tail_with_cache(cfg, start_layer, layers, output_norm, lm_head, t, h0, Some(lora), keep_lora)?;
+    let v = cfg.vocab_size;
+    let h = cfg.hidden_size;
+    let inv_n = 1.0 / (n_sup as f64);
+    let mut total_loss = 0.0f64;
+
+    let mut d_h = vec![0.0f64; t * h];
+    for pos in 0..t - 1 {
+        if !loss_mask[pos] {
+            continue;
+        }
+        let target = tokens[pos + 1] as usize;
+        if target >= v {
+            bail!("target token {target} out of vocab {v}");
+        }
+        let row = &logits[pos * v..(pos + 1) * v];
+        let max_l = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut probs = vec![0.0f64; v];
+        let mut sum_exp = 0.0f64;
+        for j in 0..v {
+            let e = (row[j] - max_l).exp();
+            probs[j] = e;
+            sum_exp += e;
+        }
+        let inv_s = 1.0 / sum_exp;
+        for p in &mut probs {
+            *p *= inv_s;
+        }
+        total_loss += -probs[target].max(1e-30).ln();
+
+        let mut d_row = probs;
+        d_row[target] -= 1.0;
+        for g in &mut d_row {
+            *g *= inv_n;
+        }
+        let cap = cfg.final_logit_softcapping;
+        if cap > 0.0 {
+            for j in 0..v {
+                let s = row[j] / cap;
+                d_row[j] *= 1.0 - s * s;
+            }
+        }
+        let om = cfg.output_multiplier;
+        for g in &mut d_row {
+            *g *= om;
+        }
+        lm_head.matmul_add_dx(&d_row, 1, &mut d_h[pos * h..(pos + 1) * h]);
+    }
+
+    let mut d_x = vec![0.0f64; t * h];
+    rms_norm_backward(
+        &cache.pre_out_norm,
+        Some(output_norm),
+        cfg.rms_norm_eps,
+        t,
+        h,
+        &d_h,
+        &mut d_x,
+    );
+
+    let mut first_trainable = cfg.num_hidden_layers;
+    for (l, ll) in lora.layers.iter().enumerate() {
+        if l >= start_layer && ll.has_any() {
+            first_trainable = l;
+            break;
+        }
+    }
+    if first_trainable == cfg.num_hidden_layers {
+        return Ok((total_loss * inv_n, n_sup, grads));
+    }
+
+    let n_heads = cfg.num_attention_heads;
+    let n_kv = cfg.num_key_value_heads;
+    let hd = cfg.head_dim;
+    let qd = cfg.q_dim();
+    let kvd = cfg.kv_dim();
+    let inter = cfg.intermediate_size;
+    let g_size = cfg.kv_group_size();
+    let attn_scale = 1.0 / (hd as f64).sqrt();
+
+    let backward_dx_only = |m: &GlimmerLoraMat, x: &[f64], dy: &[f64], dx: &mut [f64]| {
+        let mut throwaway = m.zero_grad();
+        m.backward(x, dy, t, dx, &mut throwaway);
+    };
+
+    for l in (first_trainable..cfg.num_hidden_layers).rev() {
+        let layer = &layers[l - start_layer];
+        let lc = &cache.layers[l - start_layer];
+        let ll = &lora.layers[l];
+        let kl = keep_lora.map(|k| &k.layers[l]);
+        let lg = &mut grads.layers[l];
+
+        let mut d_fo = vec![0.0f64; t * h];
+        rms_norm_backward(&lc.fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, t, h, &d_x, &mut d_fo);
+        let mut d_ffn_inp = d_x.clone();
+
+        let mut d_fm = vec![0.0f64; t * inter];
+        layer.ff_down_proj.matmul_add_dx(&d_fo, t, &mut d_fm);
+        if let (Some(a), Some(g)) = (&ll.ff_down, &mut lg.ff_down) {
+            a.backward(&lc.fm, &d_fo, t, &mut d_fm, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.ff_down.as_ref()) {
+            backward_dx_only(a, &lc.fm, &d_fo, &mut d_fm);
+        }
+
+        let mut d_fg = vec![0.0f64; t * inter];
+        let mut d_fu = vec![0.0f64; t * inter];
+        for idx in 0..t * inter {
+            let s = sigmoid(lc.fg[idx]);
+            let silu_g = lc.fg[idx] * s;
+            let d_silu = s * (1.0 + lc.fg[idx] * (1.0 - s));
+            d_fu[idx] = d_fm[idx] * silu_g;
+            d_fg[idx] = d_fm[idx] * lc.fu[idx] * d_silu;
+        }
+
+        let mut d_fn_in = vec![0.0f64; t * h];
+        layer.ff_gate_proj.matmul_add_dx(&d_fg, t, &mut d_fn_in);
+        layer.ff_up_proj.matmul_add_dx(&d_fu, t, &mut d_fn_in);
+        if let (Some(a), Some(g)) = (&ll.ff_gate, &mut lg.ff_gate) {
+            a.backward(&lc.fn_in, &d_fg, t, &mut d_fn_in, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.ff_gate.as_ref()) {
+            backward_dx_only(a, &lc.fn_in, &d_fg, &mut d_fn_in);
+        }
+        if let (Some(a), Some(g)) = (&ll.ff_up, &mut lg.ff_up) {
+            a.backward(&lc.fn_in, &d_fu, t, &mut d_fn_in, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.ff_up.as_ref()) {
+            backward_dx_only(a, &lc.fn_in, &d_fu, &mut d_fn_in);
+        }
+
+        rms_norm_backward(&lc.ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, t, h, &d_fn_in, &mut d_ffn_inp);
+
+        let mut d_ao = vec![0.0f64; t * h];
+        rms_norm_backward(&lc.ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, t, h, &d_ffn_inp, &mut d_ao);
+        let mut d_inp_sa = d_ffn_inp;
+
+        let mut d_gated = vec![0.0f64; t * qd];
+        layer.o_proj.matmul_add_dx(&d_ao, t, &mut d_gated);
+        if let (Some(a), Some(g)) = (&ll.o, &mut lg.o) {
+            a.backward(&lc.gated, &d_ao, t, &mut d_gated, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.o.as_ref()) {
+            backward_dx_only(a, &lc.gated, &d_ao, &mut d_gated);
+        }
+
+        let mut d_attn_out = vec![0.0f64; t * qd];
+        let mut d_gate_pre = vec![0.0f64; t * qd];
+        for idx in 0..t * qd {
+            let g = lc.gate[idx];
+            d_attn_out[idx] = d_gated[idx] * g;
+            d_gate_pre[idx] = d_gated[idx] * lc.attn_out[idx] * g * (1.0 - g);
+        }
+
+        let window = if cfg.is_sliding(l) {
+            Some(cfg.sliding_window)
+        } else {
+            None
+        };
+        let mut d_qr = vec![0.0f64; t * qd];
+        let mut d_kr = vec![0.0f64; t * kvd];
+        let mut d_v = vec![0.0f64; t * kvd];
+        for qh in 0..n_heads {
+            let kvh = qh / g_size;
+            for i in 0..t {
+                let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
+                let len = i - s_start + 1;
+                let mut probs = vec![0.0f64; len];
+                let mut max_s = f64::NEG_INFINITY;
+                let q_off = i * qd + qh * hd;
+                for (idx, j) in (s_start..=i).enumerate() {
+                    let k_off = j * kvd + kvh * hd;
+                    let mut dot = 0.0f64;
+                    for d in 0..hd {
+                        dot += lc.qr[q_off + d] * lc.kr[k_off + d];
+                    }
+                    let s = dot * attn_scale;
+                    probs[idx] = s;
+                    if s > max_s {
+                        max_s = s;
+                    }
+                }
+                let mut sum_e = 0.0f64;
+                for p in &mut probs {
+                    *p = (*p - max_s).exp();
+                    sum_e += *p;
+                }
+                let inv_e = 1.0 / sum_e;
+                for p in &mut probs {
+                    *p *= inv_e;
+                }
+                let out_off = i * qd + qh * hd;
+                let mut d_probs = vec![0.0f64; len];
+                let mut dot_dp = 0.0f64;
+                for (idx, j) in (s_start..=i).enumerate() {
+                    let v_off = j * kvd + kvh * hd;
+                    let mut dp = 0.0f64;
+                    for d in 0..hd {
+                        dp += d_attn_out[out_off + d] * lc.v[v_off + d];
+                        d_v[v_off + d] += probs[idx] * d_attn_out[out_off + d];
+                    }
+                    d_probs[idx] = dp;
+                    dot_dp += probs[idx] * dp;
+                }
+                for (idx, j) in (s_start..=i).enumerate() {
+                    let ds = probs[idx] * (d_probs[idx] - dot_dp) * attn_scale;
+                    let k_off = j * kvd + kvh * hd;
+                    for d in 0..hd {
+                        d_qr[q_off + d] += ds * lc.kr[k_off + d];
+                        d_kr[k_off + d] += ds * lc.qr[q_off + d];
+                    }
+                }
+            }
+        }
+
+        let (mut d_qn, mut d_kn) = (d_qr, d_kr);
+        if let Some(theta) = cfg.rope_theta(l) {
+            apply_rotate_half_rope(&mut d_qn, t, n_heads, hd, theta, true);
+            apply_rotate_half_rope(&mut d_kn, t, n_kv, hd, theta, true);
+        }
+
+        for s in &mut d_qn {
+            *s *= cfg.qk_scale_factor;
+        }
+        let mut d_q = vec![0.0f64; t * qd];
+        let mut d_k = vec![0.0f64; t * kvd];
+        rms_norm_backward(&lc.q, None, cfg.rms_norm_eps, t * n_heads, hd, &d_qn, &mut d_q);
+        rms_norm_backward(&lc.k, None, cfg.rms_norm_eps, t * n_kv, hd, &d_kn, &mut d_k);
+
+        let mut d_attn_inp = vec![0.0f64; t * h];
+        layer.q_proj.matmul_add_dx(&d_q, t, &mut d_attn_inp);
+        layer.k_proj.matmul_add_dx(&d_k, t, &mut d_attn_inp);
+        layer.v_proj.matmul_add_dx(&d_v, t, &mut d_attn_inp);
+        layer.gate_proj.matmul_add_dx(&d_gate_pre, t, &mut d_attn_inp);
+        if let (Some(a), Some(g)) = (&ll.q, &mut lg.q) {
+            a.backward(&lc.attn_inp, &d_q, t, &mut d_attn_inp, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.q.as_ref()) {
+            backward_dx_only(a, &lc.attn_inp, &d_q, &mut d_attn_inp);
+        }
+        if let (Some(a), Some(g)) = (&ll.k, &mut lg.k) {
+            a.backward(&lc.attn_inp, &d_k, t, &mut d_attn_inp, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.k.as_ref()) {
+            backward_dx_only(a, &lc.attn_inp, &d_k, &mut d_attn_inp);
+        }
+        if let (Some(a), Some(g)) = (&ll.v, &mut lg.v) {
+            a.backward(&lc.attn_inp, &d_v, t, &mut d_attn_inp, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.v.as_ref()) {
+            backward_dx_only(a, &lc.attn_inp, &d_v, &mut d_attn_inp);
+        }
+        if let (Some(a), Some(g)) = (&ll.gate, &mut lg.gate) {
+            a.backward(&lc.attn_inp, &d_gate_pre, t, &mut d_attn_inp, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.gate.as_ref()) {
+            backward_dx_only(a, &lc.attn_inp, &d_gate_pre, &mut d_attn_inp);
+        }
+
+        rms_norm_backward(&lc.inp_sa, Some(&layer.input_norm), cfg.rms_norm_eps, t, h, &d_attn_inp, &mut d_inp_sa);
+        d_x = d_inp_sa;
+    }
+
+    Ok((total_loss * inv_n, n_sup, grads))
 }
 
 struct LayerCache {

@@ -111,6 +111,8 @@ enum Verb {
     GlimmerTranslate(incubator::glimmer::GlimmerTranslateCli),
     /// Run pure-Rust BF16 LoRA SFT on Muse Glimmer 1.5 and export PEFT `adapter_model.safetensors`
     GlimmerSft(incubator::glimmer::GlimmerSftCli),
+    /// Stream frozen Muse Glimmer 1.5 prefix layers `0..split_layer` into a BF16 hidden cache for fast tail sits
+    GlimmerCache(incubator::glimmer::GlimmerCacheCli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -4436,6 +4438,10 @@ fn main() -> ExitCode {
         Verb::GlimmerSft(a) => match incubator::glimmer::run_sft_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
             Err(e) => { eprintln!("glimmer-sft: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerCache(a) => match incubator::glimmer::run_cache_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-cache: FAILED: {e:#}"); 1 }
         },
     };
     ExitCode::from(code)

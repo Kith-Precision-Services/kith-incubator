@@ -12,6 +12,8 @@ use safetensors::tensor::{Dtype as StDtype, TensorView};
 use serde::{Deserialize, Serialize};
 
 use crate::glimmer::body::{GlimmerBody, GlimmerLora, GlimmerLoraGrads};
+use crate::glimmer::cache::{CachedHiddenRow, GlimmerTail};
+use crate::glimmer::orth::OrthSubspace;
 
 /// One pre-tokenized SFT row (`loss_mask` marks supervised assistant tokens).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -192,6 +194,47 @@ pub fn run_glimmer_sft_step(
     let mut mean_grads = GlimmerLoraGrads::zeros_like(lora);
     mean_grads.add_scaled(&accum, 1.0 / used as f64);
     opt.apply(lora, &mean_grads, cfg);
+    Ok(total_loss / used as f64)
+}
+
+/// Run one gradient-accumulated tail-only SFT step over cached hidden states, optionally carrying
+/// a frozen parent `keep_lora` and projecting both gradients and post-step weights orthogonal to
+/// `orth` (loomv6 / Order-28 non-shear Register Kit behind House Extra).
+pub fn run_glimmer_tail_sft_step(
+    tail: &GlimmerTail,
+    lora: &mut GlimmerLora,
+    opt: &mut GlimmerAdamW,
+    batch: &[CachedHiddenRow],
+    cfg: &GlimmerSitConfig,
+    keep_lora: Option<&GlimmerLora>,
+    orth: Option<&OrthSubspace>,
+) -> Result<f64> {
+    if batch.is_empty() {
+        return Ok(0.0);
+    }
+    let mut accum = GlimmerLoraGrads::zeros_like(lora);
+    let mut total_loss = 0.0f64;
+    let mut used = 0usize;
+    for row in batch {
+        let (loss, n_sup, grads) = tail.forward_loss_and_grads(row, lora, keep_lora)?;
+        if n_sup > 0 {
+            accum.add_scaled(&grads, 1.0);
+            total_loss += loss;
+            used += 1;
+        }
+    }
+    if used == 0 {
+        return Ok(0.0);
+    }
+    let mut mean_grads = GlimmerLoraGrads::zeros_like(lora);
+    mean_grads.add_scaled(&accum, 1.0 / used as f64);
+    if let Some(sub) = orth {
+        sub.project_grads(&mut mean_grads, lora);
+    }
+    opt.apply(lora, &mean_grads, cfg);
+    if let Some(sub) = orth {
+        sub.project_lora(lora);
+    }
     Ok(total_loss / used as f64)
 }
 

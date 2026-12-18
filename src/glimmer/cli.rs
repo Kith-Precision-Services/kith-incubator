@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
@@ -13,9 +13,30 @@ use serde_json::{json, Map, Value};
 use tokenizers::Tokenizer;
 
 use crate::glimmer::body::{GlimmerBody, GlimmerLora, GlimmerLoraTargets};
+use crate::glimmer::cache::{build_hidden_cache, load_hidden_cache, load_sit_rows_file, GlimmerTail};
 use crate::glimmer::config::GlimmerConfig;
-use crate::glimmer::sit::{run_glimmer_sft_step, save_lora_safetensors, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
+use crate::glimmer::orth::{load_lora_safetensors, OrthSubspace};
+use crate::glimmer::sit::{
+    run_glimmer_sft_step, run_glimmer_tail_sft_step, save_lora_safetensors, GlimmerAdamW,
+    GlimmerSitConfig,
+};
 use crate::glimmer::template::{render_conversation, ChatMessage, RenderedTurn, ToolCall};
+
+#[derive(Args)]
+pub struct GlimmerCacheCli {
+    /// Hugging Face Muse Glimmer 1.5 model directory (`config.json` + safetensors)
+    #[arg(long)]
+    pub model_dir: PathBuf,
+    /// Pre-tokenized JSONL from `glimmer-translate`
+    #[arg(long)]
+    pub rows: PathBuf,
+    /// Layer boundary (`0..split_layer` runs once and is cached; e.g. `48` for Extra, `40` for Register Kit)
+    #[arg(long)]
+    pub split_layer: usize,
+    /// Output directory receiving `hid.safetensors` and `meta.json`
+    #[arg(long)]
+    pub out_dir: PathBuf,
+}
 
 #[derive(Args)]
 pub struct GlimmerTranslateCli {
@@ -50,9 +71,27 @@ pub struct GlimmerSftCli {
     /// Hugging Face Muse Glimmer 1.5 model directory (`config.json` + safetensors)
     #[arg(long)]
     pub model_dir: PathBuf,
-    /// Pre-tokenized JSONL from `glimmer-translate`
+    /// Pre-tokenized JSONL from `glimmer-translate` (not needed when `--hidden-cache` is supplied)
     #[arg(long)]
-    pub rows: PathBuf,
+    pub rows: Option<PathBuf>,
+    /// Optional hidden-state cache directory from `glimmer-cache` (loads only tail layers)
+    #[arg(long)]
+    pub hidden_cache: Option<PathBuf>,
+    /// Optional frozen parent LoRA carried forward during forward/backward (e.g. House Extra `48-51`)
+    #[arg(long)]
+    pub keep_lora: Option<PathBuf>,
+    /// Alpha used when loading `--keep-lora`
+    #[arg(long, default_value_t = 16.0)]
+    pub keep_alpha: f64,
+    /// Optional parent LoRA whose read/write unions are projected out of grads and weights (loomv6 orth)
+    #[arg(long)]
+    pub orth_extra: Option<PathBuf>,
+    /// Alpha used when loading `--orth-extra`
+    #[arg(long, default_value_t = 16.0)]
+    pub orth_alpha: f64,
+    /// Singular/residual tolerance for twice-iterated modified Gram-Schmidt in `--orth-extra`
+    #[arg(long, default_value_t = 1e-10)]
+    pub orth_tol: f64,
     /// Output path for HF/PEFT-compatible `adapter_model.safetensors`
     #[arg(long)]
     pub out: PathBuf,
@@ -314,16 +353,25 @@ pub fn run_translate_cli(a: GlimmerTranslateCli) -> Result<Value> {
     }))
 }
 
+pub fn run_cache_cli(a: GlimmerCacheCli) -> Result<Value> {
+    let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
+    let rows = load_sit_rows_file(&a.rows)?;
+    build_hidden_cache(&a.model_dir, &cfg, &rows, a.split_layer, &a.out_dir)?;
+    Ok(json!({
+        "ok": true,
+        "verb": "glimmer-cache",
+        "model_dir": a.model_dir.display().to_string(),
+        "split_layer": a.split_layer,
+        "rows": rows.len(),
+        "out_dir": a.out_dir.display().to_string(),
+    }))
+}
+
 pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
     if a.epochs == 0 || a.grad_accum == 0 {
         bail!("epochs and grad_accum must be >= 1");
     }
     let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
-    let rows = load_sit_rows(&a.rows)?;
-    if rows.is_empty() {
-        bail!("no rows in {}", a.rows.display());
-    }
-    let body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
     let targets = if a.o_proj_only {
         GlimmerLoraTargets::o_proj_only()
     } else if a.attn_only {
@@ -335,7 +383,22 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         Some(spec) => parse_layer_range(spec, cfg.num_hidden_layers)?,
         None => (0, cfg.num_hidden_layers - 1),
     };
+    let keep_lora = match a.keep_lora.as_deref() {
+        Some(p) => Some(load_lora_safetensors(p, &cfg, a.keep_alpha)?),
+        None => None,
+    };
+    let orth_sub = match a.orth_extra.as_deref() {
+        Some(p) => {
+            let parent = load_lora_safetensors(p, &cfg, a.orth_alpha)?;
+            Some(OrthSubspace::from_parent_lora(&parent, a.orth_tol))
+        }
+        None => None,
+    };
+
     let mut lora = GlimmerLora::init_layers(&cfg, l_start, l_end, a.rank, a.alpha, &targets, a.seed);
+    if let Some(sub) = &orth_sub {
+        sub.project_lora(&mut lora);
+    }
     let mut opt = GlimmerAdamW::zeros_like(&lora);
     let scfg = GlimmerSitConfig {
         lr: a.lr,
@@ -347,15 +410,84 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
     let mut steps = 0usize;
     let mut first_loss = None;
     let mut last_loss = 0.0f64;
-    for epoch in 0..a.epochs {
-        for chunk in rows.chunks(a.grad_accum) {
-            let loss = run_glimmer_sft_step(&body, &mut lora, &mut opt, chunk, &scfg)?;
-            steps += 1;
-            if first_loss.is_none() {
-                first_loss = Some(loss);
+    let n_rows: usize;
+
+    if let Some(cache_dir) = a.hidden_cache.as_deref() {
+        let (split_layer, cached_rows) = load_hidden_cache(cache_dir)?;
+        if l_start < split_layer {
+            bail!(
+                "trainable layer start ({l_start}) is below hidden cache split_layer ({split_layer})"
+            );
+        }
+        if cached_rows.is_empty() {
+            bail!("no rows in hidden cache {}", cache_dir.display());
+        }
+        n_rows = cached_rows.len();
+        let tail = GlimmerTail::load_from_dir(&a.model_dir, cfg.clone(), split_layer)?;
+        for epoch in 0..a.epochs {
+            for chunk in cached_rows.chunks(a.grad_accum) {
+                let loss = run_glimmer_tail_sft_step(
+                    &tail,
+                    &mut lora,
+                    &mut opt,
+                    chunk,
+                    &scfg,
+                    keep_lora.as_ref(),
+                    orth_sub.as_ref(),
+                )?;
+                steps += 1;
+                if first_loss.is_none() {
+                    first_loss = Some(loss);
+                }
+                last_loss = loss;
+                eprintln!("glimmer-sft(tail@{split_layer}) epoch={} step={} loss={loss:.5}", epoch + 1, steps);
             }
-            last_loss = loss;
-            eprintln!("glimmer-sft epoch={} step={} loss={loss:.5}", epoch + 1, steps);
+        }
+    } else {
+        let rows_path = a
+            .rows
+            .as_deref()
+            .context("either --rows or --hidden-cache is required")?;
+        let rows = load_sit_rows_file(rows_path)?;
+        if rows.is_empty() {
+            bail!("no rows in {}", rows_path.display());
+        }
+        n_rows = rows.len();
+        let body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
+        for epoch in 0..a.epochs {
+            for chunk in rows.chunks(a.grad_accum) {
+                let loss = if keep_lora.is_some() || orth_sub.is_some() {
+                    let tail = GlimmerTail::from_body(&body, 0);
+                    let cached: Vec<_> = chunk
+                        .iter()
+                        .map(|r| {
+                            let h0 = crate::glimmer::body::forward_embed_norm(&cfg, &body.embed_tokens, &r.ids)?;
+                            Ok(crate::glimmer::cache::CachedHiddenRow {
+                                ids: r.ids.clone(),
+                                loss_mask: r.loss_mask.clone(),
+                                h_bf16: h0.into_iter().map(|v| half::bf16::from_f32(v as f32).to_bits()).collect(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    run_glimmer_tail_sft_step(
+                        &tail,
+                        &mut lora,
+                        &mut opt,
+                        &cached,
+                        &scfg,
+                        keep_lora.as_ref(),
+                        orth_sub.as_ref(),
+                    )?
+                } else {
+                    run_glimmer_sft_step(&body, &mut lora, &mut opt, chunk, &scfg)?
+                };
+                steps += 1;
+                if first_loss.is_none() {
+                    first_loss = Some(loss);
+                }
+                last_loss = loss;
+                eprintln!("glimmer-sft epoch={} step={} loss={loss:.5}", epoch + 1, steps);
+            }
         }
     }
 
@@ -363,18 +495,27 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         std::fs::create_dir_all(parent)?;
     }
     save_lora_safetensors(&lora, &a.out)?;
+    let (orth_read_overlap, orth_write_overlap) = orth_sub
+        .as_ref()
+        .map(|s| s.max_overlap(&lora))
+        .unwrap_or((0.0, 0.0));
 
     Ok(json!({
         "ok": true,
         "verb": "glimmer-sft",
         "model_dir": a.model_dir.display().to_string(),
-        "rows": rows.len(),
+        "rows": n_rows,
         "epochs": a.epochs,
         "steps": steps,
         "first_loss": first_loss.unwrap_or(0.0),
         "last_loss": last_loss,
         "layers": format!("{l_start}-{l_end}"),
         "o_proj_only": a.o_proj_only,
+        "hidden_cache": a.hidden_cache.map(|p| p.display().to_string()),
+        "keep_lora": a.keep_lora.map(|p| p.display().to_string()),
+        "orth_extra": a.orth_extra.map(|p| p.display().to_string()),
+        "orth_read_overlap": orth_read_overlap,
+        "orth_write_overlap": orth_write_overlap,
         "out": a.out.display().to_string(),
     }))
 }
@@ -390,21 +531,6 @@ fn parse_layer_range(spec: &str, num_layers: usize) -> Result<(usize, usize)> {
         bail!("invalid layer range {lo}..={hi} for num_hidden_layers={num_layers}");
     }
     Ok((lo, hi))
-}
-
-fn load_sit_rows(path: &Path) -> Result<Vec<GlimmerSitRow>> {
-    let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut rows = Vec::new();
-    for (i, line_res) in BufReader::new(f).lines().enumerate() {
-        let line = line_res?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let r: GlimmerSitRow = serde_json::from_str(&line)
-            .with_context(|| format!("parse sit row {} in {}", i + 1, path.display()))?;
-        rows.push(r);
-    }
-    Ok(rows)
 }
 
 #[cfg(test)]
