@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Muse Glimmer 1.5 (`muse_glimmer`) model family for `kith-incubator`.
+//!
+//! Architecture-clean, zero hardcoded host paths:
+//! - Loads multi-shard BF16 safetensors (`model.safetensors.index.json` + lazy `memmap2`).
+//! - Exact dense 52-layer hybrid attention math: `3:1` sliding-window (`2048`) / full NoPE
+//!   (`rope_theta == 0.0`), scaleless embedding RMSNorm, scaleless QK RMSNorm scaled by
+//!   `qk_scale_factor`, sigmoid attention output gate before `o_proj`, shifted `+1.0` block
+//!   norms (`post_norm_eps = 1e-8`), unshifted final norm, `output_multiplier`, and
+//!   `final_logit_softcapping`.
+//! - Deterministic chat-template translation for known SFT datasets (no teacher scoring required).
+//! - Clean LoRA forward, exact analytical backward, AdamW SFT sit, and safetensors adapter export.
+
+pub mod body;
+pub mod config;
+pub mod load;
+pub mod sit;
+pub mod template;
+
+pub use body::{
+    GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads, GlimmerLoraTargets, LayerLora,
+    LayerLoraGrads,
+};
+pub use config::{GlimmerConfig, LayerKind};
+pub use load::ShardedSafetensors;
+pub use sit::{run_glimmer_sft_step, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
+pub use template::{
+    escape_attr, escape_header, escape_text, render_atem_call, render_conversation, ChatMessage,
+    RenderedTurn, ToolCall,
+};

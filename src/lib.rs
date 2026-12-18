@@ -9,6 +9,7 @@
 pub mod contract;
 pub mod core;
 pub mod cpu;
+pub mod glimmer;
 pub mod gpt_oss;
 pub mod keep;
 pub mod lift;

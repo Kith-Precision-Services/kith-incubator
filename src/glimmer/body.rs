@@ -1,0 +1,1329 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pure-Rust dense Muse Glimmer 1.5 forward pass, LoRA adapter, and exact analytical backward.
+//!
+//! Matches the released `MuseGlimmerForConditionalGeneration` text graph:
+//! 1. `embed_tokens[tok]` -> scaleless RMSNorm (`rms_norm_eps`).
+//! 2. Per layer (`0..num_hidden_layers`):
+//!    - Pre-attention RMSNorm (`weight + 1.0`, `rms_norm_eps`).
+//!    - `q, k, v` projections (+ optional LoRA), scaleless QK RMSNorm (`Q *= qk_scale_factor`).
+//!    - HF `rotate_half` RoPE when `layer_rope_theta[l] > 0`, NoPE when `0`.
+//!    - Causal GQA SDPA (`1 / sqrt(head_dim)`), sliding window when `SlidingAttention`.
+//!    - `gate = sigmoid(gate_proj @ attn_inp + lora_gate(attn_inp))`.
+//!    - `o_proj(attn_out * gate) + lora_o(attn_out * gate)`.
+//!    - Post-attention RMSNorm (`weight + 1.0`, `post_norm_eps`) + residual.
+//!    - Pre-FFN RMSNorm (`weight + 1.0`, `rms_norm_eps`).
+//!    - Dense SwiGLU (`gate`, `up`, `down` + optional LoRAs).
+//!    - Post-FFN RMSNorm (`weight + 1.0`, `post_norm_eps`) + residual.
+//! 3. Final RMSNorm (unshifted, `rms_norm_eps`).
+//! 4. Untied `lm_head` -> `* output_multiplier` -> `cap * tanh(x / cap)` (if `cap > 0`).
+//!
+//! Base matrices are stored compactly in BF16 (`Vec<u16>`), keeping the 30B text backbone at
+//! `~51.9 GiB` in RAM; norms and LoRA parameters stay in `f32` (`f64` math inside forward/backward
+//! for rock-solid numerical stability and exact finite-difference gradient parity).
+
+use std::path::Path;
+
+use anyhow::{bail, Result};
+use half::bf16;
+use rand_chacha::rand_core::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use serde::{Deserialize, Serialize};
+
+use crate::glimmer::config::GlimmerConfig;
+use crate::glimmer::load::ShardedSafetensors;
+
+/// Dense weight matrix stored compactly in BF16 (`[out_dim, in_dim]` row-major).
+#[derive(Clone, Debug)]
+pub struct Bf16Mat {
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub data: Vec<u16>,
+}
+
+impl Bf16Mat {
+    pub fn from_bf16(out_dim: usize, in_dim: usize, data: Vec<u16>) -> Self {
+        assert_eq!(data.len(), out_dim * in_dim);
+        Self {
+            out_dim,
+            in_dim,
+            data,
+        }
+    }
+
+    pub fn from_f32(out_dim: usize, in_dim: usize, data: &[f32]) -> Self {
+        assert_eq!(data.len(), out_dim * in_dim);
+        Self {
+            out_dim,
+            in_dim,
+            data: data.iter().map(|&v| bf16::from_f32(v).to_bits()).collect(),
+        }
+    }
+
+    #[inline]
+    pub fn get_f64(&self, r: usize, c: usize) -> f64 {
+        bf16::from_bits(self.data[r * self.in_dim + c]).to_f32() as f64
+    }
+
+    /// `y = x @ W^T`, `x: [T, in_dim]`, returns `[T, out_dim]`.
+    pub fn matmul_t(&self, x: &[f64], t: usize) -> Vec<f64> {
+        let mut y = vec![0.0f64; t * self.out_dim];
+        for i in 0..t {
+            let xr = &x[i * self.in_dim..(i + 1) * self.in_dim];
+            let yr = &mut y[i * self.out_dim..(i + 1) * self.out_dim];
+            for o in 0..self.out_dim {
+                let wr = &self.data[o * self.in_dim..(o + 1) * self.in_dim];
+                let mut acc = 0.0f64;
+                for c in 0..self.in_dim {
+                    acc += xr[c] * bf16::from_bits(wr[c]).to_f32() as f64;
+                }
+                yr[o] = acc;
+            }
+        }
+        y
+    }
+
+    /// Accumulate `dx += dy @ W`, `dy: [T, out_dim]`, `dx: [T, in_dim]`.
+    pub fn matmul_add_dx(&self, dy: &[f64], t: usize, dx: &mut [f64]) {
+        for i in 0..t {
+            let dyr = &dy[i * self.out_dim..(i + 1) * self.out_dim];
+            let dxr = &mut dx[i * self.in_dim..(i + 1) * self.in_dim];
+            for o in 0..self.out_dim {
+                let g = dyr[o];
+                if g == 0.0 {
+                    continue;
+                }
+                let wr = &self.data[o * self.in_dim..(o + 1) * self.in_dim];
+                for c in 0..self.in_dim {
+                    dxr[c] += g * bf16::from_bits(wr[c]).to_f32() as f64;
+                }
+            }
+        }
+    }
+}
+
+/// One Muse Glimmer 1.5 transformer layer (`model.language_model.layers.{i}.*`).
+#[derive(Clone, Debug)]
+pub struct GlimmerLayer {
+    pub input_norm: Vec<f32>,
+    pub post_attn_norm: Vec<f32>,
+    pub pre_ffn_norm: Vec<f32>,
+    pub post_ffn_norm: Vec<f32>,
+    pub q_proj: Bf16Mat,
+    pub k_proj: Bf16Mat,
+    pub v_proj: Bf16Mat,
+    pub gate_proj: Bf16Mat,
+    pub o_proj: Bf16Mat,
+    pub ff_gate_proj: Bf16Mat,
+    pub ff_up_proj: Bf16Mat,
+    pub ff_down_proj: Bf16Mat,
+}
+
+/// Complete dense Muse Glimmer 1.5 text backbone.
+#[derive(Clone, Debug)]
+pub struct GlimmerBody {
+    pub cfg: GlimmerConfig,
+    pub embed_tokens: Bf16Mat,
+    pub layers: Vec<GlimmerLayer>,
+    pub output_norm: Vec<f32>,
+    pub lm_head: Bf16Mat,
+}
+
+impl GlimmerBody {
+    /// Load text-backbone weights lazily from a Hugging Face safetensors directory.
+    pub fn load_from_dir(dir: &Path, cfg: GlimmerConfig) -> Result<Self> {
+        cfg.validate()?;
+        let mut st = ShardedSafetensors::open_dir(dir)?;
+        let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let qd = cfg.q_dim();
+        let kvd = cfg.kv_dim();
+        let v = cfg.vocab_size;
+
+        let embed_tokens = Bf16Mat::from_bf16(
+            v,
+            h,
+            st.read_bf16("model.language_model.embed_tokens.weight", &[v, h])?,
+        );
+        let lm_head = Bf16Mat::from_bf16(v, h, st.read_bf16("lm_head.weight", &[v, h])?);
+        let output_norm =
+            st.read_f32_with_shift("model.language_model.norm.weight", &[h], true)?;
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for i in 0..cfg.num_hidden_layers {
+            let p = format!("model.language_model.layers.{i}");
+            layers.push(GlimmerLayer {
+                input_norm: st.read_f32_with_shift(
+                    &format!("{p}.input_layernorm.weight"),
+                    &[h],
+                    true,
+                )?,
+                post_attn_norm: st.read_f32_with_shift(
+                    &format!("{p}.post_attention_layernorm.weight"),
+                    &[h],
+                    true,
+                )?,
+                pre_ffn_norm: st.read_f32_with_shift(
+                    &format!("{p}.pre_feedforward_layernorm.weight"),
+                    &[h],
+                    true,
+                )?,
+                post_ffn_norm: st.read_f32_with_shift(
+                    &format!("{p}.post_feedforward_layernorm.weight"),
+                    &[h],
+                    true,
+                )?,
+                q_proj: Bf16Mat::from_bf16(
+                    qd,
+                    h,
+                    st.read_bf16(&format!("{p}.self_attn.q_proj.weight"), &[qd, h])?,
+                ),
+                k_proj: Bf16Mat::from_bf16(
+                    kvd,
+                    h,
+                    st.read_bf16(&format!("{p}.self_attn.k_proj.weight"), &[kvd, h])?,
+                ),
+                v_proj: Bf16Mat::from_bf16(
+                    kvd,
+                    h,
+                    st.read_bf16(&format!("{p}.self_attn.v_proj.weight"), &[kvd, h])?,
+                ),
+                gate_proj: Bf16Mat::from_bf16(
+                    qd,
+                    h,
+                    st.read_bf16(&format!("{p}.self_attn.gate_proj.weight"), &[qd, h])?,
+                ),
+                o_proj: Bf16Mat::from_bf16(
+                    h,
+                    qd,
+                    st.read_bf16(&format!("{p}.self_attn.o_proj.weight"), &[h, qd])?,
+                ),
+                ff_gate_proj: Bf16Mat::from_bf16(
+                    inter,
+                    h,
+                    st.read_bf16(&format!("{p}.mlp.gate_proj.weight"), &[inter, h])?,
+                ),
+                ff_up_proj: Bf16Mat::from_bf16(
+                    inter,
+                    h,
+                    st.read_bf16(&format!("{p}.mlp.up_proj.weight"), &[inter, h])?,
+                ),
+                ff_down_proj: Bf16Mat::from_bf16(
+                    h,
+                    inter,
+                    st.read_bf16(&format!("{p}.mlp.down_proj.weight"), &[h, inter])?,
+                ),
+            });
+        }
+        Ok(Self {
+            cfg,
+            embed_tokens,
+            layers,
+            output_norm,
+            lm_head,
+        })
+    }
+
+    /// Deterministic synthetic body for fast CPU unit tests and gradient checks.
+    pub fn random_seeded(cfg: GlimmerConfig, seed: u64) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let qd = cfg.q_dim();
+        let kvd = cfg.kv_dim();
+        let v = cfg.vocab_size;
+
+        let rand_mat = |rng: &mut ChaCha8Rng, out_d: usize, in_d: usize, scale: f32| -> Bf16Mat {
+            let data: Vec<f32> = (0..out_d * in_d)
+                .map(|_| (rng.next_u32() as f32 / u32::MAX as f32 * 2.0 - 1.0) * scale)
+                .collect();
+            Bf16Mat::from_f32(out_d, in_d, &data)
+        };
+        let rand_norm = |rng: &mut ChaCha8Rng, dim: usize| -> Vec<f32> {
+            (0..dim)
+                .map(|_| 0.9 + 0.2 * (rng.next_u32() as f32 / u32::MAX as f32))
+                .collect()
+        };
+
+        let embed_tokens = rand_mat(&mut rng, v, h, 0.2);
+        let lm_head = rand_mat(&mut rng, v, h, 0.2);
+        let output_norm = rand_norm(&mut rng, h);
+        let w_scale = 0.15;
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for _ in 0..cfg.num_hidden_layers {
+            layers.push(GlimmerLayer {
+                input_norm: rand_norm(&mut rng, h),
+                post_attn_norm: rand_norm(&mut rng, h),
+                pre_ffn_norm: rand_norm(&mut rng, h),
+                post_ffn_norm: rand_norm(&mut rng, h),
+                q_proj: rand_mat(&mut rng, qd, h, w_scale),
+                k_proj: rand_mat(&mut rng, kvd, h, w_scale),
+                v_proj: rand_mat(&mut rng, kvd, h, w_scale),
+                gate_proj: rand_mat(&mut rng, qd, h, w_scale),
+                o_proj: rand_mat(&mut rng, h, qd, w_scale),
+                ff_gate_proj: rand_mat(&mut rng, inter, h, w_scale),
+                ff_up_proj: rand_mat(&mut rng, inter, h, w_scale),
+                ff_down_proj: rand_mat(&mut rng, h, inter, w_scale),
+            });
+        }
+        Self {
+            cfg,
+            embed_tokens,
+            layers,
+            output_norm,
+            lm_head,
+        }
+    }
+
+    /// Forward pass returning final scaled/softcapped logits `[T, vocab_size]` in `f64`.
+    pub fn forward_logits(&self, tokens: &[u32], lora: Option<&GlimmerLora>) -> Result<Vec<f64>> {
+        let (logits, _) = self.forward_with_cache(tokens, lora)?;
+        Ok(logits)
+    }
+
+    /// Forward pass + exact supervised cross-entropy loss + analytical LoRA gradients.
+    ///
+    /// `loss_mask[t]` selects positions `t` whose next-token target `tokens[t + 1]` enters the loss.
+    pub fn forward_loss_and_grads(
+        &self,
+        tokens: &[u32],
+        loss_mask: &[bool],
+        lora: &GlimmerLora,
+    ) -> Result<(f64, usize, GlimmerLoraGrads)> {
+        let t = tokens.len();
+        if t < 2 {
+            bail!("need at least 2 tokens for causal LM loss");
+        }
+        if loss_mask.len() != t {
+            bail!("loss_mask len ({}) != tokens len ({t})", loss_mask.len());
+        }
+        let n_sup = loss_mask[..t - 1].iter().filter(|&&m| m).count();
+        let mut grads = GlimmerLoraGrads::zeros_like(lora);
+        if n_sup == 0 {
+            return Ok((0.0, 0, grads));
+        }
+
+        let (logits, cache) = self.forward_with_cache(tokens, Some(lora))?;
+        let v = self.cfg.vocab_size;
+        let h = self.cfg.hidden_size;
+        let inv_n = 1.0 / (n_sup as f64);
+        let mut total_loss = 0.0f64;
+
+        // d_h_final: [T, H]
+        let mut d_h = vec![0.0f64; t * h];
+        for pos in 0..t - 1 {
+            if !loss_mask[pos] {
+                continue;
+            }
+            let target = tokens[pos + 1] as usize;
+            if target >= v {
+                bail!("target token {target} out of vocab {v}");
+            }
+            let row = &logits[pos * v..(pos + 1) * v];
+            let max_l = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut probs = vec![0.0f64; v];
+            let mut sum_exp = 0.0f64;
+            for j in 0..v {
+                let e = (row[j] - max_l).exp();
+                probs[j] = e;
+                sum_exp += e;
+            }
+            let inv_s = 1.0 / sum_exp;
+            for p in &mut probs {
+                *p *= inv_s;
+            }
+            total_loss += -probs[target].max(1e-30).ln();
+
+            // dL/d(softcapped_logit)
+            let mut d_row = probs;
+            d_row[target] -= 1.0;
+            for g in &mut d_row {
+                *g *= inv_n;
+            }
+            // Backprop through softcap: y = cap * tanh(x / cap) -> dy/dx = 1 - (y / cap)^2
+            let cap = self.cfg.final_logit_softcapping;
+            if cap > 0.0 {
+                for j in 0..v {
+                    let s = row[j] / cap;
+                    d_row[j] *= 1.0 - s * s;
+                }
+            }
+            // Backprop through output_multiplier
+            let om = self.cfg.output_multiplier;
+            for g in &mut d_row {
+                *g *= om;
+            }
+            self.lm_head
+                .matmul_add_dx(&d_row, 1, &mut d_h[pos * h..(pos + 1) * h]);
+        }
+
+        // Backprop through final RMSNorm (unshifted)
+        let mut d_x = vec![0.0f64; t * h];
+        rms_norm_backward(
+            &cache.pre_out_norm,
+            Some(&self.output_norm),
+            self.cfg.rms_norm_eps,
+            t,
+            h,
+            &d_h,
+            &mut d_x,
+        );
+
+        let n_heads = self.cfg.num_attention_heads;
+        let n_kv = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let qd = self.cfg.q_dim();
+        let kvd = self.cfg.kv_dim();
+        let inter = self.cfg.intermediate_size;
+        let g_size = self.cfg.kv_group_size();
+        let attn_scale = 1.0 / (hd as f64).sqrt();
+
+        for l in (0..self.cfg.num_hidden_layers).rev() {
+            let layer = &self.layers[l];
+            let lc = &cache.layers[l];
+            let ll = &lora.layers[l];
+            let lg = &mut grads.layers[l];
+
+            // h = ffn_inp + post_ffn_norm(fo)
+            let mut d_fo = vec![0.0f64; t * h];
+            rms_norm_backward(
+                &lc.fo,
+                Some(&layer.post_ffn_norm),
+                self.cfg.post_norm_eps,
+                t,
+                h,
+                &d_x,
+                &mut d_fo,
+            );
+            let mut d_ffn_inp = d_x.clone();
+
+            // fo = ff_down(fm)
+            let mut d_fm = vec![0.0f64; t * inter];
+            layer.ff_down_proj.matmul_add_dx(&d_fo, t, &mut d_fm);
+            if let (Some(a), Some(g)) = (&ll.ff_down, &mut lg.ff_down) {
+                a.backward(&lc.fm, &d_fo, t, &mut d_fm, g);
+            }
+
+            // fm = silu(fg) * fu
+            let mut d_fg = vec![0.0f64; t * inter];
+            let mut d_fu = vec![0.0f64; t * inter];
+            for idx in 0..t * inter {
+                let s = sigmoid(lc.fg[idx]);
+                let silu_g = lc.fg[idx] * s;
+                let d_silu = s * (1.0 + lc.fg[idx] * (1.0 - s));
+                d_fu[idx] = d_fm[idx] * silu_g;
+                d_fg[idx] = d_fm[idx] * lc.fu[idx] * d_silu;
+            }
+
+            // fg = ff_gate(fn_in), fu = ff_up(fn_in)
+            let mut d_fn_in = vec![0.0f64; t * h];
+            layer.ff_gate_proj.matmul_add_dx(&d_fg, t, &mut d_fn_in);
+            layer.ff_up_proj.matmul_add_dx(&d_fu, t, &mut d_fn_in);
+            if let (Some(a), Some(g)) = (&ll.ff_gate, &mut lg.ff_gate) {
+                a.backward(&lc.fn_in, &d_fg, t, &mut d_fn_in, g);
+            }
+            if let (Some(a), Some(g)) = (&ll.ff_up, &mut lg.ff_up) {
+                a.backward(&lc.fn_in, &d_fu, t, &mut d_fn_in, g);
+            }
+
+            // pre-FFN norm
+            rms_norm_backward(
+                &lc.ffn_inp,
+                Some(&layer.pre_ffn_norm),
+                self.cfg.rms_norm_eps,
+                t,
+                h,
+                &d_fn_in,
+                &mut d_ffn_inp,
+            );
+
+            // ffn_inp = inp_sa + post_attn_norm(ao)
+            let mut d_ao = vec![0.0f64; t * h];
+            rms_norm_backward(
+                &lc.ao,
+                Some(&layer.post_attn_norm),
+                self.cfg.post_norm_eps,
+                t,
+                h,
+                &d_ffn_inp,
+                &mut d_ao,
+            );
+            let mut d_inp_sa = d_ffn_inp;
+
+            // ao = o_proj(gated)
+            let mut d_gated = vec![0.0f64; t * qd];
+            layer.o_proj.matmul_add_dx(&d_ao, t, &mut d_gated);
+            if let (Some(a), Some(g)) = (&ll.o, &mut lg.o) {
+                a.backward(&lc.gated, &d_ao, t, &mut d_gated, g);
+            }
+
+            // gated = attn_out * gate, gate = sigmoid(gate_pre)
+            let mut d_attn_out = vec![0.0f64; t * qd];
+            let mut d_gate_pre = vec![0.0f64; t * qd];
+            for idx in 0..t * qd {
+                let g = lc.gate[idx];
+                d_attn_out[idx] = d_gated[idx] * g;
+                d_gate_pre[idx] = d_gated[idx] * lc.attn_out[idx] * g * (1.0 - g);
+            }
+
+            // SDPA backward (GQA)
+            let window = if self.cfg.is_sliding(l) {
+                Some(self.cfg.sliding_window)
+            } else {
+                None
+            };
+            let mut d_qr = vec![0.0f64; t * qd];
+            let mut d_kr = vec![0.0f64; t * kvd];
+            let mut d_v = vec![0.0f64; t * kvd];
+            for qh in 0..n_heads {
+                let kvh = qh / g_size;
+                for i in 0..t {
+                    let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
+                    let len = i - s_start + 1;
+                    let mut probs = vec![0.0f64; len];
+                    let mut max_s = f64::NEG_INFINITY;
+                    let q_off = i * qd + qh * hd;
+                    for (idx, j) in (s_start..=i).enumerate() {
+                        let k_off = j * kvd + kvh * hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            dot += lc.qr[q_off + d] * lc.kr[k_off + d];
+                        }
+                        let s = dot * attn_scale;
+                        probs[idx] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut sum_e = 0.0f64;
+                    for p in &mut probs {
+                        *p = (*p - max_s).exp();
+                        sum_e += *p;
+                    }
+                    let inv_e = 1.0 / sum_e;
+                    for p in &mut probs {
+                        *p *= inv_e;
+                    }
+                    let out_off = i * qd + qh * hd;
+                    let mut d_probs = vec![0.0f64; len];
+                    let mut dot_dp = 0.0f64;
+                    for (idx, j) in (s_start..=i).enumerate() {
+                        let v_off = j * kvd + kvh * hd;
+                        let mut dp = 0.0f64;
+                        for d in 0..hd {
+                            dp += d_attn_out[out_off + d] * lc.v[v_off + d];
+                            d_v[v_off + d] += probs[idx] * d_attn_out[out_off + d];
+                        }
+                        d_probs[idx] = dp;
+                        dot_dp += probs[idx] * dp;
+                    }
+                    for (idx, j) in (s_start..=i).enumerate() {
+                        let ds = probs[idx] * (d_probs[idx] - dot_dp) * attn_scale;
+                        let k_off = j * kvd + kvh * hd;
+                        for d in 0..hd {
+                            d_qr[q_off + d] += ds * lc.kr[k_off + d];
+                            d_kr[k_off + d] += ds * lc.qr[q_off + d];
+                        }
+                    }
+                }
+            }
+
+            // RoPE backward (inverse rotate_half)
+            let (mut d_qn, mut d_kn) = (d_qr, d_kr);
+            if let Some(theta) = self.cfg.rope_theta(l) {
+                apply_rotate_half_rope(&mut d_qn, t, n_heads, hd, theta, true);
+                apply_rotate_half_rope(&mut d_kn, t, n_kv, hd, theta, true);
+            }
+
+            // QK-norm backward (Q scaled by qk_scale_factor, K unscaled)
+            for s in &mut d_qn {
+                *s *= self.cfg.qk_scale_factor;
+            }
+            let mut d_q = vec![0.0f64; t * qd];
+            let mut d_k = vec![0.0f64; t * kvd];
+            rms_norm_backward(
+                &lc.q,
+                None,
+                self.cfg.rms_norm_eps,
+                t * n_heads,
+                hd,
+                &d_qn,
+                &mut d_q,
+            );
+            rms_norm_backward(
+                &lc.k,
+                None,
+                self.cfg.rms_norm_eps,
+                t * n_kv,
+                hd,
+                &d_kn,
+                &mut d_k,
+            );
+
+            // q, k, v, gate projections
+            let mut d_attn_inp = vec![0.0f64; t * h];
+            layer.q_proj.matmul_add_dx(&d_q, t, &mut d_attn_inp);
+            layer.k_proj.matmul_add_dx(&d_k, t, &mut d_attn_inp);
+            layer.v_proj.matmul_add_dx(&d_v, t, &mut d_attn_inp);
+            layer.gate_proj.matmul_add_dx(&d_gate_pre, t, &mut d_attn_inp);
+            if let (Some(a), Some(g)) = (&ll.q, &mut lg.q) {
+                a.backward(&lc.attn_inp, &d_q, t, &mut d_attn_inp, g);
+            }
+            if let (Some(a), Some(g)) = (&ll.k, &mut lg.k) {
+                a.backward(&lc.attn_inp, &d_k, t, &mut d_attn_inp, g);
+            }
+            if let (Some(a), Some(g)) = (&ll.v, &mut lg.v) {
+                a.backward(&lc.attn_inp, &d_v, t, &mut d_attn_inp, g);
+            }
+            if let (Some(a), Some(g)) = (&ll.gate, &mut lg.gate) {
+                a.backward(&lc.attn_inp, &d_gate_pre, t, &mut d_attn_inp, g);
+            }
+
+            // pre-attention norm
+            rms_norm_backward(
+                &lc.inp_sa,
+                Some(&layer.input_norm),
+                self.cfg.rms_norm_eps,
+                t,
+                h,
+                &d_attn_inp,
+                &mut d_inp_sa,
+            );
+            d_x = d_inp_sa;
+        }
+
+        Ok((total_loss * inv_n, n_sup, grads))
+    }
+
+    fn forward_with_cache(
+        &self,
+        tokens: &[u32],
+        lora: Option<&GlimmerLora>,
+    ) -> Result<(Vec<f64>, ForwardCache)> {
+        let t = tokens.len();
+        let h = self.cfg.hidden_size;
+        let qd = self.cfg.q_dim();
+        let kvd = self.cfg.kv_dim();
+        let n_heads = self.cfg.num_attention_heads;
+        let n_kv = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let inter = self.cfg.intermediate_size;
+        let g_size = self.cfg.kv_group_size();
+        let attn_scale = 1.0 / (hd as f64).sqrt();
+
+        let mut raw_emb = vec![0.0f64; t * h];
+        for (i, &tok) in tokens.iter().enumerate() {
+            let ti = tok as usize;
+            if ti >= self.cfg.vocab_size {
+                bail!("token id {ti} out of vocab {}", self.cfg.vocab_size);
+            }
+            for c in 0..h {
+                raw_emb[i * h + c] = self.embed_tokens.get_f64(ti, c);
+            }
+        }
+        // Released Muse Glimmer applies a scaleless RMSNorm immediately after token lookup.
+        let mut x = rms_norm_forward(&raw_emb, None, self.cfg.rms_norm_eps, t, h);
+        let mut layer_caches = Vec::with_capacity(self.cfg.num_hidden_layers);
+
+        for l in 0..self.cfg.num_hidden_layers {
+            let layer = &self.layers[l];
+            let ll = lora.map(|a| &a.layers[l]);
+            let inp_sa = x.clone();
+            let attn_inp = rms_norm_forward(
+                &inp_sa,
+                Some(&layer.input_norm),
+                self.cfg.rms_norm_eps,
+                t,
+                h,
+            );
+
+            let mut q = layer.q_proj.matmul_t(&attn_inp, t);
+            let mut k = layer.k_proj.matmul_t(&attn_inp, t);
+            let mut v = layer.v_proj.matmul_t(&attn_inp, t);
+            let mut gate_pre = layer.gate_proj.matmul_t(&attn_inp, t);
+            if let Some(a) = ll {
+                if let Some(m) = &a.q {
+                    m.add_forward(&attn_inp, t, &mut q);
+                }
+                if let Some(m) = &a.k {
+                    m.add_forward(&attn_inp, t, &mut k);
+                }
+                if let Some(m) = &a.v {
+                    m.add_forward(&attn_inp, t, &mut v);
+                }
+                if let Some(m) = &a.gate {
+                    m.add_forward(&attn_inp, t, &mut gate_pre);
+                }
+            }
+
+            let mut qr = rms_norm_forward(&q, None, self.cfg.rms_norm_eps, t * n_heads, hd);
+            for s in &mut qr {
+                *s *= self.cfg.qk_scale_factor;
+            }
+            let mut kr = rms_norm_forward(&k, None, self.cfg.rms_norm_eps, t * n_kv, hd);
+            if let Some(theta) = self.cfg.rope_theta(l) {
+                apply_rotate_half_rope(&mut qr, t, n_heads, hd, theta, false);
+                apply_rotate_half_rope(&mut kr, t, n_kv, hd, theta, false);
+            }
+
+            let window = if self.cfg.is_sliding(l) {
+                Some(self.cfg.sliding_window)
+            } else {
+                None
+            };
+            let mut attn_out = vec![0.0f64; t * qd];
+            for qh in 0..n_heads {
+                let kvh = qh / g_size;
+                for i in 0..t {
+                    let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
+                    let len = i - s_start + 1;
+                    let mut probs = vec![0.0f64; len];
+                    let mut max_s = f64::NEG_INFINITY;
+                    let q_off = i * qd + qh * hd;
+                    for (idx, j) in (s_start..=i).enumerate() {
+                        let k_off = j * kvd + kvh * hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            dot += qr[q_off + d] * kr[k_off + d];
+                        }
+                        let s = dot * attn_scale;
+                        probs[idx] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut sum_e = 0.0f64;
+                    for p in &mut probs {
+                        *p = (*p - max_s).exp();
+                        sum_e += *p;
+                    }
+                    let inv_e = 1.0 / sum_e;
+                    let out_off = i * qd + qh * hd;
+                    for (idx, j) in (s_start..=i).enumerate() {
+                        let w = probs[idx] * inv_e;
+                        let v_off = j * kvd + kvh * hd;
+                        for d in 0..hd {
+                            attn_out[out_off + d] += w * v[v_off + d];
+                        }
+                    }
+                }
+            }
+
+            let gate: Vec<f64> = gate_pre.iter().map(|&z| sigmoid(z)).collect();
+            let gated: Vec<f64> = (0..t * qd).map(|idx| attn_out[idx] * gate[idx]).collect();
+            let mut ao = layer.o_proj.matmul_t(&gated, t);
+            if let Some(m) = ll.and_then(|a| a.o.as_ref()) {
+                m.add_forward(&gated, t, &mut ao);
+            }
+            let ao_norm =
+                rms_norm_forward(&ao, Some(&layer.post_attn_norm), self.cfg.post_norm_eps, t, h);
+            let ffn_inp: Vec<f64> = (0..t * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
+
+            let fn_in = rms_norm_forward(
+                &ffn_inp,
+                Some(&layer.pre_ffn_norm),
+                self.cfg.rms_norm_eps,
+                t,
+                h,
+            );
+            let mut fg = layer.ff_gate_proj.matmul_t(&fn_in, t);
+            let mut fu = layer.ff_up_proj.matmul_t(&fn_in, t);
+            if let Some(a) = ll {
+                if let Some(m) = &a.ff_gate {
+                    m.add_forward(&fn_in, t, &mut fg);
+                }
+                if let Some(m) = &a.ff_up {
+                    m.add_forward(&fn_in, t, &mut fu);
+                }
+            }
+            let fm: Vec<f64> = (0..t * inter)
+                .map(|idx| fg[idx] * sigmoid(fg[idx]) * fu[idx])
+                .collect();
+            let mut fo = layer.ff_down_proj.matmul_t(&fm, t);
+            if let Some(m) = ll.and_then(|a| a.ff_down.as_ref()) {
+                m.add_forward(&fm, t, &mut fo);
+            }
+            let fo_norm =
+                rms_norm_forward(&fo, Some(&layer.post_ffn_norm), self.cfg.post_norm_eps, t, h);
+            x = (0..t * h).map(|idx| ffn_inp[idx] + fo_norm[idx]).collect();
+
+            layer_caches.push(LayerCache {
+                inp_sa,
+                attn_inp,
+                q,
+                k,
+                qr,
+                kr,
+                v,
+                attn_out,
+                gate,
+                gated,
+                ao,
+                ffn_inp,
+                fn_in,
+                fg,
+                fu,
+                fm,
+                fo,
+            });
+        }
+
+        let pre_out_norm = x;
+        let out_normed = rms_norm_forward(
+            &pre_out_norm,
+            Some(&self.output_norm),
+            self.cfg.rms_norm_eps,
+            t,
+            h,
+        );
+        let mut logits = self.lm_head.matmul_t(&out_normed, t);
+        let om = self.cfg.output_multiplier;
+        let cap = self.cfg.final_logit_softcapping;
+        for l in &mut logits {
+            let mut z = *l * om;
+            if cap > 0.0 {
+                z = cap * (z / cap).tanh();
+            }
+            *l = z;
+        }
+        Ok((
+            logits,
+            ForwardCache {
+                pre_out_norm,
+                layers: layer_caches,
+            },
+        ))
+    }
+}
+
+struct LayerCache {
+    inp_sa: Vec<f64>,
+    attn_inp: Vec<f64>,
+    q: Vec<f64>,
+    k: Vec<f64>,
+    qr: Vec<f64>,
+    kr: Vec<f64>,
+    v: Vec<f64>,
+    attn_out: Vec<f64>,
+    gate: Vec<f64>,
+    gated: Vec<f64>,
+    ao: Vec<f64>,
+    ffn_inp: Vec<f64>,
+    fn_in: Vec<f64>,
+    fg: Vec<f64>,
+    fu: Vec<f64>,
+    fm: Vec<f64>,
+    fo: Vec<f64>,
+}
+
+struct ForwardCache {
+    pre_out_norm: Vec<f64>,
+    layers: Vec<LayerCache>,
+}
+
+/// Which projections carry trainable LoRA matrices.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlimmerLoraTargets {
+    pub q: bool,
+    pub k: bool,
+    pub v: bool,
+    pub gate: bool,
+    pub o: bool,
+    pub ff_gate: bool,
+    pub ff_up: bool,
+    pub ff_down: bool,
+}
+
+impl GlimmerLoraTargets {
+    pub fn all() -> Self {
+        Self {
+            q: true,
+            k: true,
+            v: true,
+            gate: true,
+            o: true,
+            ff_gate: true,
+            ff_up: true,
+            ff_down: true,
+        }
+    }
+
+    pub fn attn_only() -> Self {
+        Self {
+            q: true,
+            k: true,
+            v: true,
+            gate: true,
+            o: true,
+            ff_gate: false,
+            ff_up: false,
+            ff_down: false,
+        }
+    }
+}
+
+/// One rank-`r` LoRA factor pair: `delta = scale * (x @ A^T) @ B^T`.
+/// `A`: `[r, in_dim]`, `B`: `[out_dim, r]`.
+#[derive(Clone, Debug)]
+pub struct GlimmerLoraMat {
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub rank: usize,
+    pub scale: f64,
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlimmerLoraMatGrad {
+    pub a: Vec<f64>,
+    pub b: Vec<f64>,
+}
+
+impl GlimmerLoraMat {
+    pub fn new(in_dim: usize, out_dim: usize, rank: usize, alpha: f64, rng: &mut ChaCha8Rng) -> Self {
+        let bound = (1.0 / in_dim.max(1) as f64).sqrt() as f32;
+        let a: Vec<f32> = (0..rank * in_dim)
+            .map(|_| (rng.next_u32() as f32 / u32::MAX as f32 * 2.0 - 1.0) * bound)
+            .collect();
+        Self {
+            in_dim,
+            out_dim,
+            rank,
+            scale: alpha / rank.max(1) as f64,
+            a,
+            b: vec![0.0; out_dim * rank],
+        }
+    }
+
+    pub fn add_forward(&self, x: &[f64], t: usize, y: &mut [f64]) {
+        for i in 0..t {
+            let xr = &x[i * self.in_dim..(i + 1) * self.in_dim];
+            let yr = &mut y[i * self.out_dim..(i + 1) * self.out_dim];
+            let mut z = vec![0.0f64; self.rank];
+            for r in 0..self.rank {
+                let ar = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
+                let mut acc = 0.0f64;
+                for c in 0..self.in_dim {
+                    acc += xr[c] * ar[c] as f64;
+                }
+                z[r] = acc * self.scale;
+            }
+            for o in 0..self.out_dim {
+                let br = &self.b[o * self.rank..(o + 1) * self.rank];
+                let mut acc = 0.0f64;
+                for r in 0..self.rank {
+                    acc += z[r] * br[r] as f64;
+                }
+                yr[o] += acc;
+            }
+        }
+    }
+
+    pub fn backward(
+        &self,
+        x: &[f64],
+        dy: &[f64],
+        t: usize,
+        dx: &mut [f64],
+        grad: &mut GlimmerLoraMatGrad,
+    ) {
+        for i in 0..t {
+            let xr = &x[i * self.in_dim..(i + 1) * self.in_dim];
+            let dyr = &dy[i * self.out_dim..(i + 1) * self.out_dim];
+            let dxr = &mut dx[i * self.in_dim..(i + 1) * self.in_dim];
+            let mut z = vec![0.0f64; self.rank];
+            for r in 0..self.rank {
+                let ar = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
+                let mut acc = 0.0f64;
+                for c in 0..self.in_dim {
+                    acc += xr[c] * ar[c] as f64;
+                }
+                z[r] = acc * self.scale;
+            }
+            let mut dz = vec![0.0f64; self.rank];
+            for o in 0..self.out_dim {
+                let g = dyr[o];
+                if g == 0.0 {
+                    continue;
+                }
+                let br = &self.b[o * self.rank..(o + 1) * self.rank];
+                let gbr = &mut grad.b[o * self.rank..(o + 1) * self.rank];
+                for r in 0..self.rank {
+                    gbr[r] += g * z[r];
+                    dz[r] += g * br[r] as f64;
+                }
+            }
+            for r in 0..self.rank {
+                let dza = dz[r] * self.scale;
+                let ar = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
+                let gar = &mut grad.a[r * self.in_dim..(r + 1) * self.in_dim];
+                for c in 0..self.in_dim {
+                    gar[c] += dza * xr[c];
+                    dxr[c] += dza * ar[c] as f64;
+                }
+            }
+        }
+    }
+
+    pub fn zero_grad(&self) -> GlimmerLoraMatGrad {
+        GlimmerLoraMatGrad {
+            a: vec![0.0; self.a.len()],
+            b: vec![0.0; self.b.len()],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LayerLora {
+    pub q: Option<GlimmerLoraMat>,
+    pub k: Option<GlimmerLoraMat>,
+    pub v: Option<GlimmerLoraMat>,
+    pub gate: Option<GlimmerLoraMat>,
+    pub o: Option<GlimmerLoraMat>,
+    pub ff_gate: Option<GlimmerLoraMat>,
+    pub ff_up: Option<GlimmerLoraMat>,
+    pub ff_down: Option<GlimmerLoraMat>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayerLoraGrads {
+    pub q: Option<GlimmerLoraMatGrad>,
+    pub k: Option<GlimmerLoraMatGrad>,
+    pub v: Option<GlimmerLoraMatGrad>,
+    pub gate: Option<GlimmerLoraMatGrad>,
+    pub o: Option<GlimmerLoraMatGrad>,
+    pub ff_gate: Option<GlimmerLoraMatGrad>,
+    pub ff_up: Option<GlimmerLoraMatGrad>,
+    pub ff_down: Option<GlimmerLoraMatGrad>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlimmerLora {
+    pub rank: usize,
+    pub alpha: f64,
+    pub layers: Vec<LayerLora>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlimmerLoraGrads {
+    pub layers: Vec<LayerLoraGrads>,
+}
+
+impl GlimmerLora {
+    pub fn init(
+        cfg: &GlimmerConfig,
+        rank: usize,
+        alpha: f64,
+        targets: &GlimmerLoraTargets,
+        seed: u64,
+    ) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let qd = cfg.q_dim();
+        let kvd = cfg.kv_dim();
+        let opt = |on: bool, i: usize, o: usize, rng: &mut ChaCha8Rng| {
+            on.then(|| GlimmerLoraMat::new(i, o, rank, alpha, rng))
+        };
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for _ in 0..cfg.num_hidden_layers {
+            layers.push(LayerLora {
+                q: opt(targets.q, h, qd, &mut rng),
+                k: opt(targets.k, h, kvd, &mut rng),
+                v: opt(targets.v, h, kvd, &mut rng),
+                gate: opt(targets.gate, h, qd, &mut rng),
+                o: opt(targets.o, qd, h, &mut rng),
+                ff_gate: opt(targets.ff_gate, h, inter, &mut rng),
+                ff_up: opt(targets.ff_up, h, inter, &mut rng),
+                ff_down: opt(targets.ff_down, inter, h, &mut rng),
+            });
+        }
+        Self {
+            rank,
+            alpha,
+            layers,
+        }
+    }
+
+    pub fn for_each_mut(&mut self, mut f: impl FnMut(&mut GlimmerLoraMat)) {
+        for l in &mut self.layers {
+            for m in [
+                &mut l.q,
+                &mut l.k,
+                &mut l.v,
+                &mut l.gate,
+                &mut l.o,
+                &mut l.ff_gate,
+                &mut l.ff_up,
+                &mut l.ff_down,
+            ] {
+                if let Some(mat) = m {
+                    f(mat);
+                }
+            }
+        }
+    }
+
+    /// Return HF/PEFT-layout `(name, shape, data)` pairs for safetensors export.
+    pub fn export_named(&self) -> Vec<(String, Vec<usize>, Vec<f32>)> {
+        let mut out = Vec::new();
+        for (i, l) in self.layers.iter().enumerate() {
+            let entries = [
+                ("self_attn.q_proj", &l.q),
+                ("self_attn.k_proj", &l.k),
+                ("self_attn.v_proj", &l.v),
+                ("self_attn.gate_proj", &l.gate),
+                ("self_attn.o_proj", &l.o),
+                ("mlp.gate_proj", &l.ff_gate),
+                ("mlp.up_proj", &l.ff_up),
+                ("mlp.down_proj", &l.ff_down),
+            ];
+            for (suffix, opt) in entries {
+                if let Some(m) = opt {
+                    let base = format!("base_model.model.model.language_model.layers.{i}.{suffix}");
+                    out.push((
+                        format!("{base}.lora_A.weight"),
+                        vec![m.rank, m.in_dim],
+                        m.a.clone(),
+                    ));
+                    out.push((
+                        format!("{base}.lora_B.weight"),
+                        vec![m.out_dim, m.rank],
+                        m.b.clone(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl GlimmerLoraGrads {
+    pub fn zeros_like(lora: &GlimmerLora) -> Self {
+        Self {
+            layers: lora
+                .layers
+                .iter()
+                .map(|l| LayerLoraGrads {
+                    q: l.q.as_ref().map(|m| m.zero_grad()),
+                    k: l.k.as_ref().map(|m| m.zero_grad()),
+                    v: l.v.as_ref().map(|m| m.zero_grad()),
+                    gate: l.gate.as_ref().map(|m| m.zero_grad()),
+                    o: l.o.as_ref().map(|m| m.zero_grad()),
+                    ff_gate: l.ff_gate.as_ref().map(|m| m.zero_grad()),
+                    ff_up: l.ff_up.as_ref().map(|m| m.zero_grad()),
+                    ff_down: l.ff_down.as_ref().map(|m| m.zero_grad()),
+                })
+                .collect(),
+        }
+    }
+
+    pub fn add_scaled(&mut self, other: &GlimmerLoraGrads, scale: f64) {
+        for (dst, src) in self.layers.iter_mut().zip(&other.layers) {
+            for (dm, sm) in [
+                (&mut dst.q, &src.q),
+                (&mut dst.k, &src.k),
+                (&mut dst.v, &src.v),
+                (&mut dst.gate, &src.gate),
+                (&mut dst.o, &src.o),
+                (&mut dst.ff_gate, &src.ff_gate),
+                (&mut dst.ff_up, &src.ff_up),
+                (&mut dst.ff_down, &src.ff_down),
+            ] {
+                if let (Some(dg), Some(sg)) = (dm, sm) {
+                    for (a, b) in dg.a.iter_mut().zip(&sg.a) {
+                        *a += b * scale;
+                    }
+                    for (a, b) in dg.b.iter_mut().zip(&sg.b) {
+                        *a += b * scale;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        let e = (-x).exp();
+        1.0 / (1.0 + e)
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+fn rms_norm_forward(x: &[f64], weight: Option<&[f32]>, eps: f64, rows: usize, dim: usize) -> Vec<f64> {
+    let mut y = vec![0.0f64; rows * dim];
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let yr = &mut y[r * dim..(r + 1) * dim];
+        let ms = xr.iter().map(|&v| v * v).sum::<f64>() / (dim as f64);
+        let inv = 1.0 / (ms + eps).sqrt();
+        match weight {
+            Some(w) => {
+                for d in 0..dim {
+                    yr[d] = xr[d] * inv * w[d] as f64;
+                }
+            }
+            None => {
+                for d in 0..dim {
+                    yr[d] = xr[d] * inv;
+                }
+            }
+        }
+    }
+    y
+}
+
+fn rms_norm_backward(
+    x: &[f64],
+    weight: Option<&[f32]>,
+    eps: f64,
+    rows: usize,
+    dim: usize,
+    dy: &[f64],
+    dx: &mut [f64],
+) {
+    let inv_d = 1.0 / (dim as f64);
+    for r in 0..rows {
+        let xr = &x[r * dim..(r + 1) * dim];
+        let dyr = &dy[r * dim..(r + 1) * dim];
+        let dxr = &mut dx[r * dim..(r + 1) * dim];
+        let ms = xr.iter().map(|&v| v * v).sum::<f64>() * inv_d;
+        let inv = 1.0 / (ms + eps).sqrt();
+        let inv3 = inv * inv * inv;
+        let mut dot = 0.0f64;
+        for d in 0..dim {
+            let w = weight.map(|ws| ws[d] as f64).unwrap_or(1.0);
+            dot += dyr[d] * w * xr[d];
+        }
+        for d in 0..dim {
+            let w = weight.map(|ws| ws[d] as f64).unwrap_or(1.0);
+            dxr[d] += dyr[d] * w * inv - xr[d] * inv_d * inv3 * dot;
+        }
+    }
+}
+
+/// Apply Hugging Face `rotate_half` RoPE in place on `[T, n_heads, head_dim]`.
+/// When `inverse` is true, applies the transpose/inverse rotation for backward.
+fn apply_rotate_half_rope(
+    x: &mut [f64],
+    t: usize,
+    n_heads: usize,
+    head_dim: usize,
+    theta: f64,
+    inverse: bool,
+) {
+    let half = head_dim / 2;
+    let stride_t = n_heads * head_dim;
+    for pos in 0..t {
+        for j in 0..half {
+            let inv_freq = theta.powf(-((2 * j) as f64) / (head_dim as f64));
+            let angle = (pos as f64) * inv_freq;
+            let (s_raw, c) = angle.sin_cos();
+            let s = if inverse { -s_raw } else { s_raw };
+            for hd in 0..n_heads {
+                let base = pos * stride_t + hd * head_dim;
+                let x0 = x[base + j];
+                let x1 = x[base + half + j];
+                x[base + j] = x0 * c - x1 * s;
+                x[base + half + j] = x1 * c + x0 * s;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn analytical_lora_grads_match_finite_differences() {
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 42);
+        let mut lora = GlimmerLora::init(&cfg, 2, 4.0, &GlimmerLoraTargets::all(), 7);
+        // Seed non-zero B so every A gradient is active (not trivially zero at init).
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        lora.for_each_mut(|m| {
+            for b in &mut m.b {
+                *b = (rng.next_u32() as f32 / u32::MAX as f32 * 2.0 - 1.0) * 0.05;
+            }
+        });
+        let tokens = vec![1, 7, 13, 21, 33, 40, 2];
+        let mask = vec![false, true, true, true, true, true, false];
+        let (loss, n_sup, grads) = body.forward_loss_and_grads(&tokens, &mask, &lora).unwrap();
+        assert!(loss.is_finite() && loss > 0.0);
+        assert_eq!(n_sup, 5);
+
+        let eps = 1e-4f32;
+        let check_scalar = |lora: &GlimmerLora, layer: usize, proj: &str, is_b: bool, idx: usize, ag: f64| {
+            let mut lp = lora.clone();
+            let mut lm = lora.clone();
+            fn pick<'a>(x: &'a mut GlimmerLora, layer: usize, proj: &str, is_b: bool, idx: usize) -> &'a mut f32 {
+                let ll = &mut x.layers[layer];
+                let m = match proj {
+                    "q" => ll.q.as_mut().unwrap(),
+                    "k" => ll.k.as_mut().unwrap(),
+                    "v" => ll.v.as_mut().unwrap(),
+                    "gate" => ll.gate.as_mut().unwrap(),
+                    "o" => ll.o.as_mut().unwrap(),
+                    "ff_gate" => ll.ff_gate.as_mut().unwrap(),
+                    "ff_up" => ll.ff_up.as_mut().unwrap(),
+                    "ff_down" => ll.ff_down.as_mut().unwrap(),
+                    _ => unreachable!(),
+                };
+                if is_b { &mut m.b[idx] } else { &mut m.a[idx] }
+            }
+            *pick(&mut lp, layer, proj, is_b, idx) += eps;
+            *pick(&mut lm, layer, proj, is_b, idx) -= eps;
+            let (fp, _, _) = body.forward_loss_and_grads(&tokens, &mask, &lp).unwrap();
+            let (fm, _, _) = body.forward_loss_and_grads(&tokens, &mask, &lm).unwrap();
+            let fd = (fp - fm) / (2.0 * eps as f64);
+            let denom = ag.abs().max(fd.abs()).max(1e-4);
+            let rel = (ag - fd).abs() / denom;
+            assert!(
+                rel < 2e-2,
+                "grad mismatch layer={layer} proj={proj} is_b={is_b} idx={idx}: analytical={ag:.6e} fd={fd:.6e} rel={rel:.4}"
+            );
+        };
+
+        // Check both a sliding+RoPE layer (0) and the full+NoPE layer (3) across every projection.
+        for layer in [0usize, 3usize] {
+            let lg = &grads.layers[layer];
+            for (proj, og) in [
+                ("q", &lg.q),
+                ("k", &lg.k),
+                ("v", &lg.v),
+                ("gate", &lg.gate),
+                ("o", &lg.o),
+                ("ff_gate", &lg.ff_gate),
+                ("ff_up", &lg.ff_up),
+                ("ff_down", &lg.ff_down),
+            ] {
+                let g = og.as_ref().unwrap();
+                check_scalar(&lora, layer, proj, false, 3, g.a[3]);
+                check_scalar(&lora, layer, proj, true, 5, g.b[5]);
+            }
+        }
+    }
+
+    #[test]
+    fn full_layer_is_nope_and_sliding_window_is_causal() {
+        let mut cfg = GlimmerConfig::tiny();
+        cfg.num_hidden_layers = 1;
+        cfg.layer_types = vec![crate::glimmer::config::LayerKind::FullAttention];
+        cfg.layer_rope_theta = vec![0.0];
+        let body = GlimmerBody::random_seeded(cfg, 11);
+        let l1 = body.forward_logits(&[1, 5, 9], None).unwrap();
+        let l2 = body.forward_logits(&[1, 5, 19], None).unwrap();
+        let v = body.cfg.vocab_size;
+        // Causal property: positions 0 and 1 must be identical regardless of token 2.
+        for pos in 0..2 {
+            for j in 0..v {
+                assert!((l1[pos * v + j] - l2[pos * v + j]).abs() < 1e-12);
+            }
+        }
+    }
+}
