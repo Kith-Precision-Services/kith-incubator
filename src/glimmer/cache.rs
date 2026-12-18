@@ -121,7 +121,7 @@ pub fn build_hidden_cache(
     out_dir: &Path,
     backend: GlimmerBackend<'_>,
 ) -> Result<()> {
-    use crate::glimmer::body::{forward_embed_norm, forward_one_layer_on, Bf16Mat};
+    use crate::glimmer::body::{forward_embed_norm, Bf16Mat};
     cfg.validate()?;
     if split_layer == 0 || split_layer >= cfg.num_hidden_layers {
         bail!(
@@ -149,9 +149,20 @@ pub fn build_hidden_cache(
     for l in 0..split_layer {
         let t0 = std::time::Instant::now();
         let layer = load_single_layer(&mut st, cfg, l)?;
-        for (ri, r) in rows.iter().enumerate() {
-            states[ri] =
-                forward_one_layer_on(cfg, &layer, l, r.ids.len(), &states[ri], None, None, backend)?;
+        // Process sequences in zero-pad chunks of 64 so GPU reads each weight matrix ~6x/layer
+        // instead of 355x/layer (~25-30x faster with identical math).
+        const CHUNK_ROWS: usize = 64;
+        for start in (0..rows.len()).step_by(CHUNK_ROWS) {
+            let end = (start + CHUNK_ROWS).min(rows.len());
+            let lens: Vec<usize> = rows[start..end].iter().map(|r| r.ids.len()).collect();
+            crate::glimmer::body::forward_one_layer_batch_on(
+                cfg,
+                &layer,
+                l,
+                &mut states[start..end],
+                &lens,
+                backend,
+            )?;
         }
         // Release streamed layer weights from GPU before loading the next layer (peak ≈ 1 layer).
         backend.clear_weight_cache();
@@ -335,7 +346,7 @@ pub fn load_sit_rows_file(path: &Path) -> Result<Vec<GlimmerSitRow>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glimmer::body::{forward_embed_norm, forward_one_layer_f64, GlimmerLora, GlimmerLoraTargets};
+    use crate::glimmer::body::{forward_embed_norm, forward_one_layer_batch_on, forward_one_layer_f64, GlimmerBackend, GlimmerLora, GlimmerLoraTargets};
     use crate::glimmer::orth::OrthSubspace;
     use crate::glimmer::sit::{run_glimmer_tail_sft_step, GlimmerAdamW, GlimmerSitConfig};
     use rand_chacha::rand_core::{Rng, SeedableRng};
@@ -393,5 +404,32 @@ mod tests {
         assert!(l_last < l0, "expected tail loss drop: {l0:.4} -> {l_last:.4}");
         let (or, ow) = orth.max_overlap(&child);
         assert!(or < 1e-11 && ow < 1e-11, "overlap drifted after AdamW: read={or:.3e} write={ow:.3e}");
+    }
+
+    #[test]
+    fn batched_cache_layer_matches_single_row_forward() {
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 555);
+        let seqs = vec![vec![1u32, 4, 7], vec![2u32, 5, 8, 11, 14], vec![3u32, 6, 9, 12]];
+        let lens: Vec<usize> = seqs.iter().map(Vec::len).collect();
+        let mut batched: Vec<Vec<f64>> = seqs
+            .iter()
+            .map(|s| forward_embed_norm(&cfg, &body.embed_tokens, s).unwrap())
+            .collect();
+        let mut single = batched.clone();
+        for l in [0usize, 3usize] {
+            forward_one_layer_batch_on(&cfg, &body.layers[l], l, &mut batched, &lens, GlimmerBackend::Cpu).unwrap();
+            for (i, s) in single.iter_mut().enumerate() {
+                *s = forward_one_layer_f64(&cfg, &body.layers[l], l, lens[i], s, None, None);
+            }
+        }
+        for i in 0..seqs.len() {
+            let max_err = batched[i]
+                .iter()
+                .zip(&single[i])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(max_err < 1e-12, "seq {i} batched mismatch {max_err:.3e}");
+        }
     }
 }
