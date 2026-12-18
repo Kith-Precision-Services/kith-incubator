@@ -107,6 +107,10 @@ enum Verb {
     SolospecSit(SolospecSitCli),
     /// SVD rank compression (`r_train -> r_deploy`) and PEFT <-> Annul GGUF conversion for SoloSpec draft LoRAs
     SolospecCompress(SolospecCompressCli),
+    /// Deterministically translate OpenAI-style `messages` JSONL into Muse Glimmer 1.5 tokens and loss masks
+    GlimmerTranslate(incubator::glimmer::GlimmerTranslateCli),
+    /// Run pure-Rust BF16 LoRA SFT on Muse Glimmer 1.5 and export PEFT `adapter_model.safetensors`
+    GlimmerSft(incubator::glimmer::GlimmerSftCli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -4425,6 +4429,14 @@ fn main() -> ExitCode {
         Verb::ContractCheck(a) => contract_check(a),
         Verb::SolospecSit(a) => solospec_sit(a),
         Verb::SolospecCompress(a) => solospec_compress(a),
+        Verb::GlimmerTranslate(a) => match incubator::glimmer::run_translate_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-translate: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerSft(a) => match incubator::glimmer::run_sft_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-sft: FAILED: {e:#}"); 1 }
+        },
     };
     ExitCode::from(code)
 }

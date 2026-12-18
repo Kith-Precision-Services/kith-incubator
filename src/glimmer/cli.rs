@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: Apache-2.0
+//! CLI helpers for `glimmer-translate` (deterministic chat-template translation, zero scoring)
+//! and `glimmer-sft` (LoRA SFT sit on BF16 safetensors).
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use clap::Args;
+use serde_json::{json, Map, Value};
+use tokenizers::Tokenizer;
+
+use crate::glimmer::body::{GlimmerBody, GlimmerLora, GlimmerLoraTargets};
+use crate::glimmer::config::GlimmerConfig;
+use crate::glimmer::sit::{run_glimmer_sft_step, save_lora_safetensors, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
+use crate::glimmer::template::{render_conversation, ChatMessage, RenderedTurn, ToolCall};
+
+#[derive(Args)]
+pub struct GlimmerTranslateCli {
+    /// Input JSONL where each row holds a `messages` array
+    #[arg(long)]
+    pub input: PathBuf,
+    /// Hugging Face `tokenizer.json` from the Muse Glimmer 1.5 release directory
+    #[arg(long)]
+    pub tokenizer: PathBuf,
+    /// Output JSONL of pre-tokenized `{ids, loss_mask, n_supervised, text}` rows
+    #[arg(long)]
+    pub output: PathBuf,
+    /// Default system instructions prepended unless a leading system message exists
+    #[arg(long)]
+    pub system: Option<String>,
+    /// Reasoning effort (`low`, `medium`, `high`, `xhigh`)
+    #[arg(long, default_value = "high")]
+    pub reasoning_effort: String,
+    /// Prepend `<|begin_of_text|>` (token id 200000 by default)
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub add_bos: bool,
+    /// BOS token id when `--add-bos` is enabled
+    #[arg(long, default_value_t = 200_000)]
+    pub bos_token_id: u32,
+    /// Optional maximum sequence length; rows exceeding this are skipped and counted
+    #[arg(long)]
+    pub max_seq_len: Option<usize>,
+}
+
+#[derive(Args)]
+pub struct GlimmerSftCli {
+    /// Hugging Face Muse Glimmer 1.5 model directory (`config.json` + safetensors)
+    #[arg(long)]
+    pub model_dir: PathBuf,
+    /// Pre-tokenized JSONL from `glimmer-translate`
+    #[arg(long)]
+    pub rows: PathBuf,
+    /// Output path for HF/PEFT-compatible `adapter_model.safetensors`
+    #[arg(long)]
+    pub out: PathBuf,
+    #[arg(long, default_value_t = 16)]
+    pub rank: usize,
+    #[arg(long, default_value_t = 32.0)]
+    pub alpha: f64,
+    #[arg(long, default_value_t = 1e-4)]
+    pub lr: f64,
+    #[arg(long, default_value_t = 1)]
+    pub epochs: usize,
+    #[arg(long, default_value_t = 1)]
+    pub grad_accum: usize,
+    #[arg(long, default_value_t = 1.0)]
+    pub grad_clip: f64,
+    #[arg(long, default_value_t = 0.0)]
+    pub weight_decay: f64,
+    #[arg(long)]
+    pub attn_only: bool,
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+}
+
+/// Convert rendered supervised/unsupervised spans into `(ids, loss_mask)` where `loss_mask[pos]`
+/// selects positions predicting supervised next token `ids[pos + 1]`.
+pub fn tokenize_rendered_turns(
+    tokenizer: &Tokenizer,
+    turns: &[RenderedTurn],
+    bos_token_id: Option<u32>,
+) -> Result<(Vec<u32>, Vec<bool>, usize)> {
+    let mut ids: Vec<u32> = Vec::new();
+    let mut target_sup: Vec<bool> = Vec::new();
+    if let Some(bos) = bos_token_id {
+        ids.push(bos);
+        target_sup.push(false);
+    }
+    for turn in turns {
+        if turn.text.is_empty() {
+            continue;
+        }
+        let enc = tokenizer
+            .encode(turn.text.as_str(), false)
+            .map_err(|e| anyhow::anyhow!("tokenize span failed: {e}"))?;
+        let tids = enc.get_ids();
+        ids.extend_from_slice(tids);
+        target_sup.resize(target_sup.len() + tids.len(), turn.supervise);
+    }
+    let mut loss_mask = vec![false; ids.len()];
+    let mut n_sup = 0usize;
+    for pos in 0..ids.len().saturating_sub(1) {
+        if target_sup[pos + 1] {
+            loss_mask[pos] = true;
+            n_sup += 1;
+        }
+    }
+    Ok((ids, loss_mask, n_sup))
+}
+
+/// Parse an OpenAI-style `messages` array into `(system_override, Vec<ChatMessage>, tool_names)`.
+pub fn parse_openai_messages(raw_msgs: &[Value]) -> Result<(Option<String>, Vec<ChatMessage>, Vec<String>)> {
+    let mut sys_parts: Vec<String> = Vec::new();
+    let mut msgs: Vec<ChatMessage> = Vec::new();
+    let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+    let mut tool_names: Vec<String> = Vec::new();
+
+    for (idx, item) in raw_msgs.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .with_context(|| format!("message[{idx}] must be an object"))?;
+        let role = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .with_context(|| format!("message[{idx}] missing role"))?
+            .to_string();
+        let content = content_to_string(obj.get("content"));
+
+        if role == "system" && msgs.is_empty() {
+            if !content.trim().is_empty() {
+                sys_parts.push(content);
+            }
+            continue;
+        }
+
+        let reasoning = obj
+            .get("reasoning_content")
+            .or_else(|| obj.get("reasoning"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let mut tool_calls = Vec::new();
+        if let Some(arr) = obj.get("tool_calls").and_then(Value::as_array) {
+            for tc_val in arr {
+                let tc_obj = tc_val
+                    .as_object()
+                    .with_context(|| format!("message[{idx}] tool_call must be an object"))?;
+                let fn_obj = tc_obj
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .unwrap_or(tc_obj);
+                let name = fn_obj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .with_context(|| format!("message[{idx}] tool_call missing name"))?
+                    .to_string();
+                let args_val = fn_obj.get("arguments");
+                let arguments: Map<String, Value> = match args_val {
+                    None | Some(Value::Null) => Map::new(),
+                    Some(Value::Object(m)) => m.clone(),
+                    Some(Value::String(s)) if s.trim().is_empty() => Map::new(),
+                    Some(Value::String(s)) => serde_json::from_str(s)
+                        .with_context(|| format!("message[{idx}] tool_call arguments JSON"))?,
+                    Some(other) => bail!("message[{idx}] unexpected tool_call arguments: {other}"),
+                };
+                if let Some(cid) = tc_obj.get("id").and_then(Value::as_str) {
+                    call_id_to_name.insert(cid.to_string(), name.clone());
+                }
+                if !tool_names.contains(&name) {
+                    tool_names.push(name.clone());
+                }
+                tool_calls.push(ToolCall { name, arguments });
+            }
+        }
+
+        let tool_name = if role == "tool" {
+            let direct = obj
+                .get("name")
+                .or_else(|| obj.get("tool_name"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            direct.or_else(|| {
+                obj.get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .and_then(|cid| call_id_to_name.get(cid).cloned())
+            })
+        } else {
+            None
+        };
+
+        let recipient = obj.get("recipient").and_then(Value::as_str).map(str::to_string);
+        let end_turn = obj.get("end_turn").and_then(Value::as_bool);
+
+        msgs.push(ChatMessage {
+            role,
+            content,
+            reasoning,
+            tool_calls,
+            tool_name,
+            recipient,
+            end_turn,
+        });
+    }
+
+    let system = if sys_parts.is_empty() {
+        None
+    } else {
+        Some(sys_parts.join("\n\n"))
+    };
+    Ok((system, msgs, tool_names))
+}
+
+fn content_to_string(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(parts)) => {
+            let mut out = String::new();
+            for p in parts {
+                if let Some(txt) = p.get("text").and_then(Value::as_str) {
+                    out.push_str(txt);
+                }
+            }
+            out
+        }
+        Some(other) => other.to_string(),
+    }
+}
+
+pub fn run_translate_cli(a: GlimmerTranslateCli) -> Result<Value> {
+    let tokenizer = Tokenizer::from_file(&a.tokenizer)
+        .map_err(|e| anyhow::anyhow!("load tokenizer {}: {e}", a.tokenizer.display()))?;
+    let fin = File::open(&a.input).with_context(|| format!("open {}", a.input.display()))?;
+    if let Some(parent) = a.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let fout = File::create(&a.output).with_context(|| format!("create {}", a.output.display()))?;
+    let mut writer = BufWriter::new(fout);
+
+    let bos = a.add_bos.then_some(a.bos_token_id);
+    let mut total_rows = 0usize;
+    let mut written_rows = 0usize;
+    let mut skipped_len = 0usize;
+    let mut total_tokens = 0usize;
+    let mut total_supervised = 0usize;
+    let mut max_tokens = 0usize;
+
+    for (line_idx, line_res) in BufReader::new(fin).lines().enumerate() {
+        let line = line_res?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        total_rows += 1;
+        let row: Value = serde_json::from_str(&line)
+            .with_context(|| format!("parse line {} of {}", line_idx + 1, a.input.display()))?;
+        let raw_msgs = row
+            .get("messages")
+            .and_then(Value::as_array)
+            .with_context(|| format!("row {} missing `messages` array", line_idx + 1))?;
+        let (row_sys, msgs, tool_names) = parse_openai_messages(raw_msgs)?;
+        let sys = row_sys.as_deref().or(a.system.as_deref());
+        let tool_refs: Vec<&str> = tool_names.iter().map(String::as_str).collect();
+        let turns = render_conversation(sys, &msgs, &a.reasoning_effort, &tool_refs)?;
+        let (ids, loss_mask, n_sup) = tokenize_rendered_turns(&tokenizer, &turns, bos)?;
+        if n_sup == 0 {
+            bail!("row {} produced zero supervised assistant tokens", line_idx + 1);
+        }
+        if let Some(limit) = a.max_seq_len {
+            if ids.len() > limit {
+                skipped_len += 1;
+                continue;
+            }
+        }
+        let text: String = turns.iter().map(|t| t.text.as_str()).collect();
+        let out_row = json!({
+            "row_index": line_idx,
+            "ids": ids,
+            "loss_mask": loss_mask,
+            "n_tokens": ids.len(),
+            "n_supervised": n_sup,
+            "text": text,
+        });
+        writeln!(writer, "{}", serde_json::to_string(&out_row)?)?;
+        written_rows += 1;
+        total_tokens += ids.len();
+        total_supervised += n_sup;
+        if ids.len() > max_tokens {
+            max_tokens = ids.len();
+        }
+    }
+    writer.flush()?;
+
+    Ok(json!({
+        "ok": true,
+        "verb": "glimmer-translate",
+        "input": a.input.display().to_string(),
+        "output": a.output.display().to_string(),
+        "total_rows": total_rows,
+        "written_rows": written_rows,
+        "skipped_max_len": skipped_len,
+        "total_tokens": total_tokens,
+        "total_supervised_tokens": total_supervised,
+        "max_tokens": max_tokens,
+    }))
+}
+
+pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
+    if a.epochs == 0 || a.grad_accum == 0 {
+        bail!("epochs and grad_accum must be >= 1");
+    }
+    let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
+    let rows = load_sit_rows(&a.rows)?;
+    if rows.is_empty() {
+        bail!("no rows in {}", a.rows.display());
+    }
+    let body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
+    let targets = if a.attn_only {
+        GlimmerLoraTargets::attn_only()
+    } else {
+        GlimmerLoraTargets::all()
+    };
+    let mut lora = GlimmerLora::init(&cfg, a.rank, a.alpha, &targets, a.seed);
+    let mut opt = GlimmerAdamW::zeros_like(&lora);
+    let scfg = GlimmerSitConfig {
+        lr: a.lr,
+        grad_clip: a.grad_clip,
+        weight_decay: a.weight_decay,
+        ..Default::default()
+    };
+
+    let mut steps = 0usize;
+    let mut first_loss = None;
+    let mut last_loss = 0.0f64;
+    for epoch in 0..a.epochs {
+        for chunk in rows.chunks(a.grad_accum) {
+            let loss = run_glimmer_sft_step(&body, &mut lora, &mut opt, chunk, &scfg)?;
+            steps += 1;
+            if first_loss.is_none() {
+                first_loss = Some(loss);
+            }
+            last_loss = loss;
+            eprintln!("glimmer-sft epoch={} step={} loss={loss:.5}", epoch + 1, steps);
+        }
+    }
+
+    if let Some(parent) = a.out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    save_lora_safetensors(&lora, &a.out)?;
+
+    Ok(json!({
+        "ok": true,
+        "verb": "glimmer-sft",
+        "model_dir": a.model_dir.display().to_string(),
+        "rows": rows.len(),
+        "epochs": a.epochs,
+        "steps": steps,
+        "first_loss": first_loss.unwrap_or(0.0),
+        "last_loss": last_loss,
+        "out": a.out.display().to_string(),
+    }))
+}
+
+fn load_sit_rows(path: &Path) -> Result<Vec<GlimmerSitRow>> {
+    let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut rows = Vec::new();
+    for (i, line_res) in BufReader::new(f).lines().enumerate() {
+        let line = line_res?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let r: GlimmerSitRow = serde_json::from_str(&line)
+            .with_context(|| format!("parse sit row {} in {}", i + 1, path.display()))?;
+        rows.push(r);
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tool_calls_with_string_args_and_resolves_tool_call_id() {
+        let raw = vec![
+            json!({"role": "system", "content": "Be brief."}),
+            json!({"role": "user", "content": "Read file"}),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "Need to read.",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "fn main() {}"}),
+            json!({"role": "assistant", "content": "Done."}),
+        ];
+        let (sys, msgs, tools) = parse_openai_messages(&raw).unwrap();
+        assert_eq!(sys.as_deref(), Some("Be brief."));
+        assert_eq!(tools, vec!["read_file"]);
+        assert_eq!(msgs[2].tool_name.as_deref(), Some("read_file"));
+        assert_eq!(msgs[1].reasoning.as_deref(), Some("Need to read."));
+        assert_eq!(msgs[1].tool_calls[0].arguments["path"], "a.rs");
+    }
+
+    #[test]
+    fn loss_mask_shifts_onto_predicting_supervised_tokens_only() {
+        // Minimal BPE/WordLevel-free check using a tiny ByteLevel or WordLevel tokenizer JSON.
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<unk>": 0, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5},
+                "unk_token": "<unk>"
+            },
+            "pre_tokenizer": {"type": "Whitespace"}
+        });
+        let tok = Tokenizer::from_bytes(tok_json.to_string().as_bytes()).unwrap();
+        let turns = vec![
+            RenderedTurn { text: "a b".into(), supervise: false },
+            RenderedTurn { text: "c d e".into(), supervise: true },
+        ];
+        let (ids, mask, n_sup) = tokenize_rendered_turns(&tok, &turns, Some(0)).unwrap();
+        assert_eq!(ids, vec![0, 1, 2, 3, 4, 5]);
+        // Supervised targets are indices 3, 4, 5 -> predicting positions are 2, 3, 4.
+        assert_eq!(mask, vec![false, false, true, true, true, false]);
+        assert_eq!(n_sup, 3);
+    }
+}

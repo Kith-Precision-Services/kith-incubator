@@ -12,6 +12,7 @@
 //! - Clean LoRA forward, exact analytical backward, AdamW SFT sit, and safetensors adapter export.
 
 pub mod body;
+pub mod cli;
 pub mod config;
 pub mod load;
 pub mod sit;
@@ -21,6 +22,7 @@ pub use body::{
     GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads, GlimmerLoraTargets, LayerLora,
     LayerLoraGrads,
 };
+pub use cli::{run_sft_cli, run_translate_cli, GlimmerSftCli, GlimmerTranslateCli};
 pub use config::{GlimmerConfig, LayerKind};
 pub use load::ShardedSafetensors;
 pub use sit::{run_glimmer_sft_step, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
