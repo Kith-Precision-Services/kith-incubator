@@ -25,6 +25,8 @@ pub mod slide;
 pub mod small;
 pub mod vk;
 
+pub use cpu::{logit_split_kd, matryoshka_embed_kd};
+
 /// Git commit embedded at build time (or "unknown" outside a git checkout).
 pub const GIT_SHA: &str = env!("INCUBATOR_GIT_SHA");
 
