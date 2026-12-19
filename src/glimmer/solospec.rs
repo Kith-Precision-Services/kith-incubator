@@ -2154,6 +2154,7 @@ pub struct GlimmerSoloSpecSitOpts {
     pub active_mode: SoloSpecActiveMode,
     pub pos_offset: usize,
     pub random_pos_offset: bool,
+    pub mask_anchor_prob: f64,
     pub rank: usize,
     pub deploy_rank: usize,
     pub alpha: u32,
@@ -2587,6 +2588,7 @@ pub fn run_cached_solospec_sit(
 
     let run_row = |row_pos_in_meta: usize,
                    start_pos_offset: usize,
+                   mask_anchor: bool,
                    lora_cur: &GlimmerLora,
                    mut acc_grads: Option<&mut GlimmerLoraGrads>,
                    row_weight: f64|
@@ -2613,7 +2615,11 @@ pub fn run_cached_solospec_sit(
             }
             let rem = end_pos - pos;
             let eval_b = rem.min(b);
-            let bonus_token = rmeta.ids[pos];
+            let bonus_token = if mask_anchor {
+                spec_cfg.mask_token_id
+            } else {
+                rmeta.ids[pos]
+            };
             let embeds = build_glimmer_draft_canvas(
                 &draft.cfg,
                 &draft.embed_tokens,
@@ -2719,7 +2725,7 @@ pub fn run_cached_solospec_sit(
         let mut tot_acc = 0.0f64;
         let mut tot_blk = 0usize;
         for &idx in indices {
-            let (_, _, _, _, sa, nb) = run_row(idx, opts.pos_offset, lora_cur, None, 1.0)?;
+            let (_, _, _, _, sa, nb) = run_row(idx, opts.pos_offset, false, lora_cur, None, 1.0)?;
             tot_acc += sa;
             tot_blk += nb;
         }
@@ -2757,7 +2763,10 @@ pub fn run_cached_solospec_sit(
             } else {
                 opts.pos_offset
             };
-            let (l, tv, ce, el, acc, nb) = run_row(idx, off, &lora, Some(&mut accum), row_w)?;
+            let mask_anchor = opts.mask_anchor_prob > 0.0
+                && ((rng.next_u64() as f64) / (u64::MAX as f64)) < opts.mask_anchor_prob;
+            let (l, tv, ce, el, acc, nb) =
+                run_row(idx, off, mask_anchor, &lora, Some(&mut accum), row_w)?;
             sum_loss += l;
             sum_tv += tv;
             sum_ce += ce;
@@ -3004,6 +3013,9 @@ pub struct GlimmerSolospecSitCli {
     /// Uniformly sample starting offset inside `[pos_offset .. n_pos)` per block
     #[arg(long, default_value_t = false)]
     pub random_pos_offset: bool,
+    /// Probability in `[0, 1]` of replacing anchor `j = 0` with `mask_token_id` (carried-in-verify training)
+    #[arg(long, default_value_t = 0.0)]
+    pub mask_anchor_prob: f64,
     /// Resume from an existing PEFT directory or raw `.safetensors` checkpoint
     #[arg(long)]
     pub resume: Option<PathBuf>,
@@ -3049,6 +3061,9 @@ pub struct GlimmerSolospecProbeCli {
     /// Offset from `p0` (`0` = `<|eot|>`, `6` = content start)
     #[arg(long, default_value_t = 0)]
     pub pos_offset: usize,
+    /// Replace anchor `j = 0` with `mask_token_id` (emulates carried-in-verify `[MASK_0..MASK_{B-1}]`)
+    #[arg(long, default_value_t = false)]
+    pub mask_anchor: bool,
     /// Optional single row index in `meta.json` to dump per-depth top-1/top-8 predictions
     #[arg(long)]
     pub dump_row: Option<usize>,
@@ -3094,6 +3109,7 @@ pub fn probe_solospec_teacher_cache(
     block_size: usize,
     mask_token_id: u32,
     pos_offset: usize,
+    mask_anchor: bool,
     dump_row: Option<usize>,
     backend: GlimmerBackend<'_>,
 ) -> Result<serde_json::Value> {
@@ -3118,7 +3134,11 @@ pub fn probe_solospec_teacher_cache(
         let prefix_kv = tcache.load_row_kv_prefix(rmeta.row_index, pos)?;
         let (topk_ids, topk_probs) = tcache.load_row_topk(rmeta.row_index)?;
         let eval_b = (end_pos - pos).min(b);
-        let bonus_token = rmeta.ids[pos];
+        let bonus_token = if mask_anchor {
+            mask_token_id
+        } else {
+            rmeta.ids[pos]
+        };
         let embeds = build_glimmer_draft_canvas(
             &draft.cfg,
             &draft.embed_tokens,
@@ -3561,6 +3581,7 @@ mod tests {
             active_mode: SoloSpecActiveMode::Prefix,
             pos_offset: 0,
             random_pos_offset: false,
+            mask_anchor_prob: 0.0,
             rank: 4,
             deploy_rank: 2,
             alpha: 8,
@@ -3712,6 +3733,7 @@ mod tests {
             active_mode: SoloSpecActiveMode::Prefix,
             pos_offset: 0,
             random_pos_offset: false,
+            mask_anchor_prob: 0.0,
             rank: 4,
             deploy_rank: 2,
             alpha: 8,
@@ -3756,5 +3778,53 @@ mod tests {
             rep.initial_mean_acc,
             rep.final_mean_acc,
         );
+
+        let mut opts_masked = opts.clone();
+        opts_masked.steps = 2;
+        opts_masked.mask_anchor_prob = 0.5;
+        let (lora_m, _, _) = run_cached_solospec_sit(
+            &draft,
+            &tcache,
+            &[0],
+            &[1],
+            &opts_masked,
+            None,
+            None,
+            None,
+            None,
+            "muse-tiny",
+            GlimmerBackend::Cpu,
+        )
+        .unwrap();
+        let p_unmasked = probe_solospec_teacher_cache(
+            &draft,
+            &tcache,
+            &[1],
+            Some(&lora_m),
+            None,
+            4,
+            0,
+            0,
+            false,
+            None,
+            GlimmerBackend::Cpu,
+        )
+        .unwrap();
+        let p_masked = probe_solospec_teacher_cache(
+            &draft,
+            &tcache,
+            &[1],
+            Some(&lora_m),
+            None,
+            4,
+            0,
+            0,
+            true,
+            None,
+            GlimmerBackend::Cpu,
+        )
+        .unwrap();
+        assert!(p_unmasked["ce_by_depth"][0].as_f64().unwrap().is_finite());
+        assert!(p_masked["ce_by_depth"][0].as_f64().unwrap().is_finite());
     }
 }

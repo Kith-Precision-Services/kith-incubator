@@ -756,6 +756,7 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         active_mode,
         pos_offset: a.pos_offset,
         random_pos_offset: a.random_pos_offset,
+        mask_anchor_prob: a.mask_anchor_prob.clamp(0.0, 1.0),
         rank: a.rank,
         deploy_rank,
         alpha: a.alpha,
@@ -931,6 +932,7 @@ pub fn run_solospec_probe_cli(a: GlimmerSolospecProbeCli) -> Result<Value> {
         block_size,
         mask_token_id,
         a.pos_offset,
+        a.mask_anchor,
         a.dump_row,
         backend.as_ref(),
     )
