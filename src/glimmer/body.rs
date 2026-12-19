@@ -40,6 +40,9 @@ pub enum GlimmerBackend<'a> {
     Cpu,
     #[cfg(target_os = "macos")]
     Metal(&'a GlimmerMetal),
+    #[cfg(not(target_os = "macos"))]
+    #[doc(hidden)]
+    _Phantom(std::marker::PhantomData<&'a ()>),
 }
 
 impl<'a> GlimmerBackend<'a> {
@@ -49,6 +52,8 @@ impl<'a> GlimmerBackend<'a> {
             GlimmerBackend::Cpu => {}
             #[cfg(target_os = "macos")]
             GlimmerBackend::Metal(m) => m.clear_weight_cache(),
+            #[cfg(not(target_os = "macos"))]
+            GlimmerBackend::_Phantom(_) => {}
         }
     }
 }
@@ -234,6 +239,8 @@ impl Bf16Mat {
             GlimmerBackend::Cpu => Ok(self.matmul_t(x, t)),
             #[cfg(target_os = "macos")]
             GlimmerBackend::Metal(m) => m.matmul_t(x, &self.data, t, self.out_dim, self.in_dim),
+            #[cfg(not(target_os = "macos"))]
+            GlimmerBackend::_Phantom(_) => unreachable!(),
         }
     }
 
@@ -251,6 +258,8 @@ impl Bf16Mat {
             }
             #[cfg(target_os = "macos")]
             GlimmerBackend::Metal(m) => m.matmul_add_dx(dy, &self.data, t, self.out_dim, self.in_dim, dx),
+            #[cfg(not(target_os = "macos"))]
+            GlimmerBackend::_Phantom(_) => unreachable!(),
         }
     }
 }
