@@ -116,6 +116,15 @@ pub struct GlimmerSftCli {
     /// Defaults to all layers when omitted.
     #[arg(long)]
     pub layers: Option<String>,
+    /// Optional inclusive row slice (`start-end`, e.g. `0-157` to take pure share rows from a combined cache)
+    #[arg(long)]
+    pub row_range: Option<String>,
+    /// Deterministically shuffle training rows each epoch using `--seed`
+    #[arg(long)]
+    pub shuffle: bool,
+    /// Optional held-out fraction (`0.0..0.5`) evaluated before training and after each epoch
+    #[arg(long, default_value_t = 0.0)]
+    pub held_frac: f64,
     /// Adapt `self_attn.o_proj` only (House Extra / Register Kit recipe)
     #[arg(long)]
     pub o_proj_only: bool,
@@ -456,6 +465,7 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         ..Default::default()
     };
 
+    let mut eval_history: Vec<Value> = Vec::new();
     let backend = OwnedBackend::open(&a.device)?;
     let mut steps = 0usize;
     let mut first_loss = None;
@@ -463,25 +473,55 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
     let n_rows: usize;
 
     if let Some(cache_dir) = a.hidden_cache.as_deref() {
-        let (split_layer, cached_rows) = load_hidden_cache(cache_dir)?;
+        let (split_layer, mut cached_rows) = load_hidden_cache(cache_dir)?;
         if l_start < split_layer {
             bail!(
                 "trainable layer start ({l_start}) is below hidden cache split_layer ({split_layer})"
             );
         }
+        if let Some(rr) = a.row_range.as_deref() {
+            let (r0, r1) = parse_layer_range(rr, cached_rows.len())?;
+            cached_rows = cached_rows[r0..=r1].to_vec();
+        }
         if cached_rows.is_empty() {
             bail!("no rows in hidden cache {}", cache_dir.display());
         }
+        if !(0.0..0.5).contains(&a.held_frac) {
+            bail!("--held-frac must be in [0.0, 0.5), got {}", a.held_frac);
+        }
         n_rows = cached_rows.len();
+        let mut indices: Vec<usize> = (0..n_rows).collect();
+        if a.shuffle || a.held_frac > 0.0 {
+            deterministic_shuffle(&mut indices, a.seed);
+        }
+        let n_held = if a.held_frac > 0.0 {
+            ((n_rows as f64) * a.held_frac).round().max(1.0) as usize
+        } else {
+            0
+        };
+        let (held_idx, mut train_idx) = indices.split_at(n_held);
+        let mut train_idx_vec = train_idx.to_vec();
+        let _ = &mut train_idx;
+        let held_slice: Vec<_> = held_idx.iter().map(|&i| cached_rows[i].clone()).collect();
         let tail = GlimmerTail::load_from_dir(&a.model_dir, cfg.clone(), split_layer)?;
+
+        if !held_slice.is_empty() {
+            let h0 = eval_tail_loss(&tail, &held_slice, &lora, keep_lora.as_ref(), backend.as_ref())?;
+            eprintln!("glimmer-sft(eval@step=0) held_rows={} held_loss={h0:.5}", held_slice.len());
+            eval_history.push(json!({"epoch": 0, "step": 0, "held_loss": h0}));
+        }
         for epoch in 0..a.epochs {
-            for chunk in cached_rows.chunks(a.grad_accum) {
+            if a.shuffle && epoch > 0 {
+                deterministic_shuffle(&mut train_idx_vec, a.seed.wrapping_add(epoch as u64 * 1009));
+            }
+            for chunk_idx in train_idx_vec.chunks(a.grad_accum) {
+                let chunk: Vec<_> = chunk_idx.iter().map(|&i| cached_rows[i].clone()).collect();
                 let t0 = std::time::Instant::now();
                 let loss = run_glimmer_tail_sft_step_on(
                     &tail,
                     &mut lora,
                     &mut opt,
-                    chunk,
+                    &chunk,
                     &scfg,
                     keep_lora.as_ref(),
                     orth_sub.as_ref(),
@@ -499,6 +539,11 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
                     steps,
                     t0.elapsed().as_secs_f64()
                 );
+            }
+            if !held_slice.is_empty() {
+                let hv = eval_tail_loss(&tail, &held_slice, &lora, keep_lora.as_ref(), backend.as_ref())?;
+                eprintln!("glimmer-sft(eval@epoch={}) held_rows={} held_loss={hv:.5}", epoch + 1, held_slice.len());
+                eval_history.push(json!({"epoch": epoch + 1, "step": steps, "held_loss": hv}));
             }
         }
     } else {
@@ -569,6 +614,10 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         "steps": steps,
         "first_loss": first_loss.unwrap_or(0.0),
         "last_loss": last_loss,
+        "shuffle": a.shuffle,
+        "held_frac": a.held_frac,
+        "row_range": a.row_range,
+        "eval_history": eval_history,
         "layers": format!("{l_start}-{l_end}"),
         "o_proj_only": a.o_proj_only,
         "hidden_cache": a.hidden_cache.map(|p| p.display().to_string()),
@@ -578,6 +627,34 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         "orth_write_overlap": orth_write_overlap,
         "out": a.out.display().to_string(),
     }))
+}
+
+fn deterministic_shuffle(xs: &mut [usize], seed: u64) {
+    use rand_chacha::rand_core::{Rng, SeedableRng};
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    for i in (1..xs.len()).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        xs.swap(i, j);
+    }
+}
+
+fn eval_tail_loss(
+    tail: &GlimmerTail,
+    rows: &[crate::glimmer::cache::CachedHiddenRow],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<f64> {
+    let mut tot = 0.0f64;
+    let mut tot_sup = 0usize;
+    for row in rows {
+        let (loss, n_sup, _) = tail.forward_loss_and_grads_on(row, lora, keep_lora, backend)?;
+        if n_sup > 0 {
+            tot += loss * n_sup as f64;
+            tot_sup += n_sup;
+        }
+    }
+    Ok(if tot_sup > 0 { tot / tot_sup as f64 } else { 0.0 })
 }
 
 fn parse_layer_range(spec: &str, num_layers: usize) -> Result<(usize, usize)> {
