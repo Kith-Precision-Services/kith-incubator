@@ -113,6 +113,12 @@ enum Verb {
     GlimmerSft(incubator::glimmer::GlimmerSftCli),
     /// Stream frozen Muse Glimmer 1.5 prefix layers `0..split_layer` into a BF16 hidden cache for fast tail sits
     GlimmerCache(incubator::glimmer::GlimmerCacheCli),
+    /// Stream Muse Glimmer 1.5 layers once to cache draft-layer KV and teacher top-K probabilities for SoloSpec
+    GlimmerSolospecCache(incubator::glimmer::GlimmerSolospecCacheCli),
+    /// Train a SoloSpec block-diffusion draft LoRA adapter on Muse Glimmer 1.5 and export PEFT + Annul GGUF
+    GlimmerSolospecSit(incubator::glimmer::GlimmerSolospecSitCli),
+    /// Compress a trained Muse Glimmer 1.5 SoloSpec PEFT adapter via exact QR-SVD (`r_train -> r_deploy`)
+    GlimmerSolospecCompress(incubator::glimmer::GlimmerSolospecCompressCli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -4442,6 +4448,18 @@ fn main() -> ExitCode {
         Verb::GlimmerCache(a) => match incubator::glimmer::run_cache_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
             Err(e) => { eprintln!("glimmer-cache: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerSolospecCache(a) => match incubator::glimmer::run_solospec_cache_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-solospec-cache: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerSolospecSit(a) => match incubator::glimmer::run_solospec_sit_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-solospec-sit: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerSolospecCompress(a) => match incubator::glimmer::run_solospec_compress_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-solospec-compress: FAILED: {e:#}"); 1 }
         },
     };
     ExitCode::from(code)

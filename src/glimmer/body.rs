@@ -88,16 +88,69 @@ impl Bf16Mat {
     /// `y = x @ W^T`, `x: [T, in_dim]`, returns `[T, out_dim]`.
     pub fn matmul_t(&self, x: &[f64], t: usize) -> Vec<f64> {
         let mut y = vec![0.0f64; t * self.out_dim];
-        for i in 0..t {
-            let xr = &x[i * self.in_dim..(i + 1) * self.in_dim];
-            let yr = &mut y[i * self.out_dim..(i + 1) * self.out_dim];
-            for o in 0..self.out_dim {
-                let wr = &self.data[o * self.in_dim..(o + 1) * self.in_dim];
-                let mut acc = 0.0f64;
-                for c in 0..self.in_dim {
-                    acc += xr[c] * bf16::from_bits(wr[c]).to_f32() as f64;
+        let work = t.saturating_mul(self.out_dim).saturating_mul(self.in_dim);
+        let n_workers = if work >= 262_144 && self.out_dim >= 8 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(self.out_dim)
+                .max(1)
+        } else {
+            1
+        };
+        if n_workers <= 1 {
+            for i in 0..t {
+                let xr = &x[i * self.in_dim..(i + 1) * self.in_dim];
+                let yr = &mut y[i * self.out_dim..(i + 1) * self.out_dim];
+                for o in 0..self.out_dim {
+                    let wr = &self.data[o * self.in_dim..(o + 1) * self.in_dim];
+                    let mut acc = 0.0f64;
+                    for c in 0..self.in_dim {
+                        acc += xr[c] * bf16::from_bits(wr[c]).to_f32() as f64;
+                    }
+                    yr[o] = acc;
                 }
-                yr[o] = acc;
+            }
+            return y;
+        }
+        // Transpose-free row-chunked parallel execution: every worker computes whole output rows `o`
+        // for all `t` tokens in a disjoint row block, then copies into `y` so per-element order
+        // is bit-for-bit identical to single-threaded execution.
+        let chunk = self.out_dim.div_ceil(n_workers);
+        let in_dim = self.in_dim;
+        let out_dim = self.out_dim;
+        let data = &self.data;
+        let partials: Vec<(usize, Vec<f64>)> = std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            let mut o0 = 0usize;
+            while o0 < out_dim {
+                let o1 = (o0 + chunk).min(out_dim);
+                let len_o = o1 - o0;
+                handles.push(sc.spawn(move || {
+                    let mut local = vec![0.0f64; t * len_o];
+                    for i in 0..t {
+                        let xr = &x[i * in_dim..(i + 1) * in_dim];
+                        let lr = &mut local[i * len_o..(i + 1) * len_o];
+                        for (lo, o) in (o0..o1).enumerate() {
+                            let wr = &data[o * in_dim..(o + 1) * in_dim];
+                            let mut acc = 0.0f64;
+                            for c in 0..in_dim {
+                                acc += xr[c] * bf16::from_bits(wr[c]).to_f32() as f64;
+                            }
+                            lr[lo] = acc;
+                        }
+                    }
+                    (o0, local)
+                }));
+                o0 = o1;
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (o0, local) in partials {
+            let len_o = local.len() / t.max(1);
+            for i in 0..t {
+                y[i * out_dim + o0..i * out_dim + o0 + len_o]
+                    .copy_from_slice(&local[i * len_o..(i + 1) * len_o]);
             }
         }
         y
@@ -105,17 +158,72 @@ impl Bf16Mat {
 
     /// Accumulate `dx += dy @ W`, `dy: [T, out_dim]`, `dx: [T, in_dim]`.
     pub fn matmul_add_dx(&self, dy: &[f64], t: usize, dx: &mut [f64]) {
-        for i in 0..t {
-            let dyr = &dy[i * self.out_dim..(i + 1) * self.out_dim];
-            let dxr = &mut dx[i * self.in_dim..(i + 1) * self.in_dim];
-            for o in 0..self.out_dim {
-                let g = dyr[o];
-                if g == 0.0 {
-                    continue;
+        let work = t.saturating_mul(self.out_dim).saturating_mul(self.in_dim);
+        let n_workers = if work >= 262_144 && self.in_dim >= 32 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(self.in_dim / 16)
+                .max(1)
+        } else {
+            1
+        };
+        if n_workers <= 1 {
+            for i in 0..t {
+                let dyr = &dy[i * self.out_dim..(i + 1) * self.out_dim];
+                let dxr = &mut dx[i * self.in_dim..(i + 1) * self.in_dim];
+                for o in 0..self.out_dim {
+                    let g = dyr[o];
+                    if g == 0.0 {
+                        continue;
+                    }
+                    let wr = &self.data[o * self.in_dim..(o + 1) * self.in_dim];
+                    for c in 0..self.in_dim {
+                        dxr[c] += g * bf16::from_bits(wr[c]).to_f32() as f64;
+                    }
                 }
-                let wr = &self.data[o * self.in_dim..(o + 1) * self.in_dim];
-                for c in 0..self.in_dim {
-                    dxr[c] += g * bf16::from_bits(wr[c]).to_f32() as f64;
+            }
+            return;
+        }
+        let chunk = self.in_dim.div_ceil(n_workers);
+        let in_dim = self.in_dim;
+        let out_dim = self.out_dim;
+        let data = &self.data;
+        let partials: Vec<(usize, Vec<f64>)> = std::thread::scope(|sc| {
+            let mut handles = Vec::new();
+            let mut c0 = 0usize;
+            while c0 < in_dim {
+                let c1 = (c0 + chunk).min(in_dim);
+                let len_c = c1 - c0;
+                handles.push(sc.spawn(move || {
+                    let mut local = vec![0.0f64; t * len_c];
+                    for i in 0..t {
+                        let dyr = &dy[i * out_dim..(i + 1) * out_dim];
+                        let ldx = &mut local[i * len_c..(i + 1) * len_c];
+                        for o in 0..out_dim {
+                            let g = dyr[o];
+                            if g == 0.0 {
+                                continue;
+                            }
+                            let wr = &data[o * in_dim + c0..o * in_dim + c1];
+                            for lc in 0..len_c {
+                                ldx[lc] += g * bf16::from_bits(wr[lc]).to_f32() as f64;
+                            }
+                        }
+                    }
+                    (c0, local)
+                }));
+                c0 = c1;
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (c0, local) in partials {
+            let len_c = local.len() / t.max(1);
+            for i in 0..t {
+                let dst = &mut dx[i * in_dim + c0..i * in_dim + c0 + len_c];
+                let src = &local[i * len_c..(i + 1) * len_c];
+                for lc in 0..len_c {
+                    dst[lc] += src[lc];
                 }
             }
         }
@@ -1458,6 +1566,44 @@ impl GlimmerLora {
         }
     }
 
+    /// Initialize trainable LoRA matrices strictly on the given `draft_layer_ids` subset.
+    pub fn init_draft_layers(
+        cfg: &GlimmerConfig,
+        draft_layer_ids: &[usize],
+        rank: usize,
+        alpha: f64,
+        targets: &GlimmerLoraTargets,
+        seed: u64,
+    ) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let qd = cfg.q_dim();
+        let kvd = cfg.kv_dim();
+        let opt = |on: bool, i: usize, o: usize, rng: &mut ChaCha8Rng| {
+            on.then(|| GlimmerLoraMat::new(i, o, rank, alpha, rng))
+        };
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            let active = draft_layer_ids.contains(&l);
+            layers.push(LayerLora {
+                q: opt(active && targets.q, h, qd, &mut rng),
+                k: opt(active && targets.k, h, kvd, &mut rng),
+                v: opt(active && targets.v, h, kvd, &mut rng),
+                gate: opt(active && targets.gate, h, qd, &mut rng),
+                o: opt(active && targets.o, qd, h, &mut rng),
+                ff_gate: opt(active && targets.ff_gate, h, inter, &mut rng),
+                ff_up: opt(active && targets.ff_up, h, inter, &mut rng),
+                ff_down: opt(active && targets.ff_down, inter, h, &mut rng),
+            });
+        }
+        Self {
+            rank,
+            alpha,
+            layers,
+        }
+    }
+
     pub fn for_each_mut(&mut self, mut f: impl FnMut(&mut GlimmerLoraMat)) {
         for l in &mut self.layers {
             for m in [
@@ -1557,7 +1703,7 @@ impl GlimmerLoraGrads {
 }
 
 #[inline]
-fn sigmoid(x: f64) -> f64 {
+pub(crate) fn sigmoid(x: f64) -> f64 {
     if x >= 0.0 {
         let e = (-x).exp();
         1.0 / (1.0 + e)
@@ -1567,7 +1713,7 @@ fn sigmoid(x: f64) -> f64 {
     }
 }
 
-fn rms_norm_forward(x: &[f64], weight: Option<&[f32]>, eps: f64, rows: usize, dim: usize) -> Vec<f64> {
+pub(crate) fn rms_norm_forward(x: &[f64], weight: Option<&[f32]>, eps: f64, rows: usize, dim: usize) -> Vec<f64> {
     let mut y = vec![0.0f64; rows * dim];
     for r in 0..rows {
         let xr = &x[r * dim..(r + 1) * dim];
@@ -1590,7 +1736,7 @@ fn rms_norm_forward(x: &[f64], weight: Option<&[f32]>, eps: f64, rows: usize, di
     y
 }
 
-fn rms_norm_backward(
+pub(crate) fn rms_norm_backward(
     x: &[f64],
     weight: Option<&[f32]>,
     eps: f64,
@@ -1619,11 +1765,12 @@ fn rms_norm_backward(
     }
 }
 
-/// Apply Hugging Face `rotate_half` RoPE in place on `[T, n_heads, head_dim]`.
+/// Apply Hugging Face `rotate_half` RoPE in place on `[T, n_heads, head_dim]` starting at `pos_offset`.
 /// When `inverse` is true, applies the transpose/inverse rotation for backward.
-fn apply_rotate_half_rope(
+pub(crate) fn apply_rotate_half_rope_with_offset(
     x: &mut [f64],
     t: usize,
+    pos_offset: usize,
     n_heads: usize,
     head_dim: usize,
     theta: f64,
@@ -1632,9 +1779,10 @@ fn apply_rotate_half_rope(
     let half = head_dim / 2;
     let stride_t = n_heads * head_dim;
     for pos in 0..t {
+        let abs_pos = pos_offset + pos;
         for j in 0..half {
             let inv_freq = theta.powf(-((2 * j) as f64) / (head_dim as f64));
-            let angle = (pos as f64) * inv_freq;
+            let angle = (abs_pos as f64) * inv_freq;
             let (s_raw, c) = angle.sin_cos();
             let s = if inverse { -s_raw } else { s_raw };
             for hd in 0..n_heads {
@@ -1646,6 +1794,19 @@ fn apply_rotate_half_rope(
             }
         }
     }
+}
+
+/// Apply Hugging Face `rotate_half` RoPE in place on `[T, n_heads, head_dim]`.
+/// When `inverse` is true, applies the transpose/inverse rotation for backward.
+fn apply_rotate_half_rope(
+    x: &mut [f64],
+    t: usize,
+    n_heads: usize,
+    head_dim: usize,
+    theta: f64,
+    inverse: bool,
+) {
+    apply_rotate_half_rope_with_offset(x, t, 0, n_heads, head_dim, theta, inverse);
 }
 
 #[cfg(test)]

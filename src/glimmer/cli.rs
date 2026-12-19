@@ -20,7 +20,14 @@ use crate::glimmer::sit::{
     run_glimmer_sft_step, run_glimmer_tail_sft_step_on, save_lora_safetensors, GlimmerAdamW,
     GlimmerSitConfig,
 };
+use crate::glimmer::solospec::{
+    build_solospec_teacher_cache, compress_glimmer_lora_svd, export_glimmer_solospec_gguf,
+    export_glimmer_solospec_peft, import_glimmer_solospec_peft, parse_draft_layer_spec,
+    run_cached_solospec_sit, run_live_solospec_sit, GlimmerDraftBody, GlimmerSolospecCacheCli,
+    GlimmerSolospecCompressCli, GlimmerSolospecSitCli, GlimmerSoloSpecSitOpts, GlimmerTeacherCache,
+};
 use crate::glimmer::template::{render_conversation, ChatMessage, RenderedTurn, ToolCall};
+use crate::loss::{SoloSpecCeMode, SoloSpecLossConfig, SoloSpecLossKind};
 
 #[derive(Args)]
 pub struct GlimmerCacheCli {
@@ -668,6 +675,207 @@ fn parse_layer_range(spec: &str, num_layers: usize) -> Result<(usize, usize)> {
         bail!("invalid layer range {lo}..={hi} for num_hidden_layers={num_layers}");
     }
     Ok((lo, hi))
+}
+
+pub fn run_solospec_cache_cli(a: GlimmerSolospecCacheCli) -> Result<Value> {
+    let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
+    let mut rows = load_sit_rows_file(&a.rows)?;
+    if let Some(lim) = a.max_rows {
+        rows.truncate(lim);
+    }
+    let draft_layers = parse_draft_layer_spec(&a.draft_layers, cfg.num_hidden_layers)?;
+    let keep_lora = match a.keep_lora.as_deref() {
+        Some(p) => Some(load_lora_safetensors(p, &cfg, a.keep_alpha)?),
+        None => None,
+    };
+    let backend = OwnedBackend::open(&a.device)?;
+    let meta = build_solospec_teacher_cache(
+        &a.model_dir,
+        &cfg,
+        &rows,
+        &draft_layers,
+        a.top_k,
+        a.max_turn_tokens,
+        keep_lora.as_ref(),
+        &a.out_dir,
+        backend.as_ref(),
+    )?;
+    Ok(json!({
+        "ok": true,
+        "verb": "glimmer-solospec-cache",
+        "device": backend.name(),
+        "model_dir": a.model_dir.display().to_string(),
+        "draft_layers": meta.draft_layer_ids,
+        "top_k": meta.top_k,
+        "rows": meta.rows.len(),
+        "out_dir": a.out_dir.display().to_string(),
+    }))
+}
+
+pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
+    if a.steps == 0 || a.grad_accum == 0 || a.blocks_per_prompt == 0 {
+        bail!("steps, grad_accum, and blocks_per_prompt must be >= 1");
+    }
+    if !(0.0..0.5).contains(&a.val_frac) {
+        bail!("--val-frac must be in [0.0, 0.5), got {}", a.val_frac);
+    }
+    let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
+    let draft_layers = parse_draft_layer_spec(&a.draft_layers, cfg.num_hidden_layers)?;
+    let loss_kind = match a.loss_kind.to_ascii_lowercase().as_str() {
+        "tv_ce" | "tvce" => SoloSpecLossKind::TvCe,
+        "el_ce" | "elce" => SoloSpecLossKind::ElCe,
+        other => bail!("unsupported --loss-kind {other:?}; expected tv_ce or el_ce"),
+    };
+    let loss_cfg = SoloSpecLossConfig {
+        kind: loss_kind,
+        lambda_tv: a.lambda_tv,
+        lambda_ce: a.lambda_ce,
+        gamma: a.gamma,
+        ce_mode: SoloSpecCeMode::HardArgmax,
+    };
+    loss_cfg.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let deploy_rank = a.deploy_rank.unwrap_or(a.rank);
+    let deploy_alpha = a.deploy_alpha.unwrap_or(a.alpha);
+    let opts = GlimmerSoloSpecSitOpts {
+        block_size: a.block_size,
+        verify_nodes: a.verify_nodes,
+        mask_token_id: a.mask_token_id,
+        carry_top_k: a.carry_top_k,
+        loss_cfg,
+        rank: a.rank,
+        deploy_rank,
+        alpha: a.alpha,
+        deploy_alpha,
+        draft_layer_ids: draft_layers.clone(),
+        targets: GlimmerLoraTargets::attn_only(),
+        steps: a.steps,
+        lr: a.lr,
+        warmup_steps: a.warmup_steps,
+        grad_accum: a.grad_accum,
+        blocks_per_prompt: a.blocks_per_prompt,
+        grad_clip: a.grad_clip,
+        weight_decay: a.weight_decay,
+        val_frac: a.val_frac,
+        save_every: a.save_every,
+        seed: a.seed,
+    };
+    let keep_lora = match a.keep_lora.as_deref() {
+        Some(p) => Some(load_lora_safetensors(p, &cfg, a.keep_alpha)?),
+        None => None,
+    };
+    let backend = OwnedBackend::open(&a.device)?;
+    let base_label = a
+        .model_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "muse_glimmer".into());
+
+    let report = if let Some(cache_dir) = a.teacher_cache.as_deref() {
+        let tcache = GlimmerTeacherCache::open(cache_dir)?;
+        let active_layers = if tcache.meta.draft_layer_ids.is_empty() {
+            draft_layers
+        } else {
+            for &l in &draft_layers {
+                if !tcache.meta.draft_layer_ids.contains(&l) {
+                    bail!("requested draft layer {l} not cached in {}", cache_dir.display());
+                }
+            }
+            draft_layers
+        };
+        let draft = GlimmerDraftBody::load_from_dir(&a.model_dir, cfg.clone(), &active_layers)?;
+        let n_rows = tcache.meta.rows.len();
+        let mut indices: Vec<usize> = (0..n_rows).collect();
+        deterministic_shuffle(&mut indices, a.seed);
+        let n_val = if a.val_frac > 0.0 && n_rows > 1 {
+            ((n_rows as f64) * a.val_frac).round().max(1.0) as usize
+        } else {
+            0
+        }
+        .min(n_rows.saturating_sub(1));
+        let (val_idx, train_idx) = indices.split_at(n_val);
+        let (_, _, rep) = run_cached_solospec_sit(
+            &draft,
+            &tcache,
+            train_idx,
+            val_idx,
+            &opts,
+            keep_lora.as_ref(),
+            a.out_peft.as_deref(),
+            a.out_gguf.as_deref(),
+            &base_label,
+            backend.as_ref(),
+        )?;
+        rep
+    } else {
+        let rows_path = a
+            .rows
+            .as_deref()
+            .context("either --teacher-cache or --rows is required")?;
+        let rows = load_sit_rows_file(rows_path)?;
+        let n_rows = rows.len();
+        let mut indices: Vec<usize> = (0..n_rows).collect();
+        deterministic_shuffle(&mut indices, a.seed);
+        let n_val = if a.val_frac > 0.0 && n_rows > 1 {
+            ((n_rows as f64) * a.val_frac).round().max(1.0) as usize
+        } else {
+            0
+        }
+        .min(n_rows.saturating_sub(1));
+        let (val_idx, train_idx) = indices.split_at(n_val);
+        let val_rows: Vec<_> = val_idx.iter().map(|&i| rows[i].clone()).collect();
+        let train_rows: Vec<_> = train_idx.iter().map(|&i| rows[i].clone()).collect();
+        let body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
+        let (_, _, rep) = run_live_solospec_sit(
+            &body,
+            &train_rows,
+            &val_rows,
+            &opts,
+            keep_lora.as_ref(),
+            a.out_peft.as_deref(),
+            a.out_gguf.as_deref(),
+            &base_label,
+            backend.as_ref(),
+        )?;
+        rep
+    };
+
+    Ok(serde_json::to_value(&report)?)
+}
+
+pub fn run_solospec_compress_cli(a: GlimmerSolospecCompressCli) -> Result<Value> {
+    let cfg = GlimmerConfig::from_json_file(&a.model_config)?;
+    let (lora, mut spec_cfg) = import_glimmer_solospec_peft(&a.in_peft, &cfg)?;
+    let deploy_alpha = a.deploy_alpha.unwrap_or(spec_cfg.lora_alpha);
+    let (compressed, reps) = compress_glimmer_lora_svd(&lora, a.deploy_rank, deploy_alpha as f64)?;
+    spec_cfg.lora_rank = a.deploy_rank;
+    spec_cfg.lora_rank_deploy = a.deploy_rank;
+    spec_cfg.lora_alpha = deploy_alpha;
+    if let Some(dir) = a.out_peft.as_deref() {
+        export_glimmer_solospec_peft(&compressed, &spec_cfg, dir, &spec_cfg.architecture)?;
+    }
+    let gguf_sha = match a.out_gguf.as_deref() {
+        Some(path) => Some(export_glimmer_solospec_gguf(&compressed, &spec_cfg, path)?),
+        None => None,
+    };
+    let mean_energy = reps.iter().map(|r| r.retained_energy_ratio).sum::<f64>()
+        / (reps.len().max(1) as f64);
+    let min_energy = reps
+        .iter()
+        .map(|r| r.retained_energy_ratio)
+        .fold(1.0f64, f64::min);
+    Ok(json!({
+        "ok": true,
+        "verb": "glimmer-solospec-compress",
+        "sites": reps.len(),
+        "rank_train": spec_cfg.lora_rank_train,
+        "rank_deploy": a.deploy_rank,
+        "deploy_alpha": deploy_alpha,
+        "mean_retained_energy": mean_energy,
+        "min_retained_energy": min_energy,
+        "out_peft": a.out_peft.map(|p| p.display().to_string()),
+        "out_gguf": a.out_gguf.map(|p| p.display().to_string()),
+        "out_gguf_sha256": gguf_sha,
+    }))
 }
 
 #[cfg(test)]

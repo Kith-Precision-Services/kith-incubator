@@ -20,6 +20,7 @@ pub mod load;
 pub mod metal_mm;
 pub mod orth;
 pub mod sit;
+pub mod solospec;
 pub mod template;
 
 pub use body::{
@@ -27,13 +28,25 @@ pub use body::{
     LayerLora, LayerLoraGrads,
 };
 pub use cache::{build_hidden_cache, load_hidden_cache, CachedHiddenRow, GlimmerTail};
-pub use cli::{run_cache_cli, run_sft_cli, run_translate_cli, GlimmerCacheCli, GlimmerSftCli, GlimmerTranslateCli};
+pub use cli::{
+    run_cache_cli, run_sft_cli, run_solospec_cache_cli, run_solospec_compress_cli,
+    run_solospec_sit_cli, run_translate_cli, GlimmerCacheCli, GlimmerSftCli, GlimmerTranslateCli,
+};
 pub use config::{GlimmerConfig, LayerKind};
 pub use load::ShardedSafetensors;
 #[cfg(target_os = "macos")]
 pub use metal_mm::GlimmerMetal;
 pub use orth::{load_lora_safetensors, OrthSubspace};
 pub use sit::{run_glimmer_sft_step, run_glimmer_tail_sft_step, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
+pub use solospec::{
+    build_glimmer_draft_canvas, build_solospec_teacher_cache, compress_glimmer_lora_svd,
+    export_glimmer_solospec_gguf, export_glimmer_solospec_peft, forward_solospec_draft,
+    import_glimmer_solospec_peft, parse_draft_layer_spec, run_cached_solospec_sit,
+    run_live_solospec_sit, BlockMaskMode, GlimmerDraftBody, GlimmerSoloSpecConfig,
+    GlimmerSoloSpecReport, GlimmerSoloSpecSitOpts, GlimmerSolospecCacheCli,
+    GlimmerSolospecCompressCli, GlimmerSolospecSitCli, GlimmerTeacherCache, TopKCarry,
+    DEFAULT_MUSE_MASK_TOKEN_ID,
+};
 pub use template::{
     escape_attr, escape_header, escape_text, render_atem_call, render_conversation, ChatMessage,
     RenderedTurn, ToolCall,
