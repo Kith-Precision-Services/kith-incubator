@@ -149,11 +149,22 @@ pub fn build_hidden_cache(
     for l in 0..split_layer {
         let t0 = std::time::Instant::now();
         let layer = load_single_layer(&mut st, cfg, l)?;
-        // Process sequences in zero-pad chunks of 64 so GPU reads each weight matrix ~6x/layer
-        // instead of 355x/layer (~25-30x faster with identical math).
-        const CHUNK_ROWS: usize = 64;
-        for start in (0..rows.len()).step_by(CHUNK_ROWS) {
-            let end = (start + CHUNK_ROWS).min(rows.len());
+        // Pack sequences up to MAX_CHUNK_TOKENS (and MAX_CHUNK_ROWS) so peak scratch stays bounded
+        // on long-context packs while still reading each weight matrix only a few times per layer.
+        const MAX_CHUNK_ROWS: usize = 64;
+        const MAX_CHUNK_TOKENS: usize = 16_384;
+        let mut start = 0;
+        while start < rows.len() {
+            let mut end = start;
+            let mut tok_sum = 0usize;
+            while end < rows.len() && (end - start) < MAX_CHUNK_ROWS {
+                let n = rows[end].ids.len();
+                if end > start && tok_sum + n > MAX_CHUNK_TOKENS {
+                    break;
+                }
+                tok_sum += n;
+                end += 1;
+            }
             let lens: Vec<usize> = rows[start..end].iter().map(|r| r.ids.len()).collect();
             crate::glimmer::body::forward_one_layer_batch_on(
                 cfg,
@@ -163,6 +174,7 @@ pub fn build_hidden_cache(
                 &lens,
                 backend,
             )?;
+            start = end;
         }
         // Release streamed layer weights from GPU before loading the next layer (peak ≈ 1 layer).
         backend.clear_weight_cache();

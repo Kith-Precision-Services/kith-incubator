@@ -476,52 +476,90 @@ pub(crate) fn forward_one_layer_batch_on(
     };
 
     let mut attn_out = vec![0.0f64; total_t * qd];
-    for (si, &t) in lens.iter().enumerate() {
-        let t0 = offsets[si];
-        let q_slice = &mut qr[t0 * qd..(t0 + t) * qd];
-        let k_slice = &mut kr[t0 * kvd..(t0 + t) * kvd];
-        let v_slice = &v[t0 * kvd..(t0 + t) * kvd];
-        let out_slice = &mut attn_out[t0 * qd..(t0 + t) * qd];
-        if let Some(th) = theta {
-            apply_rotate_half_rope(q_slice, t, n_heads, hd, th, false);
-            apply_rotate_half_rope(k_slice, t, n_kv, hd, th, false);
+    let n_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(lens.len())
+        .max(1);
+    let mut seq_slices: Vec<(usize, &mut [f64], &mut [f64], &mut [f64], &[f64])> =
+        Vec::with_capacity(lens.len());
+    {
+        let mut qr_rem = qr.as_mut_slice();
+        let mut kr_rem = kr.as_mut_slice();
+        let mut v_rem = v.as_slice();
+        let mut out_rem = attn_out.as_mut_slice();
+        for &t in lens {
+            let (q_s, q_r) = qr_rem.split_at_mut(t * qd);
+            let (k_s, k_r) = kr_rem.split_at_mut(t * kvd);
+            let (v_s, v_r) = v_rem.split_at(t * kvd);
+            let (o_s, o_r) = out_rem.split_at_mut(t * qd);
+            seq_slices.push((t, q_s, k_s, o_s, v_s));
+            qr_rem = q_r;
+            kr_rem = k_r;
+            v_rem = v_r;
+            out_rem = o_r;
         }
-        for qh in 0..n_heads {
-            let kvh = qh / g_size;
-            for i in 0..t {
-                let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
-                let len = i - s_start + 1;
-                let mut probs = vec![0.0f64; len];
-                let mut max_s = f64::NEG_INFINITY;
-                let q_off = i * qd + qh * hd;
-                for (idx, j) in (s_start..=i).enumerate() {
-                    let k_off = j * kvd + kvh * hd;
-                    let mut dot = 0.0f64;
-                    for d in 0..hd {
-                        dot += q_slice[q_off + d] * k_slice[k_off + d];
+    }
+    let work_attn = |batch: &mut [(usize, &mut [f64], &mut [f64], &mut [f64], &[f64])]| {
+        let mut probs: Vec<f64> = Vec::new();
+        for (t, q_slice, k_slice, out_slice, v_slice) in batch.iter_mut() {
+            let t = *t;
+            if let Some(th) = theta {
+                apply_rotate_half_rope(q_slice, t, n_heads, hd, th, false);
+                apply_rotate_half_rope(k_slice, t, n_kv, hd, th, false);
+            }
+            for qh in 0..n_heads {
+                let kvh = qh / g_size;
+                for i in 0..t {
+                    let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
+                    let len = i - s_start + 1;
+                    probs.clear();
+                    probs.resize(len, 0.0f64);
+                    let mut max_s = f64::NEG_INFINITY;
+                    let q_off = i * qd + qh * hd;
+                    let q_row = &q_slice[q_off..q_off + hd];
+                    for (idx, j) in (s_start..=i).enumerate() {
+                        let k_off = j * kvd + kvh * hd;
+                        let k_row = &k_slice[k_off..k_off + hd];
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            dot += q_row[d] * k_row[d];
+                        }
+                        let s = dot * attn_scale;
+                        probs[idx] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
                     }
-                    let s = dot * attn_scale;
-                    probs[idx] = s;
-                    if s > max_s {
-                        max_s = s;
+                    let mut sum_e = 0.0f64;
+                    for p in &mut probs {
+                        *p = (*p - max_s).exp();
+                        sum_e += *p;
                     }
-                }
-                let mut sum_e = 0.0f64;
-                for p in &mut probs {
-                    *p = (*p - max_s).exp();
-                    sum_e += *p;
-                }
-                let inv_e = 1.0 / sum_e;
-                let out_off = i * qd + qh * hd;
-                for (idx, j) in (s_start..=i).enumerate() {
-                    let w = probs[idx] * inv_e;
-                    let v_off = j * kvd + kvh * hd;
-                    for d in 0..hd {
-                        out_slice[out_off + d] += w * v_slice[v_off + d];
+                    let inv_e = 1.0 / sum_e;
+                    let out_off = i * qd + qh * hd;
+                    let out_row = &mut out_slice[out_off..out_off + hd];
+                    for (idx, j) in (s_start..=i).enumerate() {
+                        let w = probs[idx] * inv_e;
+                        let v_off = j * kvd + kvh * hd;
+                        let v_row = &v_slice[v_off..v_off + hd];
+                        for d in 0..hd {
+                            out_row[d] += w * v_row[d];
+                        }
                     }
                 }
             }
         }
+    };
+    if n_workers <= 1 {
+        work_attn(&mut seq_slices);
+    } else {
+        let per = seq_slices.len().div_ceil(n_workers);
+        std::thread::scope(|sc| {
+            for chunk in seq_slices.chunks_mut(per) {
+                sc.spawn(|| work_attn(chunk));
+            }
+        });
     }
 
     let gated: Vec<f64> = (0..total_t * qd)
