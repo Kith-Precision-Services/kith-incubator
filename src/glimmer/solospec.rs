@@ -2135,6 +2135,15 @@ pub fn export_glimmer_solospec_gguf(
 // Training Loop & Step Drivers (`glimmer-solospec-sit`)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoloSpecActiveMode {
+    /// Standard accepted prefix plus first disagreement `(0..raw_acc + 1)`.
+    Prefix,
+    /// All valid positions `(0..eval_b)` in the block (prevents gradient starvation when `raw_acc == 0`).
+    All,
+}
+
 #[derive(Clone, Debug)]
 pub struct GlimmerSoloSpecSitOpts {
     pub block_size: usize,
@@ -2142,6 +2151,9 @@ pub struct GlimmerSoloSpecSitOpts {
     pub mask_token_id: u32,
     pub carry_top_k: usize,
     pub loss_cfg: SoloSpecLossConfig,
+    pub active_mode: SoloSpecActiveMode,
+    pub pos_offset: usize,
+    pub random_pos_offset: bool,
     pub rank: usize,
     pub deploy_rank: usize,
     pub alpha: u32,
@@ -2530,6 +2542,7 @@ pub fn run_cached_solospec_sit(
     train_indices: &[usize],
     val_indices: &[usize],
     opts: &GlimmerSoloSpecSitOpts,
+    resume_lora: Option<GlimmerLora>,
     keep_lora: Option<&GlimmerLora>,
     out_peft: Option<&Path>,
     out_gguf: Option<&Path>,
@@ -2556,20 +2569,24 @@ pub fn run_cached_solospec_sit(
     spec_cfg.lambda_ce = opts.loss_cfg.lambda_ce;
     spec_cfg.gamma = opts.loss_cfg.gamma;
 
-    let mut lora = GlimmerLora::init_draft_layers(
-        &draft.cfg,
-        &draft.draft_layer_ids,
-        opts.rank,
-        opts.alpha as f64,
-        &opts.targets,
-        opts.seed,
-    );
+    let mut lora = match resume_lora {
+        Some(loaded) => loaded,
+        None => GlimmerLora::init_draft_layers(
+            &draft.cfg,
+            &draft.draft_layer_ids,
+            opts.rank,
+            opts.alpha as f64,
+            &opts.targets,
+            opts.seed,
+        ),
+    };
     let mut opt = GlimmerAdamW::zeros_like(&lora);
     let v = draft.cfg.vocab_size;
     let b = opts.block_size;
     let k_top = tcache.meta.top_k;
 
     let run_row = |row_pos_in_meta: usize,
+                   start_pos_offset: usize,
                    lora_cur: &GlimmerLora,
                    mut acc_grads: Option<&mut GlimmerLoraGrads>,
                    row_weight: f64|
@@ -2579,8 +2596,8 @@ pub fn run_cached_solospec_sit(
         let prefix_kv = tcache.load_row_kv_prefix(rmeta.row_index, max_prefix_len)?;
         let (topk_ids, topk_probs) = tcache.load_row_topk(rmeta.row_index)?;
 
-        let mut pos = rmeta.p0;
         let end_pos = rmeta.p0 + rmeta.n_pos;
+        let mut pos = (rmeta.p0 + start_pos_offset).min(end_pos.saturating_sub(1));
         let mut prev_acc = 0usize;
         let mut prev_carry: Vec<TopKCarry> = Vec::new();
         let mut sum_loss = 0.0f64;
@@ -2637,7 +2654,10 @@ pub fn run_cached_solospec_sit(
             }
             let raw_acc = accepted_prefix_len(&draft_tokens, &teacher_tokens)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let active_cap = (raw_acc + 1).min(eval_b);
+            let active_cap = match opts.active_mode {
+                SoloSpecActiveMode::Prefix => (raw_acc + 1).min(eval_b),
+                SoloSpecActiveMode::All => eval_b,
+            };
             let active: Vec<usize> = (0..active_cap).collect();
             let loss_out = solospec_loss_and_grad(
                 &fcache.capped_logits,
@@ -2699,7 +2719,7 @@ pub fn run_cached_solospec_sit(
         let mut tot_acc = 0.0f64;
         let mut tot_blk = 0usize;
         for &idx in indices {
-            let (_, _, _, _, sa, nb) = run_row(idx, lora_cur, None, 1.0)?;
+            let (_, _, _, _, sa, nb) = run_row(idx, opts.pos_offset, lora_cur, None, 1.0)?;
             tot_acc += sa;
             tot_blk += nb;
         }
@@ -2729,7 +2749,15 @@ pub fn run_cached_solospec_sit(
 
         for _ in 0..opts.grad_accum {
             let idx = train_indices[(rng.next_u64() as usize) % train_indices.len()];
-            let (l, tv, ce, el, acc, nb) = run_row(idx, &lora, Some(&mut accum), row_w)?;
+            let off = if opts.random_pos_offset {
+                let rmeta = &tcache.meta.rows[idx];
+                let min_off = opts.pos_offset.min(rmeta.n_pos.saturating_sub(1));
+                let span = rmeta.n_pos.saturating_sub(min_off).max(1);
+                min_off + ((rng.next_u64() as usize) % span)
+            } else {
+                opts.pos_offset
+            };
+            let (l, tv, ce, el, acc, nb) = run_row(idx, off, &lora, Some(&mut accum), row_w)?;
             sum_loss += l;
             sum_tv += tv;
             sum_ce += ce;
@@ -2967,6 +2995,18 @@ pub struct GlimmerSolospecSitCli {
     pub val_frac: f64,
     #[arg(long, default_value_t = 0)]
     pub save_every: usize,
+    /// Active position set: `prefix` `(0..raw_acc+1)` or `all` `(0..eval_b)`
+    #[arg(long, default_value = "prefix")]
+    pub active_mode: String,
+    /// Starting offset from `p0` (e.g. `6` skips `<|eot|><|start|>assistant to=...<|message|>`)
+    #[arg(long, default_value_t = 0)]
+    pub pos_offset: usize,
+    /// Uniformly sample starting offset inside `[pos_offset .. n_pos)` per block
+    #[arg(long, default_value_t = false)]
+    pub random_pos_offset: bool,
+    /// Resume from an existing PEFT directory or raw `.safetensors` checkpoint
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
     #[arg(long)]
     pub keep_lora: Option<PathBuf>,
     #[arg(long, default_value_t = 16.0)]
@@ -2979,6 +3019,230 @@ pub struct GlimmerSolospecSitCli {
     pub device: String,
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+}
+
+/// CLI options for `glimmer-solospec-probe` (offline parity, per-depth CE/TV/top-1/top-8, and checkpoint audit).
+#[derive(clap::Args)]
+pub struct GlimmerSolospecProbeCli {
+    #[arg(long)]
+    pub model_dir: PathBuf,
+    #[arg(long)]
+    pub teacher_cache: PathBuf,
+    /// PEFT dir, `.safetensors` checkpoint, or `"zero"` for unadapted draft body baseline
+    #[arg(long, default_value = "zero")]
+    pub adapter: String,
+    #[arg(long, default_value = "all")]
+    pub draft_layers: String,
+    #[arg(long, default_value_t = DEFAULT_SOLOSPEC_BLOCK_SIZE)]
+    pub block_size: usize,
+    #[arg(long, default_value_t = DEFAULT_MUSE_MASK_TOKEN_ID)]
+    pub mask_token_id: u32,
+    #[arg(long, default_value_t = 64.0)]
+    pub alpha: f64,
+    #[arg(long, default_value_t = 0.1)]
+    pub val_frac: f64,
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Split to evaluate: `val`, `train`, or `all`
+    #[arg(long, default_value = "val")]
+    pub split: String,
+    /// Offset from `p0` (`0` = `<|eot|>`, `6` = content start)
+    #[arg(long, default_value_t = 0)]
+    pub pos_offset: usize,
+    /// Optional single row index in `meta.json` to dump per-depth top-1/top-8 predictions
+    #[arg(long)]
+    pub dump_row: Option<usize>,
+    #[arg(long)]
+    pub keep_lora: Option<PathBuf>,
+    #[arg(long, default_value_t = 16.0)]
+    pub keep_alpha: f64,
+    #[arg(long, default_value = if cfg!(target_os = "macos") { "metal" } else { "cpu" })]
+    pub device: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeRowDump {
+    pub row_index: usize,
+    pub pos: usize,
+    pub bonus_token: u32,
+    pub raw_acc: usize,
+    pub slots: Vec<ProbeSlotDump>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeSlotDump {
+    pub j: usize,
+    pub draft_top1: u32,
+    pub draft_top1_prob: f64,
+    pub draft_top8: Vec<u32>,
+    pub teacher_top1: u32,
+    pub teacher_top1_prob: f64,
+    pub in_top1: bool,
+    pub in_top8: bool,
+    pub tv: f64,
+    pub ce: f64,
+}
+
+/// Evaluate per-depth SoloSpec accuracy/TV/CE/top-8 coverage over a teacher cache without training.
+#[allow(clippy::too_many_arguments)]
+pub fn probe_solospec_teacher_cache(
+    draft: &GlimmerDraftBody,
+    tcache: &GlimmerTeacherCache,
+    indices: &[usize],
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+    block_size: usize,
+    mask_token_id: u32,
+    pos_offset: usize,
+    dump_row: Option<usize>,
+    backend: GlimmerBackend<'_>,
+) -> Result<serde_json::Value> {
+    let v = draft.cfg.vocab_size;
+    let b = block_size;
+    let k_top = tcache.meta.top_k;
+    let loss_cfg = SoloSpecLossConfig::tv_ce();
+
+    let mut top1_hits = vec![0usize; b];
+    let mut top8_hits = vec![0usize; b];
+    let mut ce_sums = vec![0.0f64; b];
+    let mut tv_sums = vec![0.0f64; b];
+    let mut slot_counts = vec![0usize; b];
+    let mut total_acc = 0.0f64;
+    let mut total_el = 0.0f64;
+    let mut dumps: Vec<ProbeRowDump> = Vec::new();
+
+    for &idx in indices {
+        let rmeta = &tcache.meta.rows[idx];
+        let end_pos = rmeta.p0 + rmeta.n_pos;
+        let pos = (rmeta.p0 + pos_offset).min(end_pos.saturating_sub(1));
+        let prefix_kv = tcache.load_row_kv_prefix(rmeta.row_index, pos)?;
+        let (topk_ids, topk_probs) = tcache.load_row_topk(rmeta.row_index)?;
+        let eval_b = (end_pos - pos).min(b);
+        let bonus_token = rmeta.ids[pos];
+        let embeds = build_glimmer_draft_canvas(
+            &draft.cfg,
+            &draft.embed_tokens,
+            bonus_token,
+            0,
+            b,
+            mask_token_id,
+            &[],
+        )?;
+        let fcache = forward_solospec_draft(
+            draft,
+            Some(&prefix_kv),
+            pos,
+            &embeds,
+            b,
+            BlockMaskMode::BidirectionalBlock,
+            lora,
+            keep_lora,
+            backend,
+        )?;
+        let mut draft_tokens = Vec::with_capacity(eval_b);
+        let mut teacher_tokens = Vec::with_capacity(eval_b);
+        let mut slot_dumps = Vec::new();
+        let want_dump = dump_row == Some(rmeta.row_index);
+        let mut el = 0.0f64;
+        let mut prod = 1.0f64;
+
+        for j in 0..eval_b {
+            let row_l = &fcache.capped_logits[j * v..(j + 1) * v];
+            let (q_probs, log_q) = softmax_and_log_softmax(row_l)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let top8 = TopKCarry::from_probs(&q_probs, 8)?;
+            let d_top1 = top8.entries[0].0;
+            let d_top1_p = top8.entries[0].1;
+            let d_top8_ids: Vec<u32> = top8.entries.iter().map(|&(id, _)| id).collect();
+            draft_tokens.push(d_top1);
+
+            let t_idx = (pos - rmeta.p0) + j;
+            let id_slice = &topk_ids[t_idx * k_top..(t_idx + 1) * k_top];
+            let pr_slice = &topk_probs[t_idx * k_top..(t_idx + 1) * k_top];
+            let t_top1 = id_slice[0];
+            let t_top1_p = pr_slice[0] as f64;
+            teacher_tokens.push(t_top1);
+
+            let mut p_row = vec![0.0f64; v];
+            for (&tid, &pr) in id_slice.iter().zip(pr_slice) {
+                p_row[tid as usize] += pr as f64;
+            }
+            let tv = crate::loss::total_variation(&p_row, &q_probs);
+            let ce = -log_q[t_top1 as usize];
+            let in1 = d_top1 == t_top1;
+            let in8 = d_top8_ids.contains(&t_top1);
+            top1_hits[j] += usize::from(in1);
+            top8_hits[j] += usize::from(in8);
+            ce_sums[j] += ce;
+            tv_sums[j] += tv;
+            slot_counts[j] += 1;
+            prod *= (1.0 - tv).clamp(0.0, 1.0);
+            el += prod;
+
+            if want_dump {
+                slot_dumps.push(ProbeSlotDump {
+                    j,
+                    draft_top1: d_top1,
+                    draft_top1_prob: d_top1_p,
+                    draft_top8: d_top8_ids,
+                    teacher_top1: t_top1,
+                    teacher_top1_prob: t_top1_p,
+                    in_top1: in1,
+                    in_top8: in8,
+                    tv,
+                    ce,
+                });
+            }
+        }
+        let raw_acc = accepted_prefix_len(&draft_tokens, &teacher_tokens)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        total_acc += raw_acc as f64;
+        total_el += el;
+        let _ = &loss_cfg;
+        if want_dump {
+            dumps.push(ProbeRowDump {
+                row_index: rmeta.row_index,
+                pos,
+                bonus_token,
+                raw_acc,
+                slots: slot_dumps,
+            });
+        }
+    }
+
+    let n_rows = indices.len().max(1) as f64;
+    let top1_by_depth: Vec<f64> = (0..b)
+        .map(|j| top1_hits[j] as f64 / slot_counts[j].max(1) as f64)
+        .collect();
+    let top8_by_depth: Vec<f64> = (0..b)
+        .map(|j| top8_hits[j] as f64 / slot_counts[j].max(1) as f64)
+        .collect();
+    let ce_by_depth: Vec<f64> = (0..b)
+        .map(|j| ce_sums[j] / slot_counts[j].max(1) as f64)
+        .collect();
+    let tv_by_depth: Vec<f64> = (0..b)
+        .map(|j| tv_sums[j] / slot_counts[j].max(1) as f64)
+        .collect();
+    let tot_slots: usize = slot_counts.iter().sum();
+    let mean_ce = ce_sums.iter().sum::<f64>() / tot_slots.max(1) as f64;
+    let mean_tv = tv_sums.iter().sum::<f64>() / tot_slots.max(1) as f64;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "verb": "glimmer-solospec-probe",
+        "rows_evaluated": indices.len(),
+        "pos_offset": pos_offset,
+        "draft_layers": draft.draft_layer_ids,
+        "mean_acc": total_acc / n_rows,
+        "mean_expected_length": total_el / n_rows,
+        "mean_ce": mean_ce,
+        "mean_tv": mean_tv,
+        "top1_by_depth": top1_by_depth,
+        "top8_by_depth": top8_by_depth,
+        "ce_by_depth": ce_by_depth,
+        "tv_by_depth": tv_by_depth,
+        "dump": dumps,
+    }))
 }
 
 /// CLI options for `glimmer-solospec-compress`.
@@ -3294,6 +3558,9 @@ mod tests {
             mask_token_id: 0,
             carry_top_k: 4,
             loss_cfg: SoloSpecLossConfig::tv_ce(),
+            active_mode: SoloSpecActiveMode::Prefix,
+            pos_offset: 0,
+            random_pos_offset: false,
             rank: 4,
             deploy_rank: 2,
             alpha: 8,
@@ -3442,6 +3709,9 @@ mod tests {
             mask_token_id: 0,
             carry_top_k: 4,
             loss_cfg: SoloSpecLossConfig::tv_ce(),
+            active_mode: SoloSpecActiveMode::Prefix,
+            pos_offset: 0,
+            random_pos_offset: false,
             rank: 4,
             deploy_rank: 2,
             alpha: 8,
@@ -3466,6 +3736,7 @@ mod tests {
             &[0],
             &[1],
             &opts,
+            None,
             None,
             Some(&peft_dir),
             None,

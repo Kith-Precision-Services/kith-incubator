@@ -117,6 +117,8 @@ enum Verb {
     GlimmerSolospecCache(incubator::glimmer::GlimmerSolospecCacheCli),
     /// Train a SoloSpec block-diffusion draft LoRA adapter on Muse Glimmer 1.5 and export PEFT + Annul GGUF
     GlimmerSolospecSit(incubator::glimmer::GlimmerSolospecSitCli),
+    /// Evaluate per-depth CE/TV/top-1/top-8 acceptance on a Muse Glimmer 1.5 SoloSpec teacher cache
+    GlimmerSolospecProbe(incubator::glimmer::GlimmerSolospecProbeCli),
     /// Compress a trained Muse Glimmer 1.5 SoloSpec PEFT adapter via exact QR-SVD (`r_train -> r_deploy`)
     GlimmerSolospecCompress(incubator::glimmer::GlimmerSolospecCompressCli),
 }
@@ -4456,6 +4458,10 @@ fn main() -> ExitCode {
         Verb::GlimmerSolospecSit(a) => match incubator::glimmer::run_solospec_sit_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
             Err(e) => { eprintln!("glimmer-solospec-sit: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerSolospecProbe(a) => match incubator::glimmer::run_solospec_probe_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-solospec-probe: FAILED: {e:#}"); 1 }
         },
         Verb::GlimmerSolospecCompress(a) => match incubator::glimmer::run_solospec_compress_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }

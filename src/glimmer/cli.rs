@@ -23,8 +23,9 @@ use crate::glimmer::sit::{
 use crate::glimmer::solospec::{
     build_solospec_teacher_cache, compress_glimmer_lora_svd, export_glimmer_solospec_gguf,
     export_glimmer_solospec_peft, import_glimmer_solospec_peft, parse_draft_layer_spec,
-    run_cached_solospec_sit, run_live_solospec_sit, GlimmerDraftBody, GlimmerSolospecCacheCli,
-    GlimmerSolospecCompressCli, GlimmerSolospecSitCli, GlimmerSoloSpecSitOpts, GlimmerTeacherCache,
+    probe_solospec_teacher_cache, run_cached_solospec_sit, run_live_solospec_sit,
+    GlimmerDraftBody, GlimmerSoloSpecSitOpts, GlimmerSolospecCacheCli, GlimmerSolospecCompressCli,
+    GlimmerSolospecProbeCli, GlimmerSolospecSitCli, GlimmerTeacherCache, SoloSpecActiveMode,
 };
 use crate::glimmer::template::{render_conversation, ChatMessage, RenderedTurn, ToolCall};
 use crate::loss::{SoloSpecCeMode, SoloSpecLossConfig, SoloSpecLossKind};
@@ -734,6 +735,16 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         ce_mode: SoloSpecCeMode::HardArgmax,
     };
     loss_cfg.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let active_mode = match a.active_mode.to_ascii_lowercase().as_str() {
+        "prefix" => SoloSpecActiveMode::Prefix,
+        "all" => SoloSpecActiveMode::All,
+        other => bail!("unsupported --active-mode {other:?}; expected prefix or all"),
+    };
+    let resume_lora = match a.resume.as_deref() {
+        Some(p) if p.is_dir() => Some(import_glimmer_solospec_peft(p, &cfg)?.0),
+        Some(p) => Some(load_lora_safetensors(p, &cfg, a.alpha as f64)?),
+        None => None,
+    };
     let deploy_rank = a.deploy_rank.unwrap_or(a.rank);
     let deploy_alpha = a.deploy_alpha.unwrap_or(a.alpha);
     let opts = GlimmerSoloSpecSitOpts {
@@ -742,6 +753,9 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         mask_token_id: a.mask_token_id,
         carry_top_k: a.carry_top_k,
         loss_cfg,
+        active_mode,
+        pos_offset: a.pos_offset,
+        random_pos_offset: a.random_pos_offset,
         rank: a.rank,
         deploy_rank,
         alpha: a.alpha,
@@ -799,6 +813,7 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
             train_idx,
             val_idx,
             &opts,
+            resume_lora,
             keep_lora.as_ref(),
             a.out_peft.as_deref(),
             a.out_gguf.as_deref(),
@@ -840,6 +855,85 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
     };
 
     Ok(serde_json::to_value(&report)?)
+}
+
+pub fn run_solospec_probe_cli(a: GlimmerSolospecProbeCli) -> Result<Value> {
+    let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
+    let tcache = GlimmerTeacherCache::open(&a.teacher_cache)?;
+    let (lora, spec_opt) = if a.adapter.eq_ignore_ascii_case("zero") || a.adapter.eq_ignore_ascii_case("none") {
+        (None, None)
+    } else {
+        let p = PathBuf::from(&a.adapter);
+        if p.is_dir() {
+            let (l, sc) = import_glimmer_solospec_peft(&p, &cfg)?;
+            (Some(l), Some(sc))
+        } else {
+            let l = load_lora_safetensors(&p, &cfg, a.alpha)?;
+            (Some(l), None)
+        }
+    };
+    let draft_layers = if let Some(ref sc) = spec_opt {
+        if !sc.draft_layer_ids.is_empty() {
+            sc.draft_layer_ids.clone()
+        } else {
+            parse_draft_layer_spec(&a.draft_layers, cfg.num_hidden_layers)?
+        }
+    } else {
+        parse_draft_layer_spec(&a.draft_layers, cfg.num_hidden_layers)?
+    };
+    for &l in &draft_layers {
+        if !tcache.meta.draft_layer_ids.contains(&l) {
+            bail!(
+                "requested draft layer {l} not cached in {}",
+                a.teacher_cache.display()
+            );
+        }
+    }
+    let draft = GlimmerDraftBody::load_from_dir(&a.model_dir, cfg.clone(), &draft_layers)?;
+    let keep_lora = match a.keep_lora.as_deref() {
+        Some(p) => Some(load_lora_safetensors(p, &cfg, a.keep_alpha)?),
+        None => None,
+    };
+    let backend = OwnedBackend::open(&a.device)?;
+    let n_rows = tcache.meta.rows.len();
+    let mut indices: Vec<usize> = (0..n_rows).collect();
+    deterministic_shuffle(&mut indices, a.seed);
+    let n_val = if a.val_frac > 0.0 && n_rows > 1 {
+        ((n_rows as f64) * a.val_frac).round().max(1.0) as usize
+    } else {
+        0
+    }
+    .min(n_rows.saturating_sub(1));
+    let (val_idx, train_idx) = indices.split_at(n_val);
+    let eval_idx: Vec<usize> = if let Some(dr) = a.dump_row {
+        vec![tcache
+            .meta
+            .rows
+            .iter()
+            .position(|r| r.row_index == dr)
+            .with_context(|| format!("dump_row {dr} not in cache"))?]
+    } else {
+        match a.split.to_ascii_lowercase().as_str() {
+            "val" => val_idx.to_vec(),
+            "train" => train_idx.to_vec(),
+            "all" => (0..n_rows).collect(),
+            other => bail!("unsupported --split {other:?}; expected val, train, or all"),
+        }
+    };
+    let block_size = spec_opt.as_ref().map_or(a.block_size, |sc| sc.block_size);
+    let mask_token_id = spec_opt.as_ref().map_or(a.mask_token_id, |sc| sc.mask_token_id);
+    probe_solospec_teacher_cache(
+        &draft,
+        &tcache,
+        &eval_idx,
+        lora.as_ref(),
+        keep_lora.as_ref(),
+        block_size,
+        mask_token_id,
+        a.pos_offset,
+        a.dump_row,
+        backend.as_ref(),
+    )
 }
 
 pub fn run_solospec_compress_cli(a: GlimmerSolospecCompressCli) -> Result<Value> {
