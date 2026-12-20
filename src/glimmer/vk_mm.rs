@@ -178,6 +178,21 @@ struct SumSqParams {
     stride_groups: u32,
 }
 
+#[inline]
+fn use_mm_t_r32(t: usize, in_dim: usize, w_elem_offset: u32) -> bool {
+    (17..=32).contains(&t) && ((in_dim | w_elem_offset as usize) & 7) == 0
+}
+
+#[inline]
+fn use_mm_dx_r32(t: usize, in_dim: usize, w_elem_offset: u32) -> bool {
+    (17..=32).contains(&t) && ((in_dim | w_elem_offset as usize) & 1) == 0
+}
+
+#[inline]
+fn use_f32_mm_skinny(params: &F32MmParams) -> bool {
+    params.m <= 32 && params.n <= 1024 && params.k >= 512 && (params.flags & !7) == 0
+}
+
 const F32_MM_TRANS_A: u32 = 1;
 const F32_MM_TRANS_B: u32 = 2;
 const F32_MM_ACC_OUT: u32 = 4;
@@ -273,6 +288,8 @@ struct VkExtra {
     attn_dq: VkPipeSpec,
     attn_dkv: VkPipeSpec,
     f32_mm: VkPipeSpec,
+    mod_f32_mm_skinny: vk::ShaderModule,
+    pipe_f32_mm_skinny: vk::Pipeline,
     adamw: VkPipeSpec,
     sum_sq: VkPipeSpec,
     ds_head_sc_part: vk::DescriptorSet,
@@ -336,6 +353,14 @@ impl VkExtra {
             d, spv::GLIMMER_F32_MM, 3,
             std::mem::size_of::<F32MmParams>(), "f32_mm",
         )?;
+        let mod_f32_mm_skinny = create_shader_module(d, spv::GLIMMER_F32_MM_SKINNY, "f32_mm_skinny")?;
+        let pipe_f32_mm_skinny = match create_compute_pipeline(d, f32_mm.pipe_layout, mod_f32_mm_skinny, None, "f32_mm_skinny") {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { d.destroy_shader_module(mod_f32_mm_skinny, None) };
+                return Err(e);
+            }
+        };
         let adamw = VkPipeSpec::create(
             d, spv::GLIMMER_ADAMW, 4,
             std::mem::size_of::<AdamwParams>(), "adamw",
@@ -415,6 +440,8 @@ impl VkExtra {
             attn_dq,
             attn_dkv,
             f32_mm,
+            mod_f32_mm_skinny,
+            pipe_f32_mm_skinny,
             adamw,
             sum_sq,
             ds_head_sc_part: sets[0],
@@ -433,7 +460,11 @@ impl VkExtra {
     }
 
     fn destroy(&self, d: &ash::Device) {
-        unsafe { d.destroy_descriptor_pool(self.desc_pool, None) };
+        unsafe {
+            d.destroy_descriptor_pool(self.desc_pool, None);
+            d.destroy_pipeline(self.pipe_f32_mm_skinny, None);
+            d.destroy_shader_module(self.mod_f32_mm_skinny, None);
+        }
         for s in [
             &self.head_sc_part,
             &self.head_sc_red,
@@ -738,7 +769,8 @@ pub struct GlimmerVulkan {
     mod_mm_dx_skinny: vk::ShaderModule,
     mod_mm_dx_reduce: vk::ShaderModule,
     mod_mm_t_tile: vk::ShaderModule,
-    mod_mm_t_m32: vk::ShaderModule,
+    mod_mm_t_r32: vk::ShaderModule,
+    mod_mm_dx_r32: vk::ShaderModule,
     mod_mm_dx_tile: vk::ShaderModule,
     mod_head_softcap: vk::ShaderModule,
     mod_head_stats: vk::ShaderModule,
@@ -749,8 +781,10 @@ pub struct GlimmerVulkan {
     pipe_mm_dx_skinny_t8: vk::Pipeline,
     pipe_mm_dx_skinny_t16: vk::Pipeline,
     pipe_mm_dx_reduce: vk::Pipeline,
+    pipe_mm_t_r32: vk::Pipeline,
     pipe_mm_t_tile_m32: vk::Pipeline,
     pipe_mm_t_tile: vk::Pipeline,
+    pipe_mm_dx_r32: vk::Pipeline,
     pipe_mm_dx_tile_m32: vk::Pipeline,
     pipe_mm_dx_tile: vk::Pipeline,
     pipe_head_softcap: vk::Pipeline,
@@ -1310,7 +1344,8 @@ impl GlimmerVulkan {
         let mut mod_mm_dx_skinny = vk::ShaderModule::null();
         let mut mod_mm_dx_reduce = vk::ShaderModule::null();
         let mut mod_mm_t_tile = vk::ShaderModule::null();
-        let mut mod_mm_t_m32 = vk::ShaderModule::null();
+        let mut mod_mm_t_r32 = vk::ShaderModule::null();
+        let mut mod_mm_dx_r32 = vk::ShaderModule::null();
         let mut mod_mm_dx_tile = vk::ShaderModule::null();
         let mut mod_head_softcap = vk::ShaderModule::null();
         let mut mod_head_stats = vk::ShaderModule::null();
@@ -1321,8 +1356,10 @@ impl GlimmerVulkan {
         let mut pipe_mm_dx_skinny_t8 = vk::Pipeline::null();
         let mut pipe_mm_dx_skinny_t16 = vk::Pipeline::null();
         let mut pipe_mm_dx_reduce = vk::Pipeline::null();
+        let mut pipe_mm_t_r32 = vk::Pipeline::null();
         let mut pipe_mm_t_tile_m32 = vk::Pipeline::null();
         let mut pipe_mm_t_tile = vk::Pipeline::null();
+        let mut pipe_mm_dx_r32 = vk::Pipeline::null();
         let mut pipe_mm_dx_tile_m32 = vk::Pipeline::null();
         let mut pipe_mm_dx_tile = vk::Pipeline::null();
         let mut pipe_head_softcap = vk::Pipeline::null();
@@ -1338,7 +1375,8 @@ impl GlimmerVulkan {
             mod_mm_dx_skinny = create_shader_module(d, spv::GLIMMER_BF16_MM_DX_SKINNY, "mm_dx_skinny")?;
             mod_mm_dx_reduce = create_shader_module(d, spv::GLIMMER_BF16_MM_DX_REDUCE, "mm_dx_reduce")?;
             mod_mm_t_tile = create_shader_module(d, spv::GLIMMER_BF16_MM_T_TILE, "mm_t_tile")?;
-            mod_mm_t_m32 = create_shader_module(d, spv::GLIMMER_BF16_MM_T_M32, "mm_t_m32")?;
+            mod_mm_t_r32 = create_shader_module(d, spv::GLIMMER_BF16_MM_T_R32, "mm_t_r32")?;
+            mod_mm_dx_r32 = create_shader_module(d, spv::GLIMMER_BF16_MM_DX_R32, "mm_dx_r32")?;
             mod_mm_dx_tile = create_shader_module(d, spv::GLIMMER_BF16_MM_DX_TILE, "mm_dx_tile")?;
             mod_head_softcap = create_shader_module(d, spv::GLIMMER_HEAD_SOFTCAP_ARGMAX, "head_softcap")?;
             mod_head_stats = create_shader_module(d, spv::GLIMMER_HEAD_LOSS_STATS, "head_stats")?;
@@ -1350,8 +1388,10 @@ impl GlimmerVulkan {
             pipe_mm_dx_skinny_t8 = create_compute_pipeline(d, pipe_layout, mod_mm_dx_skinny, Some(8), "mm_dx_skinny_t8")?;
             pipe_mm_dx_skinny_t16 = create_compute_pipeline(d, pipe_layout, mod_mm_dx_skinny, Some(16), "mm_dx_skinny_t16")?;
             pipe_mm_dx_reduce = create_compute_pipeline(d, pipe_layout_reduce, mod_mm_dx_reduce, None, "mm_dx_reduce")?;
-            pipe_mm_t_tile_m32 = create_compute_pipeline(d, pipe_layout, mod_mm_t_m32, None, "mm_t_m32")?;
+            pipe_mm_t_r32 = create_compute_pipeline(d, pipe_layout, mod_mm_t_r32, None, "mm_t_r32")?;
+            pipe_mm_t_tile_m32 = create_compute_pipeline(d, pipe_layout, mod_mm_t_tile, Some(32), "mm_t_tile_m32")?;
             pipe_mm_t_tile = create_compute_pipeline(d, pipe_layout, mod_mm_t_tile, Some(64), "mm_t_tile_m64")?;
+            pipe_mm_dx_r32 = create_compute_pipeline(d, pipe_layout, mod_mm_dx_r32, None, "mm_dx_r32")?;
             pipe_mm_dx_tile_m32 = create_compute_pipeline(d, pipe_layout, mod_mm_dx_tile, Some(32), "mm_dx_tile_m32")?;
             pipe_mm_dx_tile = create_compute_pipeline(d, pipe_layout, mod_mm_dx_tile, Some(64), "mm_dx_tile_m64")?;
             pipe_head_softcap = create_compute_pipeline(d, pipe_layout_head_softcap, mod_head_softcap, None, "head_softcap")?;
@@ -1415,15 +1455,15 @@ impl GlimmerVulkan {
             for p in [
                 pipe_mm_t_skinny_t8, pipe_mm_t_skinny_t16,
                 pipe_mm_dx_skinny_t8, pipe_mm_dx_skinny_t16,
-                pipe_mm_dx_reduce, pipe_mm_t_tile_m32, pipe_mm_t_tile,
-                pipe_mm_dx_tile_m32, pipe_mm_dx_tile,
+                pipe_mm_dx_reduce, pipe_mm_t_r32, pipe_mm_t_tile_m32, pipe_mm_t_tile,
+                pipe_mm_dx_r32, pipe_mm_dx_tile_m32, pipe_mm_dx_tile,
                 pipe_head_softcap, pipe_head_stats, pipe_head_grad, pipe_head_topk,
             ] {
                 if p != vk::Pipeline::null() { d.destroy_pipeline(p, None); }
             }
             for m in [
                 mod_mm_t_skinny, mod_mm_dx_skinny, mod_mm_dx_reduce,
-                mod_mm_t_tile, mod_mm_t_m32, mod_mm_dx_tile,
+                mod_mm_t_tile, mod_mm_t_r32, mod_mm_dx_r32, mod_mm_dx_tile,
                 mod_head_softcap, mod_head_stats, mod_head_grad, mod_head_topk,
             ] {
                 if m != vk::ShaderModule::null() { d.destroy_shader_module(m, None); }
@@ -1516,7 +1556,8 @@ impl GlimmerVulkan {
             mod_mm_dx_skinny,
             mod_mm_dx_reduce,
             mod_mm_t_tile,
-            mod_mm_t_m32,
+            mod_mm_t_r32,
+            mod_mm_dx_r32,
             mod_mm_dx_tile,
             mod_head_softcap,
             mod_head_stats,
@@ -1527,8 +1568,10 @@ impl GlimmerVulkan {
             pipe_mm_dx_skinny_t8,
             pipe_mm_dx_skinny_t16,
             pipe_mm_dx_reduce,
+            pipe_mm_t_r32,
             pipe_mm_t_tile_m32,
             pipe_mm_t_tile,
+            pipe_mm_dx_r32,
             pipe_mm_dx_tile_m32,
             pipe_mm_dx_tile,
             pipe_head_softcap,
@@ -2376,7 +2419,7 @@ impl GlimmerVulkan {
         Ok(st.scratch_partials.as_ref().unwrap().buf)
     }
 
-    fn choose_dx_split_k(&self, t: usize, out_dim: usize, in_dim: usize) -> u32 {
+    fn choose_dx_split_k(&self, t: usize, out_dim: usize, in_dim: usize, w_elem_offset: u32) -> u32 {
         let max_z = self.gpu.limits().max_compute_work_group_count[2].max(1);
         let base_wgs = (in_dim as u32).div_ceil(64);
         if t <= 16 {
@@ -2389,12 +2432,18 @@ impl GlimmerVulkan {
                 .min(max_z)
                 .max(1)
         } else if t <= 64 {
-            // Tiled dx (BM=32/64, BN=64): split K on narrow in_dim shapes (e.g. 6656 -> 104 WGs)
-            // so all compute units stay saturated without starving memory channels.
+            // `mm_dx_r32` uses BM=16 when aligned (`17..=32`); fallback `dx_tile` uses BM=32/64.
             if out_dim < 1024 || base_wgs >= 512 {
                 return 1;
             }
-            let gy = (t as u32).div_ceil(if t <= 32 { 32 } else { 64 });
+            let bm = if use_mm_dx_r32(t, in_dim, w_elem_offset) {
+                16
+            } else if t <= 32 {
+                32
+            } else {
+                64
+            };
+            let gy = (t as u32).div_ceil(bm);
             let active_wgs = base_wgs.saturating_mul(gy);
             if active_wgs >= 512 {
                 return 1;
@@ -2427,7 +2476,13 @@ impl GlimmerVulkan {
         st.last_bound_reduce = Some(bound);
     }
 
-    fn select_mm_t_pipe(&self, t: usize, out_dim: usize) -> Result<(vk::Pipeline, u32, u32)> {
+    fn select_mm_t_pipe_for(
+        &self,
+        t: usize,
+        out_dim: usize,
+        in_dim: usize,
+        w_elem_offset: u32,
+    ) -> Result<(vk::Pipeline, u32, u32)> {
         let max_wg = self.gpu.limits().max_compute_work_group_count;
         if t <= 8 {
             let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(4), max_wg[0], max_wg[1])?;
@@ -2436,7 +2491,12 @@ impl GlimmerVulkan {
             let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(4), max_wg[0], max_wg[1])?;
             Ok((self.pipe_mm_t_skinny_t16, gx, gy))
         } else if t <= 32 {
-            Ok((self.pipe_mm_t_tile_m32, (out_dim as u32).div_ceil(32), 1))
+            if use_mm_t_r32(t, in_dim, w_elem_offset) {
+                let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(8), max_wg[0], max_wg[1])?;
+                Ok((self.pipe_mm_t_r32, gx, gy))
+            } else {
+                Ok((self.pipe_mm_t_tile_m32, (out_dim as u32).div_ceil(64), 1))
+            }
         } else {
             Ok((
                 self.pipe_mm_t_tile,
@@ -2446,7 +2506,12 @@ impl GlimmerVulkan {
         }
     }
 
-    fn select_mm_dx_pipe(&self, t: usize, in_dim: usize) -> Result<(vk::Pipeline, u32, u32)> {
+    fn select_mm_dx_pipe_for(
+        &self,
+        t: usize,
+        in_dim: usize,
+        w_elem_offset: u32,
+    ) -> Result<(vk::Pipeline, u32, u32)> {
         let max_wg = self.gpu.limits().max_compute_work_group_count;
         if t <= 8 {
             let (gx, gy) = split_1d_grid((in_dim as u32).div_ceil(64), max_wg[0], max_wg[1])?;
@@ -2455,7 +2520,15 @@ impl GlimmerVulkan {
             let (gx, gy) = split_1d_grid((in_dim as u32).div_ceil(64), max_wg[0], max_wg[1])?;
             Ok((self.pipe_mm_dx_skinny_t16, gx, gy))
         } else if t <= 32 {
-            Ok((self.pipe_mm_dx_tile_m32, (in_dim as u32).div_ceil(64), 1))
+            if use_mm_dx_r32(t, in_dim, w_elem_offset) {
+                Ok((
+                    self.pipe_mm_dx_r32,
+                    (in_dim as u32).div_ceil(64),
+                    (t as u32).div_ceil(16),
+                ))
+            } else {
+                Ok((self.pipe_mm_dx_tile_m32, (in_dim as u32).div_ceil(64), 1))
+            }
         } else {
             Ok((
                 self.pipe_mm_dx_tile,
@@ -2650,7 +2723,7 @@ impl GlimmerVulkan {
         st.counters.cvt_ms += t_cvt.elapsed().as_secs_f64() * 1e3;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        let (pipe, gx, gy) = self.select_mm_t_pipe(t, out_dim)?;
+        let (pipe, gx, gy) = self.select_mm_t_pipe_for(t, out_dim, in_dim, w_elem_offset)?;
         let params = MatmulParams {
             t: t as u32,
             out_dim: out_dim as u32,
@@ -2747,7 +2820,7 @@ impl GlimmerVulkan {
             } else {
                 Self::ensure_scratch_slot(&self.gpu, &mut st.scratch_multi_out[ji - 1], bytes_y)?.buf
             };
-            let (pipe, gx, gy) = self.select_mm_t_pipe(t, out_dim)?;
+            let (pipe, gx, gy) = self.select_mm_t_pipe_for(t, out_dim, in_dim, w_off)?;
             resolved.push((bw, w_off, out_dim, by, pipe, gx, gy));
         }
 
@@ -2878,8 +2951,8 @@ impl GlimmerVulkan {
         st.counters.cvt_ms += t_cvt.elapsed().as_secs_f64() * 1e3;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        let split_k = self.choose_dx_split_k(t, out_dim, in_dim);
-        let (pipe, gx, gy) = self.select_mm_dx_pipe(t, in_dim)?;
+        let split_k = self.choose_dx_split_k(t, out_dim, in_dim, w_elem_offset);
+        let (pipe, gx, gy) = self.select_mm_dx_pipe_for(t, in_dim, w_elem_offset)?;
         let params = MatmulParams {
             t: t as u32,
             out_dim: out_dim as u32,
@@ -3007,11 +3080,11 @@ impl GlimmerVulkan {
             } else {
                 Self::ensure_scratch_slot(&self.gpu, &mut st.scratch_multi_in[ji - 1], bytes_dy)?.buf
             };
-            let split_k = self.choose_dx_split_k(t, out_dim, in_dim);
+            let split_k = self.choose_dx_split_k(t, out_dim, in_dim, w_off);
             if split_k > 1 {
                 max_p_bytes = max_p_bytes.max((split_k as usize) * bytes_dx);
             }
-            let (pipe, gx, gy) = self.select_mm_dx_pipe(t, in_dim)?;
+            let (pipe, gx, gy) = self.select_mm_dx_pipe_for(t, in_dim, w_off)?;
             resolved.push((bdy, bw, w_off, out_dim, pipe, gx, gy, split_k));
         }
         let p_buf = if max_p_bytes > 0 {
@@ -3232,7 +3305,7 @@ impl GlimmerVulkan {
         st.counters.cvt_ms += t_cvt.elapsed().as_secs_f64() * 1e3;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        let (pipe_mm, gx_mm, gy_mm) = self.select_mm_t_pipe(t, vocab)?;
+        let (pipe_mm, gx_mm, gy_mm) = self.select_mm_t_pipe_for(t, vocab, in_dim, w_elem_offset)?;
         let mm_params = MatmulParams {
             t: t as u32,
             out_dim: vocab as u32,
@@ -3697,8 +3770,8 @@ impl GlimmerVulkan {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
         // Pass 2: fused loss grad + softcap backward -> lm_head.matmul_add_dx -> read back d_act_h.
-        let split_k = self.choose_dx_split_k(sum_n_act, vocab, in_dim);
-        let (pipe_dx, gx_dx, gy_dx) = match self.select_mm_dx_pipe(sum_n_act, in_dim) {
+        let split_k = self.choose_dx_split_k(sum_n_act, vocab, in_dim, w_elem_offset);
+        let (pipe_dx, gx_dx, gy_dx) = match self.select_mm_dx_pipe_for(sum_n_act, in_dim, w_elem_offset) {
             Ok(v) => v,
             Err(e) => {
                 self.release_if_transient(&mut st, transient, key);
@@ -4474,7 +4547,12 @@ impl GlimmerVulkan {
             &params as *const F32MmParams as *const u8,
             std::mem::size_of::<F32MmParams>(),
         );
-        d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.f32_mm.pipe);
+        let (pipe, gx, gy) = if use_f32_mm_skinny(&params) {
+            (self.extra.pipe_f32_mm_skinny, params.n, params.m.div_ceil(4))
+        } else {
+            (self.extra.f32_mm.pipe, params.n.div_ceil(32), params.m.div_ceil(32))
+        };
+        d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe);
         d.cmd_bind_descriptor_sets(
             self.cmd_buf,
             vk::PipelineBindPoint::COMPUTE,
@@ -4490,7 +4568,7 @@ impl GlimmerVulkan {
             0,
             pb,
         );
-        d.cmd_dispatch(self.cmd_buf, params.n.div_ceil(32), params.m.div_ceil(32), 1);
+        d.cmd_dispatch(self.cmd_buf, gx, gy, 1);
     }
 
     /// Run online-softmax GQA attention forward across `items` in one GPU submit, returning
@@ -4872,7 +4950,7 @@ impl GlimmerVulkan {
             } else {
                 Self::ensure_scratch_slot(&self.gpu, &mut st.scratch_multi_out[ji - 1], bytes_y)?.buf
             };
-            let (pipe, gx, gy) = self.select_mm_t_pipe(t, out_dim)?;
+            let (pipe, gx, gy) = self.select_mm_t_pipe_for(t, out_dim, in_dim, w_off)?;
             let l_info = if let Some(ls) = &loras[ji] {
                 let aw = st.train.params[&(ls.a.as_ptr() as usize, ls.a.len())].w.buf;
                 let bw_p = st.train.params[&(ls.b.as_ptr() as usize, ls.b.len())].w.buf;
@@ -5066,11 +5144,11 @@ impl GlimmerVulkan {
             } else {
                 Self::ensure_scratch_slot(&self.gpu, &mut st.scratch_multi_in[ji - 1], bytes_dy)?.buf
             };
-            let split_k = self.choose_dx_split_k(t, out_dim, in_dim);
+            let split_k = self.choose_dx_split_k(t, out_dim, in_dim, w_off);
             if split_k > 1 {
                 max_p_bytes = max_p_bytes.max((split_k as usize) * bytes_dx);
             }
-            let (pipe, gx, gy) = self.select_mm_dx_pipe(t, in_dim)?;
+            let (pipe, gx, gy) = self.select_mm_dx_pipe_for(t, in_dim, w_off)?;
             let l_info = if let Some(ls) = &loras[ji] {
                 let pa = &st.train.params[&(ls.a.as_ptr() as usize, ls.a.len())];
                 let pb = &st.train.params[&(ls.b.as_ptr() as usize, ls.b.len())];
@@ -5557,8 +5635,10 @@ impl Drop for GlimmerVulkan {
                 self.pipe_mm_dx_skinny_t8,
                 self.pipe_mm_dx_skinny_t16,
                 self.pipe_mm_dx_reduce,
+                self.pipe_mm_t_r32,
                 self.pipe_mm_t_tile_m32,
                 self.pipe_mm_t_tile,
+                self.pipe_mm_dx_r32,
                 self.pipe_mm_dx_tile_m32,
                 self.pipe_mm_dx_tile,
                 self.pipe_head_softcap,
@@ -5573,7 +5653,8 @@ impl Drop for GlimmerVulkan {
                 self.mod_mm_dx_skinny,
                 self.mod_mm_dx_reduce,
                 self.mod_mm_t_tile,
-                self.mod_mm_t_m32,
+                self.mod_mm_t_r32,
+                self.mod_mm_dx_r32,
                 self.mod_mm_dx_tile,
                 self.mod_head_softcap,
                 self.mod_head_stats,
@@ -5743,7 +5824,7 @@ mod tests {
             (8, 1024, 128, 1usize),
             (16, 1537, 258, 0usize),
         ] {
-            assert!(vk.choose_dx_split_k(t, out_dim, in_dim) > 1);
+            assert!(vk.choose_dx_split_k(t, out_dim, in_dim, 0) > 1);
             let w_f32: Vec<f32> = (0..out_dim * in_dim)
                 .map(|i| ((i % 23) as f32 - 11.0) * 0.01)
                 .collect();
@@ -5958,18 +6039,7 @@ mod tests {
                     copy_f64_to_f32(&x, st.scratch_in.as_ref().unwrap().ptr as *mut f32);
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                     let cvt1 = tc.elapsed().as_secs_f64() * 1000.0;
-                    let max_wg = vk.gpu.limits().max_compute_work_group_count;
-                    let (pipe, gx, gy) = if t <= 8 {
-                        let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(4), max_wg[0], max_wg[1]).unwrap();
-                        (vk.pipe_mm_t_skinny_t8, gx, gy)
-                    } else if t <= 16 {
-                        let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(4), max_wg[0], max_wg[1]).unwrap();
-                        (vk.pipe_mm_t_skinny_t16, gx, gy)
-                    } else if t <= 32 {
-                        (vk.pipe_mm_t_tile_m32, (out_dim as u32).div_ceil(64), 1)
-                    } else {
-                        (vk.pipe_mm_t_tile, (out_dim as u32).div_ceil(64), (t as u32).div_ceil(64))
-                    };
+                    let (pipe, gx, gy) = vk.select_mm_t_pipe_for(t, out_dim, in_dim, w_off).unwrap();
                     let params = MatmulParams { t: t as u32, out_dim: out_dim as u32, in_dim: in_dim as u32, w_elem_offset: w_off, split_k: 1 };
                     let tg = std::time::Instant::now();
                     vk.dispatch_and_wait(&mut st, pipe, bx, bw, by, &params, gx, gy, 1, None).unwrap();
@@ -6003,19 +6073,8 @@ mod tests {
                     copy_f64_to_f32(&dx, st.scratch_out.as_ref().unwrap().ptr as *mut f32);
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                     let cvt1 = tc.elapsed().as_secs_f64() * 1000.0;
-                    let max_wg = vk.gpu.limits().max_compute_work_group_count;
-                    let split_k = vk.choose_dx_split_k(t, out_dim, in_dim);
-                    let (pipe, gx, gy) = if t <= 8 {
-                        let (gx, gy) = split_1d_grid((in_dim as u32).div_ceil(64), max_wg[0], max_wg[1]).unwrap();
-                        (vk.pipe_mm_dx_skinny_t8, gx, gy)
-                    } else if t <= 16 {
-                        let (gx, gy) = split_1d_grid((in_dim as u32).div_ceil(64), max_wg[0], max_wg[1]).unwrap();
-                        (vk.pipe_mm_dx_skinny_t16, gx, gy)
-                    } else if t <= 32 {
-                        (vk.pipe_mm_dx_tile_m32, (in_dim as u32).div_ceil(64), 1)
-                    } else {
-                        (vk.pipe_mm_dx_tile, (in_dim as u32).div_ceil(64), (t as u32).div_ceil(64))
-                    };
+                    let split_k = vk.choose_dx_split_k(t, out_dim, in_dim, w_off);
+                    let (pipe, gx, gy) = vk.select_mm_dx_pipe_for(t, in_dim, w_off).unwrap();
                     let params = MatmulParams { t: t as u32, out_dim: out_dim as u32, in_dim: in_dim as u32, w_elem_offset: w_off, split_k };
                     let (out_buf, reduce_dx) = if split_k > 1 {
                         let p_buf = vk.ensure_partials(&mut st, (split_k as usize) * bytes_dx).unwrap();
@@ -6661,7 +6720,7 @@ mod tests {
         vk.register_train_param(&fusion.fc_down).unwrap();
         vk.register_train_param(&fusion.fc_up).unwrap();
 
-        // Exercise BM=32 BN=32 BK=64 mm_t_m32 (t=32) plus fused LoRA fwd/bwd.
+        // Exercise ragged fallback (in_dim=66) for mm_t_tile_m32 / mm_dx_r32 plus fused LoRA fwd/bwd.
         let t = 32usize;
         let x: Vec<f64> = (0..t * in_dim).map(|i| ((i * 13 + 7) % 23) as f64 * 0.03 - 0.3).collect();
         let jobs_t: Vec<(&[u16], usize)> = mats.iter().map(|m| (&*m.data, m.out_dim)).collect();
@@ -6748,6 +6807,163 @@ mod tests {
         let err_d = cpu_down.iter().zip(&fusion.fc_down).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
         assert!(err_a < 1e-4, "adamw lora.a err={err_a:.3e}");
         assert!(err_d < 1e-4, "adamw fc_down err={err_d:.3e}");
+        vk.train_clear();
+        vk.clear_weight_cache();
+    }
+
+    #[test]
+    fn vk_r32_and_f32_mm_skinny_match_cpu() {
+        let Some(vk) = try_open_vk() else { return };
+        use rand_chacha::rand_core::SeedableRng;
+        use crate::glimmer::body::GlimmerLoraMat;
+
+        // 1) Aligned mm_t_r32 (in_dim % 8 == 0) + mm_dx_r32 (in_dim % 2 == 0, incl. split_k > 1)
+        //    and ragged fallbacks (in_dim=66 hits mm_t_tile_m32, in_dim=67 hits mm_dx_tile_m32).
+        for (t, out_dim, in_dim, expect_t_r32, expect_dx_r32) in [
+            (17usize, 9usize, 64usize, true, true),
+            (29, 64, 128, true, true),
+            (32, 128, 64, true, true),
+            (32, 1024, 128, true, true),
+            (32, 37, 66, false, true),
+            (25, 41, 67, false, false),
+        ] {
+            let (pt, _, _) = vk.select_mm_t_pipe_for(t, out_dim, in_dim, 0).unwrap();
+            let (pd, _, _) = vk.select_mm_dx_pipe_for(t, in_dim, 0).unwrap();
+            assert_eq!(pt == vk.pipe_mm_t_r32, expect_t_r32, "t_pipe mismatch t={t} in={in_dim}");
+            assert_eq!(pd == vk.pipe_mm_dx_r32, expect_dx_r32, "dx_pipe mismatch t={t} in={in_dim}");
+            if (t, out_dim, in_dim) == (32, 1024, 128) {
+                assert!(vk.choose_dx_split_k(t, out_dim, in_dim, 0) > 1, "expected split_k > 1 for dx_r32");
+            }
+            let w = test_bf16_mat(out_dim, in_dim, (t * 31 + out_dim * 7 + in_dim) as u64);
+            let x: Vec<f64> = (0..t * in_dim).map(|i| ((i * 11 + 3) % 29) as f64 * 0.02 - 0.28).collect();
+            let dy: Vec<f64> = (0..t * out_dim).map(|i| ((i * 17 + 5) % 23) as f64 * 0.02 - 0.22).collect();
+            let cpu_y = w.matmul_t(&x, t);
+            let vk_y = vk.matmul_t(&x, &w.data, t, out_dim, in_dim).unwrap();
+            let err_y = cpu_y.iter().zip(&vk_y).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+            assert!(err_y < 1e-4, "mm_t t={t} out={out_dim} in={in_dim} err={err_y:.3e}");
+
+            let mut cpu_dx = vec![0.15f64; t * in_dim];
+            let mut vk_dx = cpu_dx.clone();
+            w.matmul_add_dx(&dy, t, &mut cpu_dx);
+            vk.matmul_add_dx(&dy, &w.data, t, out_dim, in_dim, &mut vk_dx).unwrap();
+            let err_dx = cpu_dx.iter().zip(&vk_dx).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+            assert!(err_dx < 1e-4, "mm_dx t={t} out={out_dim} in={in_dim} err={err_dx:.3e}");
+            vk.clear_weight_cache();
+        }
+
+        // Also confirm unaligned slab offset (w_elem_offset = 2 or 1) routes safely to fallback.
+        let (pt_off2, _, _) = vk.select_mm_t_pipe_for(32, 64, 64, 2).unwrap();
+        assert_eq!(pt_off2, vk.pipe_mm_t_tile_m32);
+        let (pd_off2, _, _) = vk.select_mm_dx_pipe_for(32, 64, 2).unwrap();
+        assert_eq!(pd_off2, vk.pipe_mm_dx_r32);
+        let (pd_off1, _, _) = vk.select_mm_dx_pipe_for(32, 64, 1).unwrap();
+        assert_eq!(pd_off1, vk.pipe_mm_dx_tile_m32);
+
+        // 2) Direct f32_mm_skinny parity across trans_a, trans_b, acc_out, alpha, odd k/m.
+        let prefer_host = [
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ];
+        for (m, n, k, flags, alpha) in [
+            (4usize, 1024usize, 513usize, F32_MM_TRANS_B, 1.0f32),
+            (29, 64, 1024, F32_MM_TRANS_B, 0.5),
+            (32, 64, 513, 0, 1.25),
+            (32, 64, 1024, F32_MM_TRANS_A | F32_MM_TRANS_B | F32_MM_ACC_OUT, 0.75),
+            (4, 1024, 640, F32_MM_TRANS_A | F32_MM_ACC_OUT, 0.5),
+        ] {
+            let params = F32MmParams {
+                m: m as u32, n: n as u32, k: k as u32, flags, a_off: 0, b_off: 0, c_off: 0, alpha,
+            };
+            assert!(use_f32_mm_skinny(&params));
+            let trans_a = (flags & F32_MM_TRANS_A) != 0;
+            let trans_b = (flags & F32_MM_TRANS_B) != 0;
+            let acc_out = (flags & F32_MM_ACC_OUT) != 0;
+            let a: Vec<f32> = (0..m * k).map(|i| ((i * 13 + 1) % 31) as f32 * 0.01 - 0.15).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| ((i * 7 + 5) % 29) as f32 * 0.01 - 0.14).collect();
+            let mut cpu_c: Vec<f32> = (0..m * n).map(|i| ((i * 3 + 2) % 17) as f32 * 0.05 - 0.4).collect();
+            let vk_init_c = cpu_c.clone();
+            for row in 0..m {
+                for col in 0..n {
+                    let mut sum = 0.0f64;
+                    for kk in 0..k {
+                        let av = if trans_a { a[kk * m + row] } else { a[row * k + kk] };
+                        let bv = if trans_b { b[col * k + kk] } else { b[kk * n + col] };
+                        sum += (av as f64) * (bv as f64);
+                    }
+                    let idx = row * n + col;
+                    let val = (sum * alpha as f64) as f32;
+                    cpu_c[idx] = if acc_out { cpu_c[idx] + val } else { val };
+                }
+            }
+            let buf_a = alloc_mapped_buf_on(&vk.gpu, a.len() * 4, &prefer_host).unwrap();
+            let buf_b = alloc_mapped_buf_on(&vk.gpu, b.len() * 4, &prefer_host).unwrap();
+            let buf_c = alloc_mapped_buf_on(&vk.gpu, vk_init_c.len() * 4, &prefer_host).unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(a.as_ptr(), buf_a.ptr as *mut f32, a.len());
+                std::ptr::copy_nonoverlapping(b.as_ptr(), buf_b.ptr as *mut f32, b.len());
+                std::ptr::copy_nonoverlapping(vk_init_c.as_ptr(), buf_c.ptr as *mut f32, vk_init_c.len());
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let dev = &vk.gpu.device;
+            unsafe {
+                dev.reset_command_buffer(vk.cmd_buf, vk::CommandBufferResetFlags::empty()).unwrap();
+                dev.begin_command_buffer(
+                    vk.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                ).unwrap();
+                vk.record_f32_mm(0, buf_a.buf, buf_b.buf, buf_c.buf, params);
+                let end_b = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
+                dev.cmd_pipeline_barrier(
+                    vk.cmd_buf, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(), &end_b, &[], &[],
+                );
+            }
+            vk.submit_and_wait_cmd().unwrap();
+            let vk_c = unsafe { std::slice::from_raw_parts(buf_c.ptr as *const f32, m * n) };
+            let max_err = cpu_c.iter().zip(vk_c).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            buf_a.destroy(dev);
+            buf_b.destroy(dev);
+            buf_c.destroy(dev);
+            assert!(max_err < 1e-4, "f32_mm_skinny m={m} n={n} k={k} flags={flags} err={max_err:.3e}");
+        }
+
+        // 3) End-to-end LoRA fwd/bwd at K=512 hitting both mm_t_r32, mm_dx_r32, and f32_mm_skinny.
+        let in_dim = 512usize;
+        let out_dim = 640usize;
+        let t = 32usize;
+        let mat = test_bf16_mat(out_dim, in_dim, 777);
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(123);
+        let mut lora = GlimmerLoraMat::new(in_dim, out_dim, 64, 64.0, &mut rng);
+        for (i, v) in lora.b.iter_mut().enumerate() {
+            *v = ((i % 13) as f32 - 6.0) * 0.01;
+        }
+        vk.register_train_param(&lora.a).unwrap();
+        vk.register_train_param(&lora.b).unwrap();
+        let x: Vec<f64> = (0..t * in_dim).map(|i| ((i * 5 + 1) % 23) as f64 * 0.02 - 0.22).collect();
+        let dy: Vec<f64> = (0..t * out_dim).map(|i| ((i * 7 + 3) % 19) as f64 * 0.02 - 0.18).collect();
+        let jobs_t = [(&*mat.data, out_dim)];
+        let ls = [Some(VkLoraSite { a: &lora.a, b: &lora.b, rank: lora.rank, scale: lora.scale as f32 })];
+        let vk_y = &vk.proj_and_lora_fwd_multi(&x, &jobs_t, &ls, t, in_dim).unwrap()[0];
+        let mut cpu_y = mat.matmul_t(&x, t);
+        lora.add_forward(&x, t, &mut cpu_y);
+        let err_y = cpu_y.iter().zip(vk_y).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(err_y < 1e-4, "aligned lora fwd err={err_y:.3e}");
+
+        let jobs_b = [(dy.as_slice(), &*mat.data, out_dim)];
+        let mut vk_dx = vec![0.0f64; t * in_dim];
+        vk.proj_and_lora_bwd_multi(&x, &jobs_b, &ls, t, in_dim, &mut vk_dx, false).unwrap();
+        let mut cpu_dx = vec![0.0f64; t * in_dim];
+        let mut lg = lora.zero_grad();
+        mat.matmul_add_dx(&dy, t, &mut cpu_dx);
+        lora.backward(&x, &dy, t, &mut cpu_dx, &mut lg);
+        let err_dx = cpu_dx.iter().zip(&vk_dx).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(err_dx < 1e-4, "aligned lora bwd err_dx={err_dx:.3e}");
+
         vk.train_clear();
         vk.clear_weight_cache();
     }
