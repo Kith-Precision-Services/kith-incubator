@@ -66,11 +66,24 @@ pub mod spv {
     pub const GLIMMER_BF16_MM_DX_SKINNY: &[u8] = spv!("glimmer_bf16_mm_dx_skinny");
     pub const GLIMMER_BF16_MM_DX_REDUCE: &[u8] = spv!("glimmer_bf16_mm_dx_reduce");
     pub const GLIMMER_BF16_MM_T_TILE: &[u8] = spv!("glimmer_bf16_mm_t_tile");
+    pub const GLIMMER_BF16_MM_T_M32: &[u8] = spv!("glimmer_bf16_mm_t_m32");
     pub const GLIMMER_BF16_MM_DX_TILE: &[u8] = spv!("glimmer_bf16_mm_dx_tile");
     pub const GLIMMER_HEAD_SOFTCAP_ARGMAX: &[u8] = spv!("glimmer_head_softcap_argmax");
+    pub const GLIMMER_HEAD_SOFTCAP_PARTIAL: &[u8] = spv!("glimmer_head_softcap_partial");
+    pub const GLIMMER_HEAD_SOFTCAP_REDUCE: &[u8] = spv!("glimmer_head_softcap_reduce");
     pub const GLIMMER_HEAD_LOSS_STATS: &[u8] = spv!("glimmer_head_loss_stats");
+    pub const GLIMMER_HEAD_STATS_PARTIAL: &[u8] = spv!("glimmer_head_stats_partial");
+    pub const GLIMMER_HEAD_STATS_REDUCE: &[u8] = spv!("glimmer_head_stats_reduce");
     pub const GLIMMER_HEAD_LOSS_GRAD: &[u8] = spv!("glimmer_head_loss_grad");
+    pub const GLIMMER_HEAD_GRAD_DENSE: &[u8] = spv!("glimmer_head_grad_dense");
+    pub const GLIMMER_HEAD_GRAD_SPARSE: &[u8] = spv!("glimmer_head_grad_sparse");
     pub const GLIMMER_HEAD_TOPK: &[u8] = spv!("glimmer_head_topk");
+    pub const GLIMMER_ATTN_FWD: &[u8] = spv!("glimmer_attn_fwd");
+    pub const GLIMMER_ATTN_BWD_DQ: &[u8] = spv!("glimmer_attn_bwd_dq");
+    pub const GLIMMER_ATTN_BWD_DKV: &[u8] = spv!("glimmer_attn_bwd_dkv");
+    pub const GLIMMER_F32_MM: &[u8] = spv!("glimmer_f32_mm");
+    pub const GLIMMER_ADAMW: &[u8] = spv!("glimmer_adamw");
+    pub const GLIMMER_SUM_SQ: &[u8] = spv!("glimmer_sum_sq");
 }
 
 /// The one device (P4's `Gpu`), opened once, with M2's buffers, pipelines and recorder on it.

@@ -87,9 +87,14 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
         "grouped", "grouped_mm", "grouped_dw", "head", "expert_fold", "cvt16",
         "attn_tile", "attn_tile_bwd", "matmul_bf16u16_f32",
         "glimmer_bf16_mm_t_skinny", "glimmer_bf16_mm_dx_skinny", "glimmer_bf16_mm_dx_reduce",
-        "glimmer_bf16_mm_t_tile", "glimmer_bf16_mm_dx_tile",
+        "glimmer_bf16_mm_t_tile", "glimmer_bf16_mm_t_m32", "glimmer_bf16_mm_dx_tile",
         "glimmer_head_softcap_argmax", "glimmer_head_loss_stats", "glimmer_head_loss_grad",
+        "glimmer_head_softcap_partial", "glimmer_head_softcap_reduce",
+        "glimmer_head_stats_partial", "glimmer_head_stats_reduce",
+        "glimmer_head_grad_dense", "glimmer_head_grad_sparse",
         "glimmer_head_topk",
+        "glimmer_attn_fwd", "glimmer_attn_bwd_dq", "glimmer_attn_bwd_dkv",
+        "glimmer_f32_mm", "glimmer_adamw", "glimmer_sum_sq",
     ];
 
     let mut jobs: Vec<(String, String, bool)> = Vec::new();

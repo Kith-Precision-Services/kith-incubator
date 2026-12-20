@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+// Multi-WG online-softmax partial `(max_v, sum_e)` monoid per active row.
+// Grid: `(split_v, sum_n_act, 1)`. Merged cleanly by `glimmer_head_stats_reduce.comp`.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf { float logits[]; };
+layout(std430, binding = 1) readonly buffer RowMetaBuf { uint row_meta[]; };
+layout(std430, binding = 2) writeonly buffer PartMaxBuf { float part_max[]; };
+layout(std430, binding = 3) writeonly buffer PartSumBuf { float part_sum[]; };
+
+layout(push_constant) uniform Params {
+    uint sum_n_act;
+    uint vocab;
+    uint split_v;
+} p;
+
+shared float s_m[256];
+shared float s_l[256];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint ai = gl_WorkGroupID.y;
+    if (ai >= p.sum_n_act || s >= p.split_v) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint abs_row = row_meta[ai * 4u + 0u];
+    uint base = abs_row * p.vocab;
+    uint step = p.split_v * 256u;
+
+    float m = -3.402823466e+38;
+    float l = 0.0;
+    bool has_any = false;
+    for (uint c = s * 256u + tid; c < p.vocab; c += step) {
+        float val = logits[base + c];
+        if (!has_any) {
+            m = val;
+            l = 1.0;
+            has_any = true;
+        } else if (val > m) {
+            l = l * exp(m - val) + 1.0;
+            m = val;
+        } else {
+            l += exp(val - m);
+        }
+    }
+    s_m[tid] = m;
+    s_l[tid] = l;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float l0 = s_l[tid];
+            float l1 = s_l[tid + stride];
+            if (l1 > 0.0) {
+                if (l0 == 0.0) {
+                    s_m[tid] = s_m[tid + stride];
+                    s_l[tid] = l1;
+                } else {
+                    float m0 = s_m[tid];
+                    float m1 = s_m[tid + stride];
+                    float mn = max(m0, m1);
+                    s_m[tid] = mn;
+                    s_l[tid] = l0 * exp(m0 - mn) + l1 * exp(m1 - mn);
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        uint slot = ai * p.split_v + s;
+        part_max[slot] = s_m[0];
+        part_sum[slot] = s_l[0];
+    }
+}

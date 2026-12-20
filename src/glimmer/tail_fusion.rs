@@ -179,6 +179,166 @@ impl GlimmerTailFusion {
         }
     }
 
+    /// Forward pass over a batch of prompts using GPU-resident `fc_down`/`fc_up` in `GlimmerVulkan`.
+    pub fn forward_batch_vk(
+        &self,
+        block_embeds_list: &[Vec<f64>],
+        tap_vecs: &[Vec<f64>],
+        block_len: usize,
+        vk: &crate::glimmer::vk_mm::GlimmerVulkan,
+    ) -> Result<(Vec<Vec<f64>>, TailFusionCache)> {
+        let n_items = block_embeds_list.len();
+        if tap_vecs.len() != n_items {
+            bail!("tail_fusion item mismatch: embeds={n_items} taps={}", tap_vecs.len());
+        }
+        if block_len > self.block_size {
+            bail!("block_len ({block_len}) exceeds fusion.block_size ({})", self.block_size);
+        }
+        let d = self.hidden_size;
+        let k = self.num_taps;
+        let in_d = k * d;
+        let r = self.fusion_dim;
+
+        let mut normed_all = vec![0.0f64; n_items * in_d];
+        for gi in 0..n_items {
+            let emb = &block_embeds_list[gi];
+            let raw_taps = &tap_vecs[gi];
+            if emb.len() != block_len * d {
+                bail!("item {gi}: block_embeds len {} != [{block_len}, {d}]", emb.len());
+            }
+            if raw_taps.len() != in_d {
+                bail!("item {gi}: tap_vec len {} != {in_d}", raw_taps.len());
+            }
+            let dst = &mut normed_all[gi * in_d..(gi + 1) * in_d];
+            for ti in 0..k {
+                let s = ti * d;
+                rms_norm_weighted_fwd(
+                    &raw_taps[s..s + d],
+                    &self.tap_norm_w[s..s + d],
+                    self.eps,
+                    &mut dst[s..s + d],
+                );
+            }
+        }
+        let (h_pre_all, h_act_all, ctx_raw_all) =
+            vk.tail_fusion_fc_fwd(&self.fc_down, &self.fc_up, &normed_all, n_items, in_d, r, d)?;
+
+        let mut out_embeds = Vec::with_capacity(n_items);
+        let mut items = Vec::with_capacity(n_items);
+        let mut offsets = Vec::with_capacity(n_items + 1);
+        offsets.push(0usize);
+        for gi in 0..n_items {
+            let emb = &block_embeds_list[gi];
+            let ctx_raw = ctx_raw_all[gi * d..(gi + 1) * d].to_vec();
+            let mut fused_ctx = vec![0.0f64; d];
+            rms_norm_weighted_fwd(&ctx_raw, &self.out_norm_w, self.eps, &mut fused_ctx);
+
+            let mut fused = vec![0.0f64; block_len * d];
+            for j in 0..block_len {
+                let base = j * d;
+                for di in 0..d {
+                    fused[base + di] = emb[base + di]
+                        + self.pos_emb[base + di] as f64
+                        + (self.slot_gate[base + di] as f64) * fused_ctx[di];
+                }
+            }
+            out_embeds.push(fused);
+            offsets.push(offsets.last().unwrap() + block_len);
+            items.push(FusionItemCache {
+                block_len,
+                raw_taps: tap_vecs[gi].clone(),
+                normed_taps: normed_all[gi * in_d..(gi + 1) * in_d].to_vec(),
+                h_pre: h_pre_all[gi * r..(gi + 1) * r].to_vec(),
+                h_act: h_act_all[gi * r..(gi + 1) * r].to_vec(),
+                ctx_raw,
+                fused_ctx,
+            });
+        }
+        Ok((out_embeds, TailFusionCache { offsets, items }))
+    }
+
+    /// Backward pass using GPU-resident `fc_down`/`fc_up` (accumulates their grads in VRAM and
+    /// writes only the small norm/pos/gate grads on CPU).
+    pub fn backward_vk(
+        &self,
+        cache: &TailFusionCache,
+        d_x0: &[f64],
+        grads: &mut TailFusionGrads,
+        vk: &crate::glimmer::vk_mm::GlimmerVulkan,
+    ) -> Result<()> {
+        let n_items = cache.items.len();
+        if n_items == 0 {
+            return Ok(());
+        }
+        let d = self.hidden_size;
+        let k = self.num_taps;
+        let in_d = k * d;
+        let r = self.fusion_dim;
+
+        let mut d_ctx_raw_all = vec![0.0f64; n_items * d];
+        for (gi, it) in cache.items.iter().enumerate() {
+            let off = cache.offsets[gi];
+            let b_len = it.block_len;
+            let mut d_fused_ctx = vec![0.0f64; d];
+            for j in 0..b_len {
+                let x_base = (off + j) * d;
+                let p_base = j * d;
+                for di in 0..d {
+                    let g = d_x0[x_base + di];
+                    grads.pos_emb[p_base + di] += g;
+                    grads.slot_gate[p_base + di] += g * it.fused_ctx[di];
+                    d_fused_ctx[di] += g * self.slot_gate[p_base + di] as f64;
+                }
+            }
+            rms_norm_weighted_bwd(
+                &it.ctx_raw,
+                &self.out_norm_w,
+                self.eps,
+                &d_fused_ctx,
+                &mut d_ctx_raw_all[gi * d..(gi + 1) * d],
+                &mut grads.out_norm_w,
+            );
+        }
+
+        let mut normed_all = Vec::with_capacity(n_items * in_d);
+        let mut h_pre_all = Vec::with_capacity(n_items * r);
+        let mut h_act_all = Vec::with_capacity(n_items * r);
+        for it in &cache.items {
+            normed_all.extend_from_slice(&it.normed_taps);
+            h_pre_all.extend_from_slice(&it.h_pre);
+            h_act_all.extend_from_slice(&it.h_act);
+        }
+        let d_normed_taps_all = vk.tail_fusion_fc_bwd(
+            &self.fc_down,
+            &self.fc_up,
+            &normed_all,
+            &h_pre_all,
+            &h_act_all,
+            &d_ctx_raw_all,
+            n_items,
+            in_d,
+            r,
+            d,
+        )?;
+        let mut d_raw_unused = vec![0.0f64; d];
+        for (gi, it) in cache.items.iter().enumerate() {
+            let dnt = &d_normed_taps_all[gi * in_d..(gi + 1) * in_d];
+            for ti in 0..k {
+                let s = ti * d;
+                d_raw_unused.fill(0.0);
+                rms_norm_weighted_bwd(
+                    &it.raw_taps[s..s + d],
+                    &self.tap_norm_w[s..s + d],
+                    self.eps,
+                    &dnt[s..s + d],
+                    &mut d_raw_unused,
+                    &mut grads.tap_norm_w[s..s + d],
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Forward pass over a batch of prompts: injects `pos_emb[j] + slot_gate[j] * fused_ctx(taps[i])`
     /// onto each prompt's `[block_len, hidden_size]` `block_embeds`.
     /// Reads `fc_down` and `fc_up` once across the entire batch instead of once per prompt.
@@ -629,6 +789,21 @@ impl TailFusionGrads {
         axpy_f64_f64(&mut self.slot_gate, &other.slot_gate, scale);
     }
 
+    pub fn small_norm_sq(&self) -> f64 {
+        let sum_sq = |s: &[f64]| -> f64 { s.iter().map(|&v| v * v).sum() };
+        sum_sq(&self.tap_norm_w)
+            + sum_sq(&self.out_norm_w)
+            + sum_sq(&self.pos_emb)
+            + sum_sq(&self.slot_gate)
+    }
+
+    pub fn clear_small(&mut self) {
+        self.tap_norm_w.fill(0.0);
+        self.out_norm_w.fill(0.0);
+        self.pos_emb.fill(0.0);
+        self.slot_gate.fill(0.0);
+    }
+
     pub fn norm_sq(&self) -> f64 {
         let par_sq = |s: &[f64]| -> f64 {
             let n = s.len();
@@ -708,6 +883,25 @@ impl TailFusionAdamW {
             m_slot_gate: vec![0.0; f.slot_gate.len()],
             v_slot_gate: vec![0.0; f.slot_gate.len()],
         }
+    }
+
+    pub fn apply_small_with_clip_scale(
+        &mut self,
+        f: &mut GlimmerTailFusion,
+        g: &TailFusionGrads,
+        cfg: &GlimmerSitConfig,
+        clip_scale: f64,
+    ) {
+        self.step += 1;
+        let t = self.step as f64;
+        let b1 = cfg.beta1;
+        let b2 = cfg.beta2;
+        let bc1 = 1.0 - b1.powf(t);
+        let bc2 = 1.0 - b2.powf(t);
+        par_update_slice(&mut f.tap_norm_w, &g.tap_norm_w, &mut self.m_tap_norm, &mut self.v_tap_norm, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.out_norm_w, &g.out_norm_w, &mut self.m_out_norm, &mut self.v_out_norm, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.pos_emb, &g.pos_emb, &mut self.m_pos_emb, &mut self.v_pos_emb, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.slot_gate, &g.slot_gate, &mut self.m_slot_gate, &mut self.v_slot_gate, clip_scale, cfg, b1, b2, bc1, bc2);
     }
 
     pub fn apply_with_clip_scale(
