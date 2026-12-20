@@ -61,7 +61,8 @@ pub use solospec::{
     BlockMaskMode, DraftBatchItem, GlimmerDraftBody, GlimmerSoloSpecConfig,
     GlimmerSoloSpecReport, GlimmerSoloSpecSitOpts, GlimmerSolospecCacheCli,
     GlimmerSolospecCompressCli, GlimmerSolospecProbeCli, GlimmerSolospecSitCli,
-    GlimmerTeacherCache, SoloSpecActiveMode, TopKCarry, DEFAULT_MUSE_MASK_TOKEN_ID,
+    GlimmerTeacherCache, SoloSpecActiveMode, SoloSpecCarryMode, TopKCarry,
+    DEFAULT_MUSE_MASK_TOKEN_ID,
 };
 pub use tail_fusion::{
     sibling_fusion_path, GlimmerTailFusion, TailFusionAdamW, TailFusionCache, TailFusionGrads,

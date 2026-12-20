@@ -364,6 +364,57 @@ impl TopKCarry {
             entries: raw.into_iter().map(|(id, p)| (id, p / sum)).collect(),
         })
     }
+
+    /// Extract top-`top_k` normalized `(token_id, prob)` pairs directly from a logit row without
+    /// running `exp()` across the entire vocabulary.
+    pub fn from_logits_f64(logits: &[f64], top_k: usize) -> Result<Self> {
+        if logits.is_empty() || top_k == 0 {
+            bail!("invalid from_logits_f64: vocab={} top_k={top_k}", logits.len());
+        }
+        let k = top_k.min(logits.len());
+        let mut top: Vec<(u32, f64)> = Vec::with_capacity(k + 1);
+        for (tid, &lv) in logits.iter().enumerate() {
+            if !lv.is_finite() {
+                continue;
+            }
+            if top.len() < k || lv > top.last().map(|x| x.1).unwrap_or(f64::NEG_INFINITY) {
+                let ins = top
+                    .binary_search_by(|a| {
+                        lv.partial_cmp(&a.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.0.cmp(&(tid as u32)))
+                    })
+                    .unwrap_or_else(|e| e);
+                top.insert(ins, (tid as u32, lv));
+                if top.len() > k {
+                    top.pop();
+                }
+            }
+        }
+        if top.is_empty() {
+            bail!("all logits non-finite in from_logits_f64");
+        }
+        let max_l = top[0].1;
+        let mut sum_e = 0.0f64;
+        let exps: Vec<f64> = top
+            .iter()
+            .map(|&(_, lv)| {
+                let e = (lv - max_l).exp();
+                sum_e += e;
+                e
+            })
+            .collect();
+        if sum_e <= 0.0 {
+            bail!("top-k logit softmax sum to 0");
+        }
+        Ok(Self {
+            entries: top
+                .into_iter()
+                .zip(exps)
+                .map(|((id, _), e)| (id, e / sum_e))
+                .collect(),
+        })
+    }
 }
 
 /// Build `[block_size, hidden]` normalized SoloSpec draft canvas embeddings:
@@ -3067,12 +3118,40 @@ pub enum SoloSpecActiveMode {
     All,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SoloSpecCarryMode {
+    /// Leak-free on-policy draft carry: populates `prev_carry` strictly from the drafter's own
+    /// top-K distribution on the preceding tick (never from teacher `topk_ids`/`topk_probs`).
+    OnPolicy,
+    /// Legacy oracle teacher carry (opt-in for ablation/comparison only).
+    Oracle,
+}
+
+impl Default for SoloSpecCarryMode {
+    fn default() -> Self {
+        Self::OnPolicy
+    }
+}
+
+#[derive(Default)]
+struct StepProfile {
+    load_ms: f64,
+    tf_fwd_ms: f64,
+    fwd_ms: f64,
+    carry_ms: f64,
+    bwd_ms: f64,
+    tf_bwd_ms: f64,
+    adamw_ms: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct GlimmerSoloSpecSitOpts {
     pub block_size: usize,
     pub verify_nodes: usize,
     pub mask_token_id: u32,
     pub carry_top_k: usize,
+    pub carry_mode: SoloSpecCarryMode,
     pub loss_cfg: SoloSpecLossConfig,
     pub active_mode: SoloSpecActiveMode,
     pub pos_offset: usize,
@@ -3096,6 +3175,7 @@ pub struct GlimmerSoloSpecSitOpts {
     pub weight_decay: f64,
     pub val_frac: f64,
     pub save_every: usize,
+    pub profile_steps: bool,
     pub seed: u64,
 }
 
@@ -3608,11 +3688,99 @@ pub fn run_cached_solospec_sit_with_fusion(
         prev_carry: Vec<TopKCarry>,
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_carry_for_tick(
+        carry_mode: SoloSpecCarryMode,
+        carry_top_k: usize,
+        block_size: usize,
+        k_top: usize,
+        fcache: &DraftForwardCache,
+        backend: GlimmerBackend<'_>,
+        prompt_meta: &[(usize, usize, usize)], // (g, row_off, raw_acc)
+        prompts: &mut [LoadedPrompt<'_>],
+    ) -> Result<()> {
+        if carry_top_k == 0 {
+            for &(g, _, _) in prompt_meta {
+                prompts[g].prev_carry.clear();
+            }
+            return Ok(());
+        }
+        match carry_mode {
+            SoloSpecCarryMode::Oracle => {
+                for &(g, _, raw_acc) in prompt_meta {
+                    let pr = &mut prompts[g];
+                    let mut next_carry = Vec::new();
+                    let carry_end = block_size.saturating_sub(raw_acc);
+                    if carry_end > 1 {
+                        for j_next in 1..carry_end {
+                            let j_src = raw_acc + j_next;
+                            let t_idx = (pr.pos - pr.rmeta.p0) + j_src;
+                            if j_src < block_size && t_idx < pr.rmeta.n_pos {
+                                let pairs: Vec<(u32, f32)> = pr.topk_ids[t_idx * k_top..(t_idx + 1) * k_top]
+                                    .iter()
+                                    .copied()
+                                    .zip(pr.topk_probs[t_idx * k_top..(t_idx + 1) * k_top].iter().copied())
+                                    .collect();
+                                if let Ok(c) = TopKCarry::from_sparse(&pairs, carry_top_k) {
+                                    next_carry.push(c);
+                                }
+                            }
+                        }
+                    }
+                    pr.prev_carry = next_carry;
+                }
+            }
+            SoloSpecCarryMode::OnPolicy => {
+                // Strictly derive carry from the drafter's own predicted logits at the rejected
+                // suffix (never reading `tcache` teacher `topk_ids` / `topk_probs`).
+                let v = fcache.vocab_size;
+                let mut req_map: Vec<(usize, usize)> = Vec::new();
+                for &(g, row_off, raw_acc) in prompt_meta {
+                    prompts[g].prev_carry.clear();
+                    let carry_end = block_size.saturating_sub(raw_acc);
+                    if carry_end > 1 {
+                        for j_next in 1..carry_end {
+                            let j_src = raw_acc + j_next;
+                            if j_src < block_size {
+                                req_map.push((g, row_off + j_src));
+                            }
+                        }
+                    }
+                }
+                if req_map.is_empty() {
+                    return Ok(());
+                }
+                match (&fcache.vk_head, backend) {
+                    (Some(vk_head), GlimmerBackend::Vulkan(vk)) => {
+                        let abs_rows: Vec<usize> = req_map.iter().map(|&(_, r)| r).collect();
+                        let topks = vk.head_rows_topk(vk_head, &abs_rows, carry_top_k)?;
+                        for ((g, _), pairs) in req_map.into_iter().zip(topks) {
+                            if let Ok(c) = TopKCarry::from_sparse(&pairs, carry_top_k) {
+                                prompts[g].prev_carry.push(c);
+                            }
+                        }
+                    }
+                    _ => {
+                        let logits_all = fcache.capped_logits();
+                        for (g, abs_row) in req_map {
+                            let row = &logits_all[abs_row * v..(abs_row + 1) * v];
+                            if let Ok(c) = TopKCarry::from_logits_f64(row, carry_top_k) {
+                                prompts[g].prev_carry.push(c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     let run_rows_batched = |row_specs: &[(usize, usize, bool)],
                             lora_cur: &GlimmerLora,
                             fusion_cur: Option<&GlimmerTailFusion>,
                             mut acc_grads: Option<&mut GlimmerLoraGrads>,
-                            mut acc_fusion: Option<&mut TailFusionGrads>|
+                            mut acc_fusion: Option<&mut TailFusionGrads>,
+                            mut prof: Option<&mut StepProfile>|
      -> Result<(f64, f64, f64, f64, f64, usize)> {
         let mut sum_loss = 0.0f64;
         let mut sum_tv = 0.0f64;
@@ -3623,6 +3791,7 @@ pub fn run_cached_solospec_sit_with_fusion(
         let need_bwd = acc_grads.is_some();
 
         for chunk in row_specs.chunks(MAX_SOLOSPEC_BATCH_PROMPTS) {
+            let t_load = std::time::Instant::now();
             // Load rows grouped by shard so each shard mmap swaps at most once per chunk,
             // while preserving exact original chunk ordering.
             let mut load_order: Vec<usize> = (0..chunk.len()).collect();
@@ -3649,10 +3818,13 @@ pub fn run_cached_solospec_sit_with_fusion(
             }
             let mut prompts: Vec<LoadedPrompt<'_>> =
                 slots.into_iter().map(|p| p.expect("prompt loaded")).collect();
+            if let Some(ref mut p) = prof {
+                p.load_ms += t_load.elapsed().as_secs_f64() * 1e3;
+            }
 
             // Cross-prompt batched rollout: each tick `k` runs ONE forward (+ ONE backward) over
             // all still-active prompts in the chunk, preserving exact per-prompt `prev_carry`.
-            for _ in 0..opts.blocks_per_prompt {
+            for tick in 0..opts.blocks_per_prompt {
                 let active_g: Vec<usize> = (0..prompts.len())
                     .filter(|&g| prompts[g].pos < prompts[g].end_pos)
                     .collect();
@@ -3680,6 +3852,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                 let fusion_cache = if let Some(f) = fusion_cur {
                     // Causal alignment: at anchor position `pr.pos`, the verifier has only
                     // processed tokens `0..pr.pos`, so tap hidden states from `pr.pos - 1`.
+                    let t_tf = std::time::Instant::now();
                     let mut tap_vecs = Vec::with_capacity(active_g.len());
                     for &g in &active_g {
                         let pr = &prompts[g];
@@ -3691,6 +3864,9 @@ pub fn run_cached_solospec_sit_with_fusion(
                         tap_vecs.push(tv);
                     }
                     let (fused, fc) = f.forward_batch(&embeds_list, &tap_vecs, b)?;
+                    if let Some(ref mut p) = prof {
+                        p.tf_fwd_ms += t_tf.elapsed().as_secs_f64() * 1e3;
+                    }
                     embeds_list = fused;
                     Some(fc)
                 } else {
@@ -3707,6 +3883,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                     })
                     .collect();
                 let use_vk_head = matches!(backend, GlimmerBackend::Vulkan(_));
+                let t_fwd = std::time::Instant::now();
                 let fcache = forward_solospec_draft_batch_inner(
                     draft,
                     &items,
@@ -3717,6 +3894,9 @@ pub fn run_cached_solospec_sit_with_fusion(
                     need_bwd,
                     use_vk_head,
                 )?;
+                if let Some(ref mut p) = prof {
+                    p.fwd_ms += t_fwd.elapsed().as_secs_f64() * 1e3;
+                }
 
                 let mut active_lists: Vec<Vec<usize>> = Vec::with_capacity(if need_bwd { active_g.len() } else { 0 });
                 let mut sparse_per_item: Vec<Vec<Vec<(u32, f64)>>> =
@@ -3730,21 +3910,18 @@ pub fn run_cached_solospec_sit_with_fusion(
                     if workers <= 1 {
                         (0..tot).map(|r| argmax_f64(&logits_all[r * v..(r + 1) * v]) as u32).collect()
                     } else {
+                        let mut out = vec![0u32; tot];
                         let per = tot.div_ceil(workers);
-                        std::thread::scope(|sc| {
-                            let handles: Vec<_> = (0..tot)
-                                .step_by(per)
-                                .map(|r0| {
-                                    let r1 = (r0 + per).min(tot);
-                                    sc.spawn(move || {
-                                        (r0..r1)
-                                            .map(|r| argmax_f64(&logits_all[r * v..(r + 1) * v]) as u32)
-                                            .collect::<Vec<_>>()
-                                    })
-                                })
-                                .collect();
-                            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-                        })
+                        let out_ptr = out.as_mut_ptr() as usize;
+                        par_for(tot.div_ceil(per), |wi| {
+                            let r0 = wi * per;
+                            let r1 = (r0 + per).min(tot);
+                            for r in r0..r1 {
+                                let am = argmax_f64(&logits_all[r * v..(r + 1) * v]) as u32;
+                                unsafe { *(out_ptr as *mut u32).add(r) = am };
+                            }
+                        });
+                        out
                     }
                 } else {
                     Vec::new()
@@ -3754,6 +3931,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                     None => &cpu_draft_tokens,
                 };
 
+                let mut carry_meta: Vec<(usize, usize, usize)> = Vec::with_capacity(active_g.len());
                 for (bi, &g) in active_g.iter().enumerate() {
                     let pr = &mut prompts[g];
                     let row_off = fcache.offsets[bi];
@@ -3791,33 +3969,35 @@ pub fn run_cached_solospec_sit_with_fusion(
                     }
                     sum_acc += raw_acc as f64;
                     n_blk += 1;
+                    carry_meta.push((g, row_off, raw_acc));
+                }
 
-                    let mut next_carry = Vec::new();
-                    let carry_end = b.saturating_sub(raw_acc);
-                    if spec_cfg.carry_top_k > 0 && carry_end > 1 {
-                        for j_next in 1..carry_end {
-                            let j_src = raw_acc + j_next;
-                            let t_idx = (pr.pos - pr.rmeta.p0) + j_src;
-                            if j_src < b && t_idx < pr.rmeta.n_pos {
-                                let pairs: Vec<(u32, f32)> = pr.topk_ids[t_idx * k_top..(t_idx + 1) * k_top]
-                                    .iter()
-                                    .copied()
-                                    .zip(pr.topk_probs[t_idx * k_top..(t_idx + 1) * k_top].iter().copied())
-                                    .collect();
-                                if let Ok(c) = TopKCarry::from_sparse(&pairs, spec_cfg.carry_top_k) {
-                                    next_carry.push(c);
-                                }
-                            }
-                        }
+                if tick + 1 < opts.blocks_per_prompt {
+                    let t_carry = std::time::Instant::now();
+                    build_carry_for_tick(
+                        opts.carry_mode,
+                        spec_cfg.carry_top_k,
+                        b,
+                        k_top,
+                        &fcache,
+                        backend,
+                        &carry_meta,
+                        &mut prompts,
+                    )?;
+                    if let Some(ref mut p) = prof {
+                        p.carry_ms += t_carry.elapsed().as_secs_f64() * 1e3;
                     }
+                }
+                for &(g, _, raw_acc) in &carry_meta {
+                    let pr = &mut prompts[g];
                     pr.prev_acc = raw_acc;
-                    pr.prev_carry = next_carry;
                     pr.pos += raw_acc + 1;
                 }
 
                 if let Some(ref mut acc) = acc_grads {
                     let want_dx0 = fusion_cache.is_some() && acc_fusion.is_some();
                     let act_refs: Vec<&[usize]> = active_lists.iter().map(Vec::as_slice).collect();
+                    let t_bwd = std::time::Instant::now();
                     let dx0_opt = match (&fcache.vk_head, backend) {
                         (Some(vk_head), GlimmerBackend::Vulkan(vk)) => {
                             let sp_inner: Vec<Vec<&[(u32, f64)]>> = sparse_per_item
@@ -3921,10 +4101,17 @@ pub fn run_cached_solospec_sit_with_fusion(
                             )?
                         }
                     };
+                    if let Some(ref mut p) = prof {
+                        p.bwd_ms += t_bwd.elapsed().as_secs_f64() * 1e3;
+                    }
                     if let (Some(f), Some(fc), Some(dx0), Some(ref mut fg_acc)) =
                         (fusion_cur, fusion_cache.as_ref(), dx0_opt.as_deref(), acc_fusion.as_mut())
                     {
+                        let t_tfb = std::time::Instant::now();
                         f.backward(fc, dx0, fg_acc);
+                        if let Some(ref mut p) = prof {
+                            p.tf_bwd_ms += t_tfb.elapsed().as_secs_f64() * 1e3;
+                        }
                     }
                 }
             }
@@ -3940,7 +4127,7 @@ pub fn run_cached_solospec_sit_with_fusion(
             .iter()
             .map(|&idx| (idx, opts.pos_offset, false))
             .collect();
-        let (_, _, _, _, tot_acc, tot_blk) = run_rows_batched(&specs, lora_cur, fusion_cur, None, None)?;
+        let (_, _, _, _, tot_acc, tot_blk) = run_rows_batched(&specs, lora_cur, fusion_cur, None, None, None)?;
         Ok(Some(tot_acc / tot_blk.max(1) as f64))
     };
 
@@ -3954,10 +4141,18 @@ pub fn run_cached_solospec_sit_with_fusion(
     let mut final_el = 0.0f64;
     let mut final_mean_acc = 0.0f64;
     let mut rng = ChaCha8Rng::seed_from_u64(opts.seed);
+    let mut accum = GlimmerLoraGrads::zeros_like(&lora);
+    let mut fusion_accum = fusion.as_ref().map(GlimmerTailFusion::zero_grad);
 
     for step in 1..=opts.steps {
-        let mut accum = GlimmerLoraGrads::zeros_like(&lora);
-        let mut fusion_accum = fusion.as_ref().map(GlimmerTailFusion::zero_grad);
+        let t_step = std::time::Instant::now();
+        let mut prof = (step == 1 || opts.profile_steps).then(StepProfile::default);
+        if step > 1 {
+            accum.clear();
+            if let Some(ref mut fg) = fusion_accum {
+                fg.clear();
+            }
+        }
         let row_w = 1.0 / ((opts.grad_accum * opts.blocks_per_prompt) as f64);
 
         // Preserve exact RNG draw order across `grad_accum` prompts before running batched ticks.
@@ -3982,8 +4177,10 @@ pub fn run_cached_solospec_sit_with_fusion(
             fusion.as_ref(),
             Some(&mut accum),
             fusion_accum.as_mut(),
+            prof.as_mut(),
         )?;
 
+        let t_adam = std::time::Instant::now();
         let lr_step = lr_at(step as u64 - 1, opts.lr, opts.warmup_steps, opts.steps as u64);
         let scfg = GlimmerSitConfig {
             lr: lr_step,
@@ -4007,6 +4204,14 @@ pub fn run_cached_solospec_sit_with_fusion(
             (&mut fusion, &mut fusion_opt, &fusion_accum)
         {
             fopt.apply_with_clip_scale(f, fg, &scfg, eff_scale);
+        }
+        if let Some(ref mut p) = prof {
+            p.adamw_ms = t_adam.elapsed().as_secs_f64() * 1e3;
+            let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
+            eprintln!(
+                "glimmer-solospec-sit(profile) step={step} load={:.1}ms tf_fwd={:.1}ms fwd={:.1}ms carry={:.1}ms bwd={:.1}ms tf_bwd={:.1}ms adamw={:.1}ms total={step_ms:.1}ms",
+                p.load_ms, p.tf_fwd_ms, p.fwd_ms, p.carry_ms, p.bwd_ms, p.tf_bwd_ms, p.adamw_ms
+            );
         }
 
         let denom = blocks.max(1) as f64;
@@ -4265,6 +4470,9 @@ pub struct GlimmerSolospecSitCli {
     pub mask_token_id: u32,
     #[arg(long, default_value_t = DEFAULT_SOLOSPEC_CARRY_TOP_K)]
     pub carry_top_k: usize,
+    /// Carry source for subsequent draft blocks: `on-policy` (drafter's own top-K, default) or `oracle` (legacy teacher top-K)
+    #[arg(long, default_value = "on-policy")]
+    pub carry_mode: String,
     #[arg(long, default_value = "tv_ce")]
     pub loss_kind: String,
     #[arg(long, default_value_t = DEFAULT_LAMBDA_TV)]
@@ -4299,6 +4507,9 @@ pub struct GlimmerSolospecSitCli {
     pub val_frac: f64,
     #[arg(long, default_value_t = 0)]
     pub save_every: usize,
+    /// Print per-phase timing breakdown (`load/tf_fwd/fwd/carry/bwd/tf_bwd/adamw`) on every step (step 1 always prints)
+    #[arg(long, default_value_t = false)]
+    pub profile_steps: bool,
     /// Active position set: `prefix` `(0..raw_acc+1)` or `all` `(0..eval_b)`
     #[arg(long, default_value = "prefix")]
     pub active_mode: String,
@@ -4927,6 +5138,7 @@ mod tests {
             verify_nodes: 4,
             mask_token_id: 0,
             carry_top_k: 4,
+            carry_mode: SoloSpecCarryMode::OnPolicy,
             loss_cfg: SoloSpecLossConfig::tv_ce(),
             active_mode: SoloSpecActiveMode::Prefix,
             pos_offset: 0,
@@ -4950,6 +5162,7 @@ mod tests {
             weight_decay: 0.0,
             val_frac: 0.0,
             save_every: 0,
+            profile_steps: false,
             seed: 42,
         };
 
@@ -5086,6 +5299,7 @@ mod tests {
             verify_nodes: 4,
             mask_token_id: 0,
             carry_top_k: 4,
+            carry_mode: SoloSpecCarryMode::OnPolicy,
             loss_cfg: SoloSpecLossConfig::tv_ce(),
             active_mode: SoloSpecActiveMode::Prefix,
             pos_offset: 0,
@@ -5109,6 +5323,7 @@ mod tests {
             weight_decay: 0.0,
             val_frac: 0.5,
             save_every: 0,
+            profile_steps: false,
             seed: 42,
         };
         let peft_dir = dir.path().join("peft");
@@ -5280,6 +5495,7 @@ mod tests {
             verify_nodes: 4,
             mask_token_id: 0,
             carry_top_k: 4,
+            carry_mode: SoloSpecCarryMode::OnPolicy,
             loss_cfg: SoloSpecLossConfig::tv_ce(),
             active_mode: SoloSpecActiveMode::All,
             pos_offset: 0,
@@ -5303,6 +5519,7 @@ mod tests {
             weight_decay: 0.0,
             val_frac: 0.25,
             save_every: 0,
+            profile_steps: false,
             seed: 77,
         };
         let (lora_s, _, rep_s) = run_cached_solospec_sit(&draft, &tc_single, &[0, 1, 2], &[3], &opts, None, None, None, None, "tiny", GlimmerBackend::Cpu).unwrap();
@@ -5924,6 +6141,7 @@ mod tests {
             verify_nodes: 4,
             mask_token_id: 0,
             carry_top_k: 4,
+            carry_mode: SoloSpecCarryMode::OnPolicy,
             loss_cfg: SoloSpecLossConfig::tv_ce(),
             active_mode: SoloSpecActiveMode::All,
             pos_offset: 0,
@@ -5947,6 +6165,7 @@ mod tests {
             weight_decay: 0.0,
             val_frac: 0.5,
             save_every: 6,
+            profile_steps: false,
             seed: 42,
         };
         let peft_dir = dir.path().join("peft");
@@ -5995,5 +6214,132 @@ mod tests {
         )
         .unwrap();
         assert_eq!(probe["ok"], true);
+    }
+
+    #[test]
+    fn on_policy_carry_ignores_teacher_topk_at_rejected_suffix() {
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 909);
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("model");
+        write_synthetic_glimmer_dir(&model_dir, &body);
+
+        let rows = vec![GlimmerSitRow {
+            ids: vec![1, 5, 9, 13, 17, 21, 25, 29],
+            loss_mask: vec![false, true, true, true, true, true, true, false],
+        }];
+        let draft_layers = vec![0usize, 1usize];
+        let cache_a = dir.path().join("tcache_a");
+        let cache_b = dir.path().join("tcache_b");
+        build_solospec_teacher_cache(&model_dir, &cfg, &rows, &draft_layers, 8, None, None, &cache_a, GlimmerBackend::Cpu).unwrap();
+
+        // Clone cache_a into cache_b and scramble teacher topk_ids/probs at positions 2..6
+        // (strictly beyond tick 0's and tick 1's accepted prefix when raw_acc == 0).
+        std::fs::create_dir_all(&cache_b).unwrap();
+        std::fs::copy(cache_a.join("meta.json"), cache_b.join("meta.json")).unwrap();
+        let st_bytes = std::fs::read(cache_a.join("solospec_cache.safetensors")).unwrap();
+        let st = SafeTensors::deserialize(&st_bytes).unwrap();
+        let mut rebuilt: Vec<(String, StDtype, Vec<usize>, Vec<u8>)> = Vec::new();
+        for (name, tv) in st.tensors() {
+            let mut data = tv.data().to_vec();
+            if name == "r.0.topk_ids" {
+                let k = tv.shape()[1];
+                for pos in 2..tv.shape()[0] {
+                    for j in 0..k {
+                        let new_id = ((pos * 13 + j * 7 + 3) % cfg.vocab_size) as u32;
+                        let off = (pos * k + j) * 4;
+                        data[off..off + 4].copy_from_slice(&new_id.to_le_bytes());
+                    }
+                }
+            } else if name == "r.0.topk_probs" {
+                let k = tv.shape()[1];
+                for pos in 2..tv.shape()[0] {
+                    let w = 1.0f32 / (k as f32);
+                    for j in 0..k {
+                        let off = (pos * k + j) * 4;
+                        data[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+            rebuilt.push((name.to_string(), tv.dtype(), tv.shape().to_vec(), data));
+        }
+        let views: Vec<(&str, TensorView<'_>)> = rebuilt
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), TensorView::new(*dt, sh.clone(), b).unwrap()))
+            .collect();
+        safetensors::serialize_to_file(views, None, &cache_b.join("solospec_cache.safetensors")).unwrap();
+
+        let tc_a = GlimmerTeacherCache::open(&cache_a).unwrap();
+        let tc_b = GlimmerTeacherCache::open(&cache_b).unwrap();
+        let draft = GlimmerDraftBody::load_from_dir(&model_dir, cfg.clone(), &draft_layers).unwrap();
+
+        let base_opts = |carry_mode: SoloSpecCarryMode| GlimmerSoloSpecSitOpts {
+            block_size: 4,
+            verify_nodes: 4,
+            mask_token_id: 0,
+            carry_top_k: 4,
+            carry_mode,
+            loss_cfg: SoloSpecLossConfig::tv_ce(),
+            active_mode: SoloSpecActiveMode::Prefix,
+            pos_offset: 0,
+            random_pos_offset: false,
+            mask_anchor_prob: 0.0,
+            rank: 4,
+            deploy_rank: 4,
+            alpha: 8,
+            deploy_alpha: 8,
+            draft_layer_ids: draft_layers.clone(),
+            tap_layers: Vec::new(),
+            fusion_dim: 0,
+            tail_fusion: false,
+            targets: GlimmerLoraTargets::attn_only(),
+            steps: 1,
+            lr: 5e-3,
+            warmup_steps: 1,
+            grad_accum: 1,
+            blocks_per_prompt: 2,
+            grad_clip: 1.0,
+            weight_decay: 0.0,
+            val_frac: 0.0,
+            save_every: 0,
+            profile_steps: false,
+            seed: 55,
+        };
+
+        // Sanity check: confirm oracle mode leaks scrambled teacher topk_ids at pos 2.. into tick 1!
+        let (lora_oa, _, rep_oa) = run_cached_solospec_sit(&draft, &tc_a, &[0], &[], &base_opts(SoloSpecCarryMode::Oracle), None, None, None, None, "tiny", GlimmerBackend::Cpu).unwrap();
+        let (lora_ob, _, rep_ob) = run_cached_solospec_sit(&draft, &tc_b, &[0], &[], &base_opts(SoloSpecCarryMode::Oracle), None, None, None, None, "tiny", GlimmerBackend::Cpu).unwrap();
+        assert_eq!(rep_oa.initial_mean_acc, 0.0, "expected raw_acc==0 for random tiny draft");
+        assert!(
+            (rep_oa.final_loss - rep_ob.final_loss).abs() > 1e-6
+                || lora_oa.layers[0].q.as_ref().unwrap().b != lora_ob.layers[0].q.as_ref().unwrap().b,
+            "oracle carry should have leaked scrambled teacher topk_ids"
+        );
+
+        // On-policy mode MUST produce bit-exact identical loss and LoRA weights.
+        let (lora_pa, _, rep_pa) = run_cached_solospec_sit(&draft, &tc_a, &[0], &[], &base_opts(SoloSpecCarryMode::OnPolicy), None, None, None, None, "tiny", GlimmerBackend::Cpu).unwrap();
+        let (lora_pb, _, rep_pb) = run_cached_solospec_sit(&draft, &tc_b, &[0], &[], &base_opts(SoloSpecCarryMode::OnPolicy), None, None, None, None, "tiny", GlimmerBackend::Cpu).unwrap();
+        assert_eq!(rep_pa.final_loss, rep_pb.final_loss, "on-policy carry leaked teacher topk_ids into loss!");
+        for (la, lb) in lora_pa.layers.iter().zip(&lora_pb.layers) {
+            if let (Some(ma), Some(mb)) = (&la.q, &lb.q) {
+                assert_eq!(ma.a, mb.a, "on-policy carry leaked teacher topk_ids into q.a!");
+                assert_eq!(ma.b, mb.b, "on-policy carry leaked teacher topk_ids into q.b!");
+            }
+        }
+
+        // Verify Vulkan head_rows_topk matches CPU TopKCarry::from_logits_f64.
+        if let Ok(vk) = crate::glimmer::vk_mm::GlimmerVulkan::new() {
+            let (lora_vk, _, rep_vk) = run_cached_solospec_sit(&draft, &tc_a, &[0], &[], &base_opts(SoloSpecCarryMode::OnPolicy), None, None, None, None, "tiny", GlimmerBackend::Vulkan(&vk)).unwrap();
+            assert!((rep_pa.final_loss - rep_vk.final_loss).abs() < 1e-4, "vk on-policy loss mismatch: {} vs {}", rep_pa.final_loss, rep_vk.final_loss);
+            let mut max_diff = 0.0f32;
+            for (lc, lv) in lora_pa.layers.iter().zip(&lora_vk.layers) {
+                if let (Some(mc), Some(mv)) = (&lc.q, &lv.q) {
+                    for (&a, &b) in mc.b.iter().zip(mv.b.iter()) {
+                        max_diff = max_diff.max((a - b).abs());
+                    }
+                }
+            }
+            assert!(max_diff < 1e-4, "vk on-policy LoRA mismatch: {max_diff}");
+        }
     }
 }

@@ -32,7 +32,7 @@ use crate::glimmer::solospec::{
     probe_solospec_teacher_cache_with_fusion, run_cached_solospec_sit_with_fusion,
     run_live_solospec_sit, GlimmerDraftBody, GlimmerSoloSpecSitOpts, GlimmerSolospecCacheCli,
     GlimmerSolospecCompressCli, GlimmerSolospecProbeCli, GlimmerSolospecSitCli,
-    GlimmerTeacherCache, SoloSpecActiveMode,
+    GlimmerTeacherCache, SoloSpecActiveMode, SoloSpecCarryMode,
 };
 use crate::glimmer::tail_fusion::{sibling_fusion_path, GlimmerTailFusion};
 use crate::glimmer::template::{render_conversation, ChatMessage, RenderedTurn, ToolCall};
@@ -760,6 +760,11 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         "all" => SoloSpecActiveMode::All,
         other => bail!("unsupported --active-mode {other:?}; expected prefix or all"),
     };
+    let carry_mode = match a.carry_mode.to_ascii_lowercase().as_str() {
+        "on-policy" | "on_policy" | "onpolicy" => SoloSpecCarryMode::OnPolicy,
+        "oracle" => SoloSpecCarryMode::Oracle,
+        other => bail!("unsupported --carry-mode {other:?}; expected on-policy or oracle"),
+    };
     let (resume_lora, resume_fusion) = match a.resume.as_deref() {
         Some(p) if p.is_dir() => {
             let (l, f, _) = import_glimmer_solospec_peft_with_fusion(p, &cfg)?;
@@ -793,6 +798,7 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         verify_nodes: a.verify_nodes,
         mask_token_id: a.mask_token_id,
         carry_top_k: a.carry_top_k,
+        carry_mode,
         loss_cfg,
         active_mode,
         pos_offset: a.pos_offset,
@@ -816,6 +822,7 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         weight_decay: a.weight_decay,
         val_frac: a.val_frac,
         save_every: a.save_every,
+        profile_steps: a.profile_steps,
         seed: a.seed,
     };
     let keep_lora = match a.keep_lora.as_deref() {

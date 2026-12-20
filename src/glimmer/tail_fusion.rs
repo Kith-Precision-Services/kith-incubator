@@ -181,6 +181,7 @@ impl GlimmerTailFusion {
 
     /// Forward pass over a batch of prompts: injects `pos_emb[j] + slot_gate[j] * fused_ctx(taps[i])`
     /// onto each prompt's `[block_len, hidden_size]` `block_embeds`.
+    /// Reads `fc_down` and `fc_up` once across the entire batch instead of once per prompt.
     pub fn forward_batch(
         &self,
         block_embeds_list: &[Vec<f64>],
@@ -199,11 +200,7 @@ impl GlimmerTailFusion {
         let in_d = k * d;
         let r = self.fusion_dim;
 
-        let mut out_embeds = Vec::with_capacity(n_items);
-        let mut items = Vec::with_capacity(n_items);
-        let mut offsets = Vec::with_capacity(n_items + 1);
-        offsets.push(0usize);
-
+        let mut normed_all = vec![0.0f64; n_items * in_d];
         for gi in 0..n_items {
             let emb = &block_embeds_list[gi];
             let raw_taps = &tap_vecs[gi];
@@ -213,75 +210,93 @@ impl GlimmerTailFusion {
             if raw_taps.len() != in_d {
                 bail!("item {gi}: tap_vec len {} != {in_d}", raw_taps.len());
             }
-
             // 1. Per-tap RMSNorm with learnable weights.
-            let mut normed_taps = vec![0.0f64; in_d];
+            let dst = &mut normed_all[gi * in_d..(gi + 1) * in_d];
             for ti in 0..k {
                 let s = ti * d;
                 rms_norm_weighted_fwd(
                     &raw_taps[s..s + d],
                     &self.tap_norm_w[s..s + d],
                     self.eps,
-                    &mut normed_taps[s..s + d],
+                    &mut dst[s..s + d],
                 );
             }
+        }
 
-            // 2. Bottleneck down projection + SiLU.
-            let mut h_pre = vec![0.0f64; r];
-            let mut h_act = vec![0.0f64; r];
-            let workers_r = parallel_workers(r.saturating_mul(in_d), r, 262_144);
-            let hp_ptr = h_pre.as_mut_ptr() as usize;
-            let ha_ptr = h_act.as_mut_ptr() as usize;
-            if workers_r <= 1 {
-                for ri in 0..r {
-                    let v = dot_f64_f32(&normed_taps, &self.fc_down[ri * in_d..(ri + 1) * in_d]);
-                    h_pre[ri] = v;
-                    h_act[ri] = v * sigmoid(v);
+        // 2. Batched bottleneck down projection + SiLU (reads `fc_down` ONCE across all `n_items`).
+        let mut h_pre_all = vec![0.0f64; n_items * r];
+        let mut h_act_all = vec![0.0f64; n_items * r];
+        {
+            let workers_r = parallel_workers(n_items.saturating_mul(r).saturating_mul(in_d), r, 262_144);
+            let hp_ptr = h_pre_all.as_mut_ptr() as usize;
+            let ha_ptr = h_act_all.as_mut_ptr() as usize;
+            let fc_d = &self.fc_down;
+            let nt = &normed_all;
+            let run_r = |r0: usize, r1: usize| {
+                for ri in r0..r1 {
+                    let w_row = &fc_d[ri * in_d..(ri + 1) * in_d];
+                    for gi in 0..n_items {
+                        let v = dot_f64_f32(&nt[gi * in_d..(gi + 1) * in_d], w_row);
+                        unsafe {
+                            *(hp_ptr as *mut f64).add(gi * r + ri) = v;
+                            *(ha_ptr as *mut f64).add(gi * r + ri) = v * sigmoid(v);
+                        }
+                    }
                 }
+            };
+            if workers_r <= 1 {
+                run_r(0, r);
             } else {
                 let per = r.div_ceil(workers_r);
-                let fc_d = &self.fc_down;
-                let nt = &normed_taps;
                 par_for(r.div_ceil(per), |wi| {
                     let r0 = wi * per;
                     let r1 = (r0 + per).min(r);
-                    for ri in r0..r1 {
-                        let v = dot_f64_f32(nt, &fc_d[ri * in_d..(ri + 1) * in_d]);
-                        unsafe {
-                            *(hp_ptr as *mut f64).add(ri) = v;
-                            *(ha_ptr as *mut f64).add(ri) = v * sigmoid(v);
-                        }
-                    }
+                    run_r(r0, r1);
                 });
             }
+        }
 
-            // 3. Up projection + output RMSNorm.
-            let mut ctx_raw = vec![0.0f64; d];
-            let workers_d = parallel_workers(d.saturating_mul(r), d, 262_144);
-            let cr_ptr = ctx_raw.as_mut_ptr() as usize;
-            if workers_d <= 1 {
-                for di in 0..d {
-                    ctx_raw[di] = dot_f64_f32(&h_act, &self.fc_up[di * r..(di + 1) * r]);
+        // 3. Batched up projection (reads `fc_up` ONCE across all `n_items`).
+        let mut ctx_raw_all = vec![0.0f64; n_items * d];
+        {
+            let workers_d = parallel_workers(n_items.saturating_mul(d).saturating_mul(r), d, 262_144);
+            let cr_ptr = ctx_raw_all.as_mut_ptr() as usize;
+            let fc_u = &self.fc_up;
+            let ha = &h_act_all;
+            let run_d = |d0: usize, d1: usize| {
+                for di in d0..d1 {
+                    let w_row = &fc_u[di * r..(di + 1) * r];
+                    for gi in 0..n_items {
+                        let v = dot_f64_f32(&ha[gi * r..(gi + 1) * r], w_row);
+                        unsafe {
+                            *(cr_ptr as *mut f64).add(gi * d + di) = v;
+                        }
+                    }
                 }
+            };
+            if workers_d <= 1 {
+                run_d(0, d);
             } else {
                 let per = d.div_ceil(workers_d);
-                let fc_u = &self.fc_up;
-                let ha = &h_act;
                 par_for(d.div_ceil(per), |wi| {
                     let d0 = wi * per;
                     let d1 = (d0 + per).min(d);
-                    for di in d0..d1 {
-                        let v = dot_f64_f32(ha, &fc_u[di * r..(di + 1) * r]);
-                        unsafe {
-                            *(cr_ptr as *mut f64).add(di) = v;
-                        }
-                    }
+                    run_d(d0, d1);
                 });
             }
+        }
+
+        // 4. Output RMSNorm + slot injection per prompt.
+        let mut out_embeds = Vec::with_capacity(n_items);
+        let mut items = Vec::with_capacity(n_items);
+        let mut offsets = Vec::with_capacity(n_items + 1);
+        offsets.push(0usize);
+        for gi in 0..n_items {
+            let emb = &block_embeds_list[gi];
+            let ctx_raw = ctx_raw_all[gi * d..(gi + 1) * d].to_vec();
             let mut fused_ctx = vec![0.0f64; d];
             rms_norm_weighted_fwd(&ctx_raw, &self.out_norm_w, self.eps, &mut fused_ctx);
 
-            // 4. Inject onto block embeddings: emb[j] + pos_emb[j] + slot_gate[j] * fused_ctx.
             let mut fused = vec![0.0f64; block_len * d];
             for j in 0..block_len {
                 let base = j * d;
@@ -295,10 +310,10 @@ impl GlimmerTailFusion {
             offsets.push(offsets.last().unwrap() + block_len);
             items.push(FusionItemCache {
                 block_len,
-                raw_taps: raw_taps.clone(),
-                normed_taps,
-                h_pre,
-                h_act,
+                raw_taps: tap_vecs[gi].clone(),
+                normed_taps: normed_all[gi * in_d..(gi + 1) * in_d].to_vec(),
+                h_pre: h_pre_all[gi * r..(gi + 1) * r].to_vec(),
+                h_act: h_act_all[gi * r..(gi + 1) * r].to_vec(),
                 ctx_raw,
                 fused_ctx,
             });
@@ -308,17 +323,23 @@ impl GlimmerTailFusion {
     }
 
     /// Accumulate exact analytical gradients from `d_x0` (`[total_t, hidden_size]`).
+    /// Batches `fc_up` and `fc_down` updates across all cached items so each giant weight
+    /// and gradient matrix is streamed ONCE per tick instead of once per prompt.
     pub fn backward(&self, cache: &TailFusionCache, d_x0: &[f64], grads: &mut TailFusionGrads) {
+        let n_items = cache.items.len();
+        if n_items == 0 {
+            return;
+        }
         let d = self.hidden_size;
         let k = self.num_taps;
         let in_d = k * d;
         let r = self.fusion_dim;
 
+        // 4. Backward through slot injection + 3a. output RMSNorm per item.
+        let mut d_ctx_raw_all = vec![0.0f64; n_items * d];
         for (gi, it) in cache.items.iter().enumerate() {
             let off = cache.offsets[gi];
             let b_len = it.block_len;
-
-            // 4. Backward through slot injection.
             let mut d_fused_ctx = vec![0.0f64; d];
             for j in 0..b_len {
                 let x_base = (off + j) * d;
@@ -330,117 +351,139 @@ impl GlimmerTailFusion {
                     d_fused_ctx[di] += g * self.slot_gate[p_base + di] as f64;
                 }
             }
-
-            // 3. Backward through output RMSNorm and `fc_up`.
-            let mut d_ctx_raw = vec![0.0f64; d];
             rms_norm_weighted_bwd(
                 &it.ctx_raw,
                 &self.out_norm_w,
                 self.eps,
                 &d_fused_ctx,
-                &mut d_ctx_raw,
+                &mut d_ctx_raw_all[gi * d..(gi + 1) * d],
                 &mut grads.out_norm_w,
             );
-            let mut d_h_act = vec![0.0f64; r];
-            let workers_d = parallel_workers(d.saturating_mul(r), d, 262_144);
-            if workers_d <= 1 {
-                for di in 0..d {
-                    let g = d_ctx_raw[di];
-                    if g == 0.0 {
-                        continue;
-                    }
-                    axpy_f64_f64(&mut grads.fc_up[di * r..(di + 1) * r], &it.h_act, g);
-                    axpy_f64_f32(&mut d_h_act, &self.fc_up[di * r..(di + 1) * r], g);
-                }
-            } else {
-                let per = d.div_ceil(workers_d);
-                let n_ch = d.div_ceil(per);
-                let mut dha_parts = vec![0.0f64; n_ch * r];
-                let gu_ptr = grads.fc_up.as_mut_ptr() as usize;
-                let dp_ptr = dha_parts.as_mut_ptr() as usize;
-                let fc_u = &self.fc_up;
-                let ha = &it.h_act;
-                let dcr = &d_ctx_raw;
-                par_for(n_ch, |wi| {
-                    let d0 = wi * per;
-                    let d1 = (d0 + per).min(d);
-                    let loc = unsafe {
-                        std::slice::from_raw_parts_mut((dp_ptr as *mut f64).add(wi * r), r)
-                    };
-                    for di in d0..d1 {
-                        let g = dcr[di];
-                        if g == 0.0 {
-                            continue;
-                        }
-                        let gup = unsafe {
-                            std::slice::from_raw_parts_mut((gu_ptr as *mut f64).add(di * r), r)
-                        };
-                        axpy_f64_f64(gup, ha, g);
-                        axpy_f64_f32(loc, &fc_u[di * r..(di + 1) * r], g);
-                    }
-                });
-                for wi in 0..n_ch {
-                    for ri in 0..r {
-                        d_h_act[ri] += dha_parts[wi * r + ri];
-                    }
-                }
-            }
+        }
 
-            // 2. Backward through SiLU and `fc_down`.
-            let mut d_h_pre = vec![0.0f64; r];
-            for ri in 0..r {
-                let x = it.h_pre[ri];
-                let s = sigmoid(x);
-                d_h_pre[ri] = d_h_act[ri] * s * (1.0 + x * (1.0 - s));
-            }
-            let mut d_normed_taps = vec![0.0f64; in_d];
-            let workers_r = parallel_workers(r.saturating_mul(in_d), r, 262_144);
-            if workers_r <= 1 {
-                for ri in 0..r {
-                    let g = d_h_pre[ri];
-                    if g == 0.0 {
-                        continue;
-                    }
-                    axpy_f64_f64(&mut grads.fc_down[ri * in_d..(ri + 1) * in_d], &it.normed_taps, g);
-                    axpy_f64_f32(&mut d_normed_taps, &self.fc_down[ri * in_d..(ri + 1) * in_d], g);
-                }
-            } else {
-                let per = r.div_ceil(workers_r);
-                let n_ch = r.div_ceil(per);
-                let mut dnt_parts = vec![0.0f64; n_ch * in_d];
-                let gd_ptr = grads.fc_down.as_mut_ptr() as usize;
-                let dp_ptr = dnt_parts.as_mut_ptr() as usize;
-                let fc_d = &self.fc_down;
-                let nt = &it.normed_taps;
-                let dhp = &d_h_pre;
-                par_for(n_ch, |wi| {
-                    let r0 = wi * per;
-                    let r1 = (r0 + per).min(r);
-                    let loc = unsafe {
-                        std::slice::from_raw_parts_mut((dp_ptr as *mut f64).add(wi * in_d), in_d)
+        // 3b. Batched `fc_up` backward (streams `fc_up` & `grads.fc_up` ONCE across all `n_items`).
+        let mut d_h_act_all = vec![0.0f64; n_items * r];
+        {
+            let workers_d = parallel_workers(n_items.saturating_mul(d).saturating_mul(r), d, 262_144);
+            let per = d.div_ceil(workers_d);
+            let n_ch = d.div_ceil(per);
+            let mut dha_parts = vec![0.0f64; n_ch * n_items * r];
+            let gu_ptr = grads.fc_up.as_mut_ptr() as usize;
+            let dp_ptr = dha_parts.as_mut_ptr() as usize;
+            let fc_u = &self.fc_up;
+            let dcr = &d_ctx_raw_all;
+            let items = &cache.items;
+            par_for(n_ch, |wi| {
+                let d0 = wi * per;
+                let d1 = (d0 + per).min(d);
+                let loc_all = unsafe {
+                    std::slice::from_raw_parts_mut((dp_ptr as *mut f64).add(wi * n_items * r), n_items * r)
+                };
+                for di in d0..d1 {
+                    let w_row = &fc_u[di * r..(di + 1) * r];
+                    let gup = unsafe {
+                        std::slice::from_raw_parts_mut((gu_ptr as *mut f64).add(di * r), r)
                     };
-                    for ri in r0..r1 {
-                        let g = dhp[ri];
+                    for gi in 0..n_items {
+                        let g = dcr[gi * d + di];
                         if g == 0.0 {
                             continue;
                         }
-                        let gdn = unsafe {
-                            std::slice::from_raw_parts_mut((gd_ptr as *mut f64).add(ri * in_d), in_d)
-                        };
-                        axpy_f64_f64(gdn, nt, g);
-                        axpy_f64_f32(loc, &fc_d[ri * in_d..(ri + 1) * in_d], g);
+                        axpy_f64_f64(gup, &items[gi].h_act, g);
+                        axpy_f64_f32(&mut loc_all[gi * r..(gi + 1) * r], w_row, g);
                     }
-                });
+                }
+            });
+            for wi in 0..n_ch {
+                let src = &dha_parts[wi * n_items * r..(wi + 1) * n_items * r];
+                for (dst, &sv) in d_h_act_all.iter_mut().zip(src.iter()) {
+                    *dst += sv;
+                }
+            }
+        }
+
+        // 2a. SiLU backward across all items.
+        let mut d_h_pre_all = vec![0.0f64; n_items * r];
+        for gi in 0..n_items {
+            let hp = &cache.items[gi].h_pre;
+            let dha = &d_h_act_all[gi * r..(gi + 1) * r];
+            let dhp = &mut d_h_pre_all[gi * r..(gi + 1) * r];
+            for ri in 0..r {
+                let x = hp[ri];
+                let s = sigmoid(x);
+                dhp[ri] = dha[ri] * s * (1.0 + x * (1.0 - s));
+            }
+        }
+
+        // 2b. Batched `fc_down` backward (streams `fc_down` & `grads.fc_down` ONCE across all `n_items`).
+        let mut d_normed_taps_all = vec![0.0f64; n_items * in_d];
+        {
+            let workers_r = parallel_workers(n_items.saturating_mul(r).saturating_mul(in_d), r, 262_144);
+            let per = r.div_ceil(workers_r);
+            let n_ch = r.div_ceil(per);
+            let mut dnt_parts = vec![0.0f64; n_ch * n_items * in_d];
+            let gd_ptr = grads.fc_down.as_mut_ptr() as usize;
+            let dp_ptr = dnt_parts.as_mut_ptr() as usize;
+            let fc_d = &self.fc_down;
+            let dhp = &d_h_pre_all;
+            let items = &cache.items;
+            par_for(n_ch, |wi| {
+                let r0 = wi * per;
+                let r1 = (r0 + per).min(r);
+                let loc_all = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (dp_ptr as *mut f64).add(wi * n_items * in_d),
+                        n_items * in_d,
+                    )
+                };
+                for ri in r0..r1 {
+                    let w_row = &fc_d[ri * in_d..(ri + 1) * in_d];
+                    let gdn = unsafe {
+                        std::slice::from_raw_parts_mut((gd_ptr as *mut f64).add(ri * in_d), in_d)
+                    };
+                    for gi in 0..n_items {
+                        let g = dhp[gi * r + ri];
+                        if g == 0.0 {
+                            continue;
+                        }
+                        axpy_f64_f64(gdn, &items[gi].normed_taps, g);
+                        axpy_f64_f32(&mut loc_all[gi * in_d..(gi + 1) * in_d], w_row, g);
+                    }
+                }
+            });
+            let tot = n_items * in_d;
+            let nw_red = parallel_workers(n_ch.saturating_mul(tot), tot, 131_072);
+            if nw_red <= 1 {
                 for wi in 0..n_ch {
-                    let src = &dnt_parts[wi * in_d..(wi + 1) * in_d];
-                    for (dst, &sv) in d_normed_taps.iter_mut().zip(src.iter()) {
+                    let src = &dnt_parts[wi * tot..(wi + 1) * tot];
+                    for (dst, &sv) in d_normed_taps_all.iter_mut().zip(src.iter()) {
                         *dst += sv;
                     }
                 }
+            } else {
+                let csz = tot.div_ceil(nw_red);
+                let dnt_ptr = d_normed_taps_all.as_mut_ptr() as usize;
+                let parts_ref = &dnt_parts;
+                par_for(tot.div_ceil(csz), |ci| {
+                    let c0 = ci * csz;
+                    let c1 = (c0 + csz).min(tot);
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((dnt_ptr as *mut f64).add(c0), c1 - c0)
+                    };
+                    for wi in 0..n_ch {
+                        let src = &parts_ref[wi * tot + c0..wi * tot + c1];
+                        for (dv, &sv) in dst.iter_mut().zip(src.iter()) {
+                            *dv += sv;
+                        }
+                    }
+                });
             }
+        }
 
-            // 1. Backward through per-tap RMSNorm weights (raw verifier taps are frozen).
-            let mut d_raw_unused = vec![0.0f64; d];
+        // 1. Backward through per-tap RMSNorm weights (raw verifier taps are frozen).
+        let mut d_raw_unused = vec![0.0f64; d];
+        for (gi, it) in cache.items.iter().enumerate() {
+            let dnt = &d_normed_taps_all[gi * in_d..(gi + 1) * in_d];
             for ti in 0..k {
                 let s = ti * d;
                 d_raw_unused.fill(0.0);
@@ -448,7 +491,7 @@ impl GlimmerTailFusion {
                     &it.raw_taps[s..s + d],
                     &self.tap_norm_w[s..s + d],
                     self.eps,
-                    &d_normed_taps[s..s + d],
+                    &dnt[s..s + d],
                     &mut d_raw_unused,
                     &mut grads.tap_norm_w[s..s + d],
                 );
@@ -553,6 +596,30 @@ impl GlimmerTailFusion {
 }
 
 impl TailFusionGrads {
+    pub fn clear(&mut self) {
+        let par_zero = |s: &mut [f64]| {
+            let n = s.len();
+            let nw = parallel_workers(n, n, 262_144);
+            if nw <= 1 {
+                s.fill(0.0);
+                return;
+            }
+            let ch = n.div_ceil(nw);
+            let ptr = s.as_mut_ptr() as usize;
+            par_for(n.div_ceil(ch), |wi| {
+                let i0 = wi * ch;
+                let i1 = (i0 + ch).min(n);
+                unsafe { std::slice::from_raw_parts_mut((ptr as *mut f64).add(i0), i1 - i0).fill(0.0) };
+            });
+        };
+        par_zero(&mut self.tap_norm_w);
+        par_zero(&mut self.fc_down);
+        par_zero(&mut self.fc_up);
+        par_zero(&mut self.out_norm_w);
+        par_zero(&mut self.pos_emb);
+        par_zero(&mut self.slot_gate);
+    }
+
     pub fn add_scaled(&mut self, other: &TailFusionGrads, scale: f64) {
         axpy_f64_f64(&mut self.tap_norm_w, &other.tap_norm_w, scale);
         axpy_f64_f64(&mut self.fc_down, &other.fc_down, scale);
@@ -563,14 +630,65 @@ impl TailFusionGrads {
     }
 
     pub fn norm_sq(&self) -> f64 {
-        let sq = |s: &[f64]| s.iter().map(|&v| v * v).sum::<f64>();
-        sq(&self.tap_norm_w)
-            + sq(&self.fc_down)
-            + sq(&self.fc_up)
-            + sq(&self.out_norm_w)
-            + sq(&self.pos_emb)
-            + sq(&self.slot_gate)
+        let par_sq = |s: &[f64]| -> f64 {
+            let n = s.len();
+            let nw = parallel_workers(n, n, 262_144);
+            if nw <= 1 {
+                return s.iter().map(|&v| v * v).sum();
+            }
+            let ch = n.div_ceil(nw);
+            let n_ch = n.div_ceil(ch);
+            let mut partials = vec![0.0f64; n_ch];
+            let p_ptr = partials.as_mut_ptr() as usize;
+            par_for(n_ch, |wi| {
+                let i0 = wi * ch;
+                let i1 = (i0 + ch).min(n);
+                let sum: f64 = s[i0..i1].iter().map(|&v| v * v).sum();
+                unsafe { *(p_ptr as *mut f64).add(wi) = sum };
+            });
+            partials.into_iter().sum()
+        };
+        par_sq(&self.tap_norm_w)
+            + par_sq(&self.fc_down)
+            + par_sq(&self.fc_up)
+            + par_sq(&self.out_norm_w)
+            + par_sq(&self.pos_emb)
+            + par_sq(&self.slot_gate)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn par_update_slice(
+    w: &mut [f32],
+    g: &[f64],
+    m: &mut [f64],
+    v: &mut [f64],
+    clip_scale: f64,
+    cfg: &GlimmerSitConfig,
+    b1: f64,
+    b2: f64,
+    bc1: f64,
+    bc2: f64,
+) {
+    let n = w.len();
+    let nw = parallel_workers(n, n, 131_072);
+    if nw <= 1 {
+        update_slice(w, g, m, v, clip_scale, cfg, b1, b2, bc1, bc2);
+        return;
+    }
+    let ch = n.div_ceil(nw);
+    let w_ptr = w.as_mut_ptr() as usize;
+    let m_ptr = m.as_mut_ptr() as usize;
+    let v_ptr = v.as_mut_ptr() as usize;
+    par_for(n.div_ceil(ch), |wi| {
+        let i0 = wi * ch;
+        let i1 = (i0 + ch).min(n);
+        let len = i1 - i0;
+        let wc = unsafe { std::slice::from_raw_parts_mut((w_ptr as *mut f32).add(i0), len) };
+        let mc = unsafe { std::slice::from_raw_parts_mut((m_ptr as *mut f64).add(i0), len) };
+        let vc = unsafe { std::slice::from_raw_parts_mut((v_ptr as *mut f64).add(i0), len) };
+        update_slice(wc, &g[i0..i1], mc, vc, clip_scale, cfg, b1, b2, bc1, bc2);
+    });
 }
 
 impl TailFusionAdamW {
@@ -605,12 +723,12 @@ impl TailFusionAdamW {
         let b2 = cfg.beta2;
         let bc1 = 1.0 - b1.powf(t);
         let bc2 = 1.0 - b2.powf(t);
-        update_slice(&mut f.tap_norm_w, &g.tap_norm_w, &mut self.m_tap_norm, &mut self.v_tap_norm, clip_scale, cfg, b1, b2, bc1, bc2);
-        update_slice(&mut f.fc_down, &g.fc_down, &mut self.m_fc_down, &mut self.v_fc_down, clip_scale, cfg, b1, b2, bc1, bc2);
-        update_slice(&mut f.fc_up, &g.fc_up, &mut self.m_fc_up, &mut self.v_fc_up, clip_scale, cfg, b1, b2, bc1, bc2);
-        update_slice(&mut f.out_norm_w, &g.out_norm_w, &mut self.m_out_norm, &mut self.v_out_norm, clip_scale, cfg, b1, b2, bc1, bc2);
-        update_slice(&mut f.pos_emb, &g.pos_emb, &mut self.m_pos_emb, &mut self.v_pos_emb, clip_scale, cfg, b1, b2, bc1, bc2);
-        update_slice(&mut f.slot_gate, &g.slot_gate, &mut self.m_slot_gate, &mut self.v_slot_gate, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.tap_norm_w, &g.tap_norm_w, &mut self.m_tap_norm, &mut self.v_tap_norm, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.fc_down, &g.fc_down, &mut self.m_fc_down, &mut self.v_fc_down, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.fc_up, &g.fc_up, &mut self.m_fc_up, &mut self.v_fc_up, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.out_norm_w, &g.out_norm_w, &mut self.m_out_norm, &mut self.v_out_norm, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.pos_emb, &g.pos_emb, &mut self.m_pos_emb, &mut self.v_pos_emb, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.slot_gate, &g.slot_gate, &mut self.m_slot_gate, &mut self.v_slot_gate, clip_scale, cfg, b1, b2, bc1, bc2);
     }
 }
 

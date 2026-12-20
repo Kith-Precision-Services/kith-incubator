@@ -1987,6 +1987,58 @@ impl GlimmerLoraGrads {
             });
         }
     }
+
+    /// Zero all active gradient buffers in place (parallelized across layers), avoiding
+    /// per-step reallocation and page-fault churn.
+    pub fn clear(&mut self) {
+        let clear_layer = |l: &mut LayerLoraGrads| {
+            for opt in [
+                &mut l.q,
+                &mut l.k,
+                &mut l.v,
+                &mut l.gate,
+                &mut l.o,
+                &mut l.ff_gate,
+                &mut l.ff_up,
+                &mut l.ff_down,
+            ] {
+                if let Some(g) = opt {
+                    g.a.fill(0.0);
+                    g.b.fill(0.0);
+                }
+            }
+        };
+        let work: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                [&l.q, &l.k, &l.v, &l.gate, &l.o, &l.ff_gate, &l.ff_up, &l.ff_down]
+                    .into_iter()
+                    .filter_map(|o| o.as_ref().map(|g| g.a.len() + g.b.len()))
+                    .sum::<usize>()
+            })
+            .sum();
+        let n_workers = parallel_workers(work, self.layers.len(), 262_144);
+        if n_workers <= 1 {
+            for l in &mut self.layers {
+                clear_layer(l);
+            }
+        } else {
+            let chunk = self.layers.len().div_ceil(n_workers);
+            let dst_ptr = self.layers.as_mut_ptr() as usize;
+            let n_layers = self.layers.len();
+            par_for(n_layers.div_ceil(chunk), |wi| {
+                let l0 = wi * chunk;
+                let l1 = (l0 + chunk).min(n_layers);
+                let dc = unsafe {
+                    std::slice::from_raw_parts_mut((dst_ptr as *mut LayerLoraGrads).add(l0), l1 - l0)
+                };
+                for l in dc {
+                    clear_layer(l);
+                }
+            });
+        }
+    }
 }
 
 thread_local! {

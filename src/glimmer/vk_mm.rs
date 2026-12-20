@@ -2412,6 +2412,80 @@ impl GlimmerVulkan {
         self.release_if_transient(&mut st, transient, key);
         out
     }
+
+    /// Read top-`top_k` softmaxed `(token_id, prob)` pairs for the specified rows directly from
+    /// the GPU-resident post-softcap logits buffer (used by leak-free on-policy draft carry).
+    /// Performs one linear copy per requested row into host RAM before scanning top-`top_k` so
+    /// discrete-GPU PCIe BAR reads coalesce cleanly without running `exp()` over the full vocab.
+    pub fn head_rows_topk(
+        &self,
+        head: &GlimmerVkHeadLogits,
+        abs_rows: &[usize],
+        top_k: usize,
+    ) -> Result<Vec<Vec<(u32, f32)>>> {
+        if abs_rows.is_empty() || top_k == 0 {
+            return Ok(vec![Vec::new(); abs_rows.len()]);
+        }
+        let st = self.state.borrow();
+        if head.gen != st.head.gen || st.head.logits.is_none() {
+            bail!("stale or missing GPU-resident head logits handle");
+        }
+        let vocab = head.vocab;
+        let k = top_k.min(vocab);
+        let base_ptr = st.head.logits.as_ref().unwrap().ptr as *const f32;
+        let mut row_buf = vec![0.0f32; vocab];
+        let mut out = Vec::with_capacity(abs_rows.len());
+        let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+        for &r in abs_rows {
+            if r >= head.total_t {
+                bail!("head_rows_topk row {r} >= total_t {}", head.total_t);
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(base_ptr.add(r * vocab), row_buf.as_mut_ptr(), vocab);
+            }
+            top.clear();
+            for (tid, &lv) in row_buf.iter().enumerate() {
+                if !lv.is_finite() {
+                    continue;
+                }
+                if top.len() < k || lv > top.last().map(|x| x.1).unwrap_or(f32::NEG_INFINITY) {
+                    let ins = top
+                        .binary_search_by(|a| {
+                            lv.partial_cmp(&a.1)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                                .then_with(|| a.0.cmp(&(tid as u32)))
+                        })
+                        .unwrap_or_else(|e| e);
+                    top.insert(ins, (tid as u32, lv));
+                    if top.len() > k {
+                        top.pop();
+                    }
+                }
+            }
+            if top.is_empty() {
+                out.push(Vec::new());
+                continue;
+            }
+            let max_l = top[0].1 as f64;
+            let mut sum_e = 0.0f64;
+            let exps: Vec<f64> = top
+                .iter()
+                .map(|&(_, lv)| {
+                    let e = ((lv as f64) - max_l).exp();
+                    sum_e += e;
+                    e
+                })
+                .collect();
+            let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+            out.push(
+                top.iter()
+                    .zip(exps.iter())
+                    .map(|(&(tid, _), &e)| (tid, (e * inv) as f32))
+                    .collect(),
+            );
+        }
+        Ok(out)
+    }
 }
 
 impl Drop for GlimmerVulkan {
