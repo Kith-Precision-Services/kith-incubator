@@ -29,7 +29,9 @@ use safetensors::tensor::{Dtype as StDtype, TensorView};
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
-use crate::glimmer::body::{rms_norm_forward, Bf16Mat, GlimmerBackend, GlimmerLora};
+use crate::glimmer::body::{
+    par_for, parallel_workers, rms_norm_forward, Bf16Mat, GlimmerBackend, GlimmerLora,
+};
 use crate::glimmer::sit::{update_slice, GlimmerSitConfig};
 use crate::glimmer::solospec::{
     build_glimmer_draft_canvas, forward_solospec_draft_batch_inner, BlockMaskMode, DraftBatchItem,
@@ -160,7 +162,7 @@ pub struct LiteTreeSample {
 }
 
 /// Read-only token embedding lookup abstraction (supports BF16 `Bf16Mat` or F32 slices).
-pub trait TokenEmbedReader {
+pub trait TokenEmbedReader: Sync {
     fn embed_dim(&self) -> usize;
     fn read_row_f64(&self, token_id: u32, dst: &mut [f64]) -> bool;
 }
@@ -789,6 +791,25 @@ impl LiteTreeGrads {
         self.mlp_b2 = 0.0;
     }
 
+    pub fn add_assign(&mut self, other: &LiteTreeGrads) {
+        let add = |dst: &mut [f64], src: &[f64]| {
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                *d += s;
+            }
+        };
+        self.tau += other.tau;
+        add(&mut self.w_parent, &other.w_parent);
+        add(&mut self.b_parent, &other.b_parent);
+        add(&mut self.w_child, &other.w_child);
+        add(&mut self.b_child, &other.b_child);
+        add(&mut self.w_ctx, &other.w_ctx);
+        add(&mut self.b_ctx, &other.b_ctx);
+        add(&mut self.mlp_w1, &other.mlp_w1);
+        add(&mut self.mlp_b1, &other.mlp_b1);
+        add(&mut self.mlp_w2, &other.mlp_w2);
+        self.mlp_b2 += other.mlp_b2;
+    }
+
     pub fn norm_sq(&self) -> f64 {
         let sum_sq = |s: &[f64]| s.iter().map(|&v| v * v).sum::<f64>();
         self.tau * self.tau
@@ -841,6 +862,17 @@ impl LiteTreeAdamW {
         cfg: &GlimmerSitConfig,
         scale: f64,
     ) {
+        self.apply_with_bilinear_scale(head, grads, cfg, scale, 1.0);
+    }
+
+    pub fn apply_with_bilinear_scale(
+        &mut self,
+        head: &mut SoloSpecLiteTreeHead,
+        grads: &LiteTreeGrads,
+        cfg: &GlimmerSitConfig,
+        scale: f64,
+        bilinear_lr_scale: f64,
+    ) {
         self.step += 1;
         let t = self.step as f64;
         let b1 = cfg.beta1;
@@ -860,13 +892,22 @@ impl LiteTreeAdamW {
             weight_decay: 0.0,
             ..cfg.clone()
         };
+        let bi_cfg = GlimmerSitConfig {
+            lr: cfg.lr * bilinear_lr_scale,
+            ..cfg.clone()
+        };
+        let bi_no_wd = GlimmerSitConfig {
+            lr: cfg.lr * bilinear_lr_scale,
+            weight_decay: 0.0,
+            ..cfg.clone()
+        };
         update_slice(&mut tau_arr, &[grads.tau], &mut self.m_tau, &mut self.v_tau, eff, &no_wd, b1, b2, bc1, bc2);
-        update_slice(&mut head.w_parent, &grads.w_parent, &mut self.m_wp, &mut self.v_wp, eff, cfg, b1, b2, bc1, bc2);
-        update_slice(&mut head.b_parent, &grads.b_parent, &mut self.m_bp, &mut self.v_bp, eff, &no_wd, b1, b2, bc1, bc2);
-        update_slice(&mut head.w_child, &grads.w_child, &mut self.m_wc, &mut self.v_wc, eff, cfg, b1, b2, bc1, bc2);
-        update_slice(&mut head.b_child, &grads.b_child, &mut self.m_bc, &mut self.v_bc, eff, &no_wd, b1, b2, bc1, bc2);
-        update_slice(&mut head.w_ctx, &grads.w_ctx, &mut self.m_wctx, &mut self.v_wctx, eff, cfg, b1, b2, bc1, bc2);
-        update_slice(&mut head.b_ctx, &grads.b_ctx, &mut self.m_bctx, &mut self.v_bctx, eff, &no_wd, b1, b2, bc1, bc2);
+        update_slice(&mut head.w_parent, &grads.w_parent, &mut self.m_wp, &mut self.v_wp, eff, &bi_cfg, b1, b2, bc1, bc2);
+        update_slice(&mut head.b_parent, &grads.b_parent, &mut self.m_bp, &mut self.v_bp, eff, &bi_no_wd, b1, b2, bc1, bc2);
+        update_slice(&mut head.w_child, &grads.w_child, &mut self.m_wc, &mut self.v_wc, eff, &bi_cfg, b1, b2, bc1, bc2);
+        update_slice(&mut head.b_child, &grads.b_child, &mut self.m_bc, &mut self.v_bc, eff, &bi_no_wd, b1, b2, bc1, bc2);
+        update_slice(&mut head.w_ctx, &grads.w_ctx, &mut self.m_wctx, &mut self.v_wctx, eff, &bi_cfg, b1, b2, bc1, bc2);
+        update_slice(&mut head.b_ctx, &grads.b_ctx, &mut self.m_bctx, &mut self.v_bctx, eff, &bi_no_wd, b1, b2, bc1, bc2);
         update_slice(&mut head.mlp_w1, &grads.mlp_w1, &mut self.m_mw1, &mut self.v_mw1, eff, cfg, b1, b2, bc1, bc2);
         update_slice(&mut head.mlp_b1, &grads.mlp_b1, &mut self.m_mb1, &mut self.v_mb1, eff, &no_wd, b1, b2, bc1, bc2);
         update_slice(&mut head.mlp_w2, &grads.mlp_w2, &mut self.m_mw2, &mut self.v_mw2, eff, cfg, b1, b2, bc1, bc2);
@@ -896,6 +937,8 @@ pub struct LiteTreeReport {
     pub train_samples: usize,
     pub val_samples: usize,
     pub steps: usize,
+    pub best_step: usize,
+    pub bilinear_lr_scale: f64,
     pub initial_val: LiteTreeMetrics,
     pub final_val: LiteTreeMetrics,
     pub final_val_mlp_only: LiteTreeMetrics,
@@ -911,6 +954,8 @@ pub struct LiteTreeTrainOpts {
     pub steps: usize,
     pub batch_size: usize,
     pub lr: f64,
+    pub bilinear_lr_scale: f64,
+    pub eval_every: usize,
     pub warmup_steps: u64,
     pub grad_clip: f64,
     pub weight_decay: f64,
@@ -922,19 +967,64 @@ pub fn eval_litetree_metrics(
     samples: &[LiteTreeSample],
     embeds: Option<&dyn TokenEmbedReader>,
 ) -> LiteTreeMetrics {
+    let n = samples.len();
+    let work = n.saturating_mul(head.param_count().max(64));
+    let n_workers = parallel_workers(work, n, 65_536);
+    if n_workers <= 1 {
+        let mut sum_nll = 0.0f64;
+        let mut hits = 0usize;
+        let mut sum_rr = 0.0f64;
+        let mut count = 0usize;
+        for s in samples {
+            if let Some((loss, hit, rr)) = head.forward_backward_sample(s, embeds, None) {
+                sum_nll += loss;
+                if hit {
+                    hits += 1;
+                }
+                sum_rr += rr;
+                count += 1;
+            }
+        }
+        let denom = count.max(1) as f64;
+        return LiteTreeMetrics {
+            samples: count,
+            mean_nll: sum_nll / denom,
+            top1_acc: (hits as f64) / denom,
+            mrr: sum_rr / denom,
+        };
+    }
+    let chunk = n.div_ceil(n_workers);
+    let n_ch = n.div_ceil(chunk);
+    let mut partials = vec![(0.0f64, 0usize, 0.0f64, 0usize); n_ch];
+    let p_ptr = partials.as_mut_ptr() as usize;
+    par_for(n_ch, |wi| {
+        let i0 = wi * chunk;
+        let i1 = (i0 + chunk).min(n);
+        let mut sn = 0.0f64;
+        let mut ht = 0usize;
+        let mut sr = 0.0f64;
+        let mut ct = 0usize;
+        for s in &samples[i0..i1] {
+            if let Some((loss, hit, rr)) = head.forward_backward_sample(s, embeds, None) {
+                sn += loss;
+                if hit {
+                    ht += 1;
+                }
+                sr += rr;
+                ct += 1;
+            }
+        }
+        unsafe { *(p_ptr as *mut (f64, usize, f64, usize)).add(wi) = (sn, ht, sr, ct) };
+    });
     let mut sum_nll = 0.0f64;
     let mut hits = 0usize;
     let mut sum_rr = 0.0f64;
     let mut count = 0usize;
-    for s in samples {
-        if let Some((loss, hit, rr)) = head.forward_backward_sample(s, embeds, None) {
-            sum_nll += loss;
-            if hit {
-                hits += 1;
-            }
-            sum_rr += rr;
-            count += 1;
-        }
+    for (sn, ht, sr, ct) in partials {
+        sum_nll += sn;
+        hits += ht;
+        sum_rr += sr;
+        count += ct;
     }
     let denom = count.max(1) as f64;
     LiteTreeMetrics {
@@ -957,6 +1047,9 @@ pub fn train_litetree_samples(
     if train_samples.is_empty() {
         bail!("train_samples must not be empty");
     }
+    if !opts.bilinear_lr_scale.is_finite() || opts.bilinear_lr_scale < 0.0 {
+        bail!("bilinear_lr_scale must be finite and >= 0, got {}", opts.bilinear_lr_scale);
+    }
     let embed_dim = embeds.map(|e| e.embed_dim()).unwrap_or(0);
     let eff_proj = if embed_dim > 0 { opts.proj_dim } else { 0 };
     let eff_hidden = if embed_dim > 0 { hidden_dim } else { 0 };
@@ -969,23 +1062,71 @@ pub fn train_litetree_samples(
     );
     let eval_set = if val_samples.is_empty() { train_samples } else { val_samples };
     let initial_val = eval_litetree_metrics(&head, eval_set, embeds);
+    let mut best_head = head.clone();
+    let mut best_val = initial_val.clone();
+    let mut best_step = 0usize;
 
     let mut opt = LiteTreeAdamW::zeros_like(&head);
     let mut grads = head.zero_grad();
     let mut rng = ChaCha8Rng::seed_from_u64(opts.seed ^ 0x4C17_E7EE_0000_0001);
     let bs = opts.batch_size.max(1);
+    let eval_every = if opts.eval_every > 0 {
+        opts.eval_every
+    } else {
+        (opts.steps / 8).clamp(1, 25)
+    };
+    let work = bs.saturating_mul(head.param_count().max(64));
+    let n_workers = parallel_workers(work, bs, 65_536);
+    let mut worker_grads: Vec<LiteTreeGrads> =
+        (0..n_workers).map(|_| head.zero_grad()).collect();
+    let mut worker_stats: Vec<(f64, usize)> = vec![(0.0, 0); n_workers];
+    let mut batch_indices = Vec::with_capacity(bs);
 
     for step in 1..=opts.steps {
+        batch_indices.clear();
+        for _ in 0..bs {
+            batch_indices.push((rng.next_u64() as usize) % train_samples.len());
+        }
         grads.clear();
         let mut used = 0usize;
         let mut sum_loss = 0.0f64;
-        for _ in 0..bs {
-            let idx = (rng.next_u64() as usize) % train_samples.len();
-            if let Some((loss, _, _)) =
-                head.forward_backward_sample(&train_samples[idx], embeds, Some(&mut grads))
-            {
-                sum_loss += loss;
-                used += 1;
+        if n_workers <= 1 {
+            for &idx in &batch_indices {
+                if let Some((loss, _, _)) =
+                    head.forward_backward_sample(&train_samples[idx], embeds, Some(&mut grads))
+                {
+                    sum_loss += loss;
+                    used += 1;
+                }
+            }
+        } else {
+            let chunk = bs.div_ceil(n_workers);
+            let n_ch = bs.div_ceil(chunk);
+            let head_ref = &head;
+            let idx_ref = batch_indices.as_slice();
+            let wg_ptr = worker_grads.as_mut_ptr() as usize;
+            let ws_ptr = worker_stats.as_mut_ptr() as usize;
+            par_for(n_ch, |wi| {
+                let i0 = wi * chunk;
+                let i1 = (i0 + chunk).min(bs);
+                let g_loc = unsafe { &mut *(wg_ptr as *mut LiteTreeGrads).add(wi) };
+                g_loc.clear();
+                let mut ls = 0.0f64;
+                let mut us = 0usize;
+                for &idx in &idx_ref[i0..i1] {
+                    if let Some((loss, _, _)) =
+                        head_ref.forward_backward_sample(&train_samples[idx], embeds, Some(g_loc))
+                    {
+                        ls += loss;
+                        us += 1;
+                    }
+                }
+                unsafe { *(ws_ptr as *mut (f64, usize)).add(wi) = (ls, us) };
+            });
+            for wi in 0..n_ch {
+                grads.add_assign(&worker_grads[wi]);
+                sum_loss += worker_stats[wi].0;
+                used += worker_stats[wi].1;
             }
         }
         if used == 0 {
@@ -998,36 +1139,60 @@ pub fn train_litetree_samples(
             weight_decay: opts.weight_decay,
             ..Default::default()
         };
-        opt.apply(&mut head, &grads, &scfg, 1.0 / (used as f64));
-        if step == 1 || step == opts.steps || step % (opts.steps / 10).max(1) == 0 {
+        opt.apply_with_bilinear_scale(
+            &mut head,
+            &grads,
+            &scfg,
+            1.0 / (used as f64),
+            opts.bilinear_lr_scale,
+        );
+        let do_eval = step % eval_every == 0 || step == opts.steps;
+        let train_loss = sum_loss / (used as f64);
+        if do_eval {
+            let v = eval_litetree_metrics(&head, eval_set, embeds);
+            if v.mean_nll.is_finite() && v.mean_nll < best_val.mean_nll {
+                best_val = v.clone();
+                best_head = head.clone();
+                best_step = step;
+            }
             eprintln!(
-                "glimmer-litetree-train step={step}/{} lr={lr_step:.2e} loss={:.4} tau={:.3}",
+                "glimmer-litetree-train step={step}/{} lr={lr_step:.2e} bi_lr={:.2e} loss={train_loss:.4} val_nll={:.4} best_nll={:.4} (step {best_step}) tau={:.3}",
                 opts.steps,
-                sum_loss / (used as f64),
+                lr_step * opts.bilinear_lr_scale,
+                v.mean_nll,
+                best_val.mean_nll,
+                head.tau
+            );
+        } else if step == 1 || step % (opts.steps / 10).max(1) == 0 {
+            eprintln!(
+                "glimmer-litetree-train step={step}/{} lr={lr_step:.2e} bi_lr={:.2e} loss={train_loss:.4} tau={:.3}",
+                opts.steps,
+                lr_step * opts.bilinear_lr_scale,
                 head.tau
             );
         }
     }
 
-    let final_val = eval_litetree_metrics(&head, eval_set, embeds);
-    let final_val_mlp_only = eval_litetree_metrics(&head, eval_set, None);
-    head.save_safetensors(out_safetensors)?;
+    let final_val_mlp_only = eval_litetree_metrics(&best_head, eval_set, None);
+    best_head.save_safetensors(out_safetensors)?;
 
     let report = LiteTreeReport {
         ok: true,
         verb: "glimmer-litetree-train".into(),
-        proj_dim: head.proj_dim,
-        mlp_hidden: head.mlp_hidden,
-        embed_dim: head.embed_dim,
-        hidden_dim: head.hidden_dim,
-        param_count: head.param_count(),
+        proj_dim: best_head.proj_dim,
+        mlp_hidden: best_head.mlp_hidden,
+        embed_dim: best_head.embed_dim,
+        hidden_dim: best_head.hidden_dim,
+        param_count: best_head.param_count(),
         train_samples: train_samples.len(),
         val_samples: eval_set.len(),
         steps: opts.steps,
+        best_step,
+        bilinear_lr_scale: opts.bilinear_lr_scale,
         initial_val,
-        final_val,
+        final_val: best_val,
         final_val_mlp_only,
-        tau: head.tau,
+        tau: best_head.tau,
         out_safetensors: out_safetensors.display().to_string(),
         out_config: out_config.map(|p| p.display().to_string()),
     };
@@ -1039,7 +1204,7 @@ pub fn train_litetree_samples(
         }
         std::fs::write(cfg_path, serde_json::to_string_pretty(&report)? + "\n")?;
     }
-    Ok((head, report))
+    Ok((best_head, report))
 }
 
 /// Load pre-extracted `LiteTreeSample` records from a JSONL file.
@@ -1073,6 +1238,7 @@ pub fn collect_litetree_samples_from_cache(
     litetree_top_k: usize,
     mask_token_id: u32,
     pos_offset: usize,
+    blocks_per_prompt: usize,
     carry_top_k: usize,
     mask_anchor_prob: f64,
     max_samples: usize,
@@ -1083,153 +1249,173 @@ pub fn collect_litetree_samples_from_cache(
     let h = draft.cfg.hidden_size;
     let k_cand = litetree_top_k.max(2).min(v);
     let k_top = tcache.meta.top_k;
+    let n_blocks = blocks_per_prompt.max(1);
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut out = Vec::new();
+    let _ = carry_top_k;
 
     for chunk in indices.chunks(8) {
         if out.len() >= max_samples {
             break;
         }
-        let mut loaded = Vec::with_capacity(chunk.len());
-        let mut embeds_list = Vec::with_capacity(chunk.len());
-        let mut tap_vecs = Vec::with_capacity(chunk.len());
-        let mut meta_info = Vec::with_capacity(chunk.len());
-        for &ri in chunk {
+        // Load each prompt's KV/topk once across all `blocks_per_prompt`, ordered by shard.
+        let mut load_order: Vec<usize> = (0..chunk.len()).collect();
+        load_order.sort_by_key(|&i| tcache.shard_for_row(tcache.meta.rows[chunk[i]].row_index));
+        let mut cached_slots = vec![None; chunk.len()];
+        for ci in load_order {
+            let ri = chunk[ci];
             let rmeta = &tcache.meta.rows[ri];
             let end_pos = rmeta.p0 + rmeta.n_pos;
-            let pos = (rmeta.p0 + pos_offset).min(end_pos.saturating_sub(1));
-            if pos + 1 >= end_pos {
+            if rmeta.p0 + pos_offset + 1 >= end_pos {
                 continue;
             }
             let prefix_kv = tcache.load_row_kv_prefix(rmeta.row_index, end_pos)?;
             let (topk_ids, topk_probs) = tcache.load_row_topk(rmeta.row_index)?;
-            let mask_anchor = mask_anchor_prob > 0.0
-                && ((rng.next_u64() as f64) / (u64::MAX as f64)) < mask_anchor_prob;
-            let bonus_token = if mask_anchor {
-                mask_token_id
-            } else {
-                rmeta.ids[pos]
-            };
-            let prev_carry: Vec<TopKCarry> = Vec::new();
-            let emb = build_glimmer_draft_canvas(
-                &draft.cfg,
-                &draft.embed_tokens,
-                bonus_token,
-                0,
-                block_size,
-                mask_token_id,
-                &prev_carry,
-            )?;
-            if fusion.is_some() {
-                let tv = if pos > 0 {
-                    tcache.load_row_htap_vec(rmeta.row_index, pos - 1)?
-                } else {
-                    vec![0.0f64; tcache.meta.tap_layer_ids.len() * h]
-                };
-                tap_vecs.push(tv);
-            }
-            embeds_list.push(emb);
-            loaded.push(prefix_kv);
-            meta_info.push((rmeta, pos, end_pos, topk_ids, topk_probs));
+            cached_slots[ci] = Some((rmeta, end_pos, prefix_kv, topk_ids, topk_probs));
         }
-        if meta_info.is_empty() {
+        let cached_rows: Vec<_> = cached_slots.into_iter().flatten().collect();
+        if cached_rows.is_empty() {
             continue;
         }
-        if let Some(f) = fusion {
-            let (fused, _) = f.forward_batch(&embeds_list, &tap_vecs, block_size)?;
-            embeds_list = fused;
-        }
-        let items: Vec<DraftBatchItem<'_>> = loaded
-            .iter()
-            .zip(meta_info.iter())
-            .enumerate()
-            .map(|(bi, (pkv, (_, pos, _, _, _)))| DraftBatchItem {
-                prefix_kv: Some(pkv),
-                prefix_len: *pos,
-                block_embeds: &embeds_list[bi],
-                block_len: block_size,
-            })
-            .collect();
-        let fcache = forward_solospec_draft_batch_inner(
-            draft,
-            &items,
-            BlockMaskMode::BidirectionalBlock,
-            lora,
-            keep_lora,
-            backend,
-            false,
-            false,
-        )?;
-        let out_normed = rms_norm_forward(
-            &fcache.pre_out_norm,
-            Some(&draft.output_norm),
-            draft.cfg.rms_norm_eps,
-            fcache.total_t,
-            h,
-        );
-        let _ = carry_top_k;
-        for (bi, (rmeta, pos, end_pos, topk_ids, topk_probs)) in meta_info.iter().enumerate() {
-            let eval_b = (*end_pos - *pos).min(block_size);
-            let logits = fcache.item_capped_logits(bi);
-            let row_off = fcache.offsets[bi];
-            for d in 0..eval_b.saturating_sub(1) {
-                if out.len() >= max_samples {
-                    break;
-                }
-                let slot = d + 1;
-                let t_idx = (*pos - rmeta.p0) + slot;
-                if t_idx >= rmeta.n_pos || *pos + slot >= rmeta.ids.len() {
-                    break;
-                }
-                let (_, log_p) = softmax_and_log_softmax(&logits[slot * v..(slot + 1) * v])
-                    .map_err(|e| anyhow::anyhow!("log_softmax: {e}"))?;
-                let mut top: Vec<(u32, f32)> = Vec::with_capacity(k_cand + 1);
-                for (tid, &lp) in log_p.iter().enumerate() {
-                    let lpf = lp as f32;
-                    if top.len() < k_cand || lpf > top.last().map(|x| x.1).unwrap_or(f32::NEG_INFINITY) {
-                        let ins = top
-                            .binary_search_by(|a| {
-                                lpf.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
-                            })
-                            .unwrap_or_else(|e| e);
-                        top.insert(ins, (tid as u32, lpf));
-                        if top.len() > k_cand {
-                            top.pop();
-                        }
-                    }
-                }
-                let teacher_slice_ids = &topk_ids[t_idx * k_top..(t_idx + 1) * k_top];
-                let teacher_slice_p = &topk_probs[t_idx * k_top..(t_idx + 1) * k_top];
-                let target_tok = teacher_slice_ids[0];
-                let cand_tokens: Vec<u32> = top.iter().map(|&(t, _)| t).collect();
-                let cand_log_q: Vec<f32> = top.iter().map(|&(_, lp)| lp).collect();
-                let mut cand_target_probs = vec![0.0f32; cand_tokens.len()];
-                let mut any_hit = false;
-                for (ci, &ct) in cand_tokens.iter().enumerate() {
-                    if let Some(ti) = teacher_slice_ids.iter().position(|&id| id == ct) {
-                        cand_target_probs[ci] = teacher_slice_p[ti];
-                        if teacher_slice_p[ti] > 0.0 {
-                            any_hit = true;
-                        }
-                    }
-                }
-                if !any_hit {
+
+        for blk in 0..n_blocks {
+            if out.len() >= max_samples {
+                break;
+            }
+            let mut embeds_list = Vec::with_capacity(cached_rows.len());
+            let mut tap_vecs = Vec::with_capacity(cached_rows.len());
+            let mut active_info = Vec::with_capacity(cached_rows.len());
+            for (row_slot, &(rmeta, end_pos, _, _, _)) in cached_rows.iter().enumerate() {
+                let pos = rmeta.p0 + pos_offset + blk * block_size;
+                if pos + 1 >= end_pos {
                     continue;
                 }
-                let h_row = &out_normed[(row_off + slot) * h..(row_off + slot + 1) * h];
-                let hidden_bf16: Vec<u16> = h_row
-                    .iter()
-                    .map(|&x| bf16::from_f32(x as f32).to_bits())
-                    .collect();
-                out.push(LiteTreeSample {
-                    parent_token: rmeta.ids[*pos + d],
-                    draft_depth: d + 1,
-                    cand_tokens,
-                    cand_log_q,
-                    cand_target_probs,
-                    target_token: Some(target_tok),
-                    hidden_bf16,
-                });
+                let mask_anchor = mask_anchor_prob > 0.0
+                    && ((rng.next_u64() as f64) / (u64::MAX as f64)) < mask_anchor_prob;
+                let bonus_token = if mask_anchor {
+                    mask_token_id
+                } else {
+                    rmeta.ids[pos]
+                };
+                let prev_carry: Vec<TopKCarry> = Vec::new();
+                let emb = build_glimmer_draft_canvas(
+                    &draft.cfg,
+                    &draft.embed_tokens,
+                    bonus_token,
+                    0,
+                    block_size,
+                    mask_token_id,
+                    &prev_carry,
+                )?;
+                if fusion.is_some() {
+                    let tv = if pos > 0 {
+                        tcache.load_row_htap_vec(rmeta.row_index, pos - 1)?
+                    } else {
+                        vec![0.0f64; tcache.meta.tap_layer_ids.len() * h]
+                    };
+                    tap_vecs.push(tv);
+                }
+                embeds_list.push(emb);
+                active_info.push((row_slot, pos));
+            }
+            if active_info.is_empty() {
+                break;
+            }
+            if let Some(f) = fusion {
+                let (fused, _) = f.forward_batch(&embeds_list, &tap_vecs, block_size)?;
+                embeds_list = fused;
+            }
+            let items: Vec<DraftBatchItem<'_>> = active_info
+                .iter()
+                .enumerate()
+                .map(|(bi, &(row_slot, pos))| DraftBatchItem {
+                    prefix_kv: Some(&cached_rows[row_slot].2),
+                    prefix_len: pos,
+                    block_embeds: &embeds_list[bi],
+                    block_len: block_size,
+                })
+                .collect();
+            let fcache = forward_solospec_draft_batch_inner(
+                draft,
+                &items,
+                BlockMaskMode::BidirectionalBlock,
+                lora,
+                keep_lora,
+                backend,
+                false,
+                false,
+            )?;
+            let out_normed = rms_norm_forward(
+                &fcache.pre_out_norm,
+                Some(&draft.output_norm),
+                draft.cfg.rms_norm_eps,
+                fcache.total_t,
+                h,
+            );
+            for (bi, &(row_slot, pos)) in active_info.iter().enumerate() {
+                let &(rmeta, end_pos, _, ref topk_ids, ref topk_probs) = &cached_rows[row_slot];
+                let eval_b = (end_pos - pos).min(block_size);
+                let logits = fcache.item_capped_logits(bi);
+                let row_off = fcache.offsets[bi];
+                for d in 0..eval_b.saturating_sub(1) {
+                    if out.len() >= max_samples {
+                        break;
+                    }
+                    let slot = d + 1;
+                    let t_idx = (pos - rmeta.p0) + slot;
+                    if t_idx >= rmeta.n_pos || pos + slot >= rmeta.ids.len() {
+                        break;
+                    }
+                    let (_, log_p) = softmax_and_log_softmax(&logits[slot * v..(slot + 1) * v])
+                        .map_err(|e| anyhow::anyhow!("log_softmax: {e}"))?;
+                    let mut top: Vec<(u32, f32)> = Vec::with_capacity(k_cand + 1);
+                    for (tid, &lp) in log_p.iter().enumerate() {
+                        let lpf = lp as f32;
+                        if top.len() < k_cand || lpf > top.last().map(|x| x.1).unwrap_or(f32::NEG_INFINITY) {
+                            let ins = top
+                                .binary_search_by(|a| {
+                                    lpf.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .unwrap_or_else(|e| e);
+                            top.insert(ins, (tid as u32, lpf));
+                            if top.len() > k_cand {
+                                top.pop();
+                            }
+                        }
+                    }
+                    let teacher_slice_ids = &topk_ids[t_idx * k_top..(t_idx + 1) * k_top];
+                    let teacher_slice_p = &topk_probs[t_idx * k_top..(t_idx + 1) * k_top];
+                    let target_tok = teacher_slice_ids[0];
+                    let cand_tokens: Vec<u32> = top.iter().map(|&(t, _)| t).collect();
+                    let cand_log_q: Vec<f32> = top.iter().map(|&(_, lp)| lp).collect();
+                    let mut cand_target_probs = vec![0.0f32; cand_tokens.len()];
+                    let mut any_hit = false;
+                    for (ci, &ct) in cand_tokens.iter().enumerate() {
+                        if let Some(ti) = teacher_slice_ids.iter().position(|&id| id == ct) {
+                            cand_target_probs[ci] = teacher_slice_p[ti];
+                            if teacher_slice_p[ti] > 0.0 {
+                                any_hit = true;
+                            }
+                        }
+                    }
+                    if !any_hit {
+                        continue;
+                    }
+                    let h_row = &out_normed[(row_off + slot) * h..(row_off + slot + 1) * h];
+                    let hidden_bf16: Vec<u16> = h_row
+                        .iter()
+                        .map(|&x| bf16::from_f32(x as f32).to_bits())
+                        .collect();
+                    out.push(LiteTreeSample {
+                        parent_token: rmeta.ids[pos + d],
+                        draft_depth: d + 1,
+                        cand_tokens,
+                        cand_log_q,
+                        cand_target_probs,
+                        target_token: Some(target_tok),
+                        hidden_bf16,
+                    });
+                }
             }
         }
     }
@@ -1266,14 +1452,17 @@ pub struct GlimmerLitetreeTrainCli {
     pub mask_token_id: u32,
     #[arg(long, default_value_t = 0)]
     pub pos_offset: usize,
+    /// Number of non-overlapping blocks sampled per prompt (`pos_offset + blk * block_size`)
+    #[arg(long, default_value_t = 4)]
+    pub blocks_per_prompt: usize,
     #[arg(long, default_value_t = DEFAULT_SOLOSPEC_CARRY_TOP_K)]
     pub carry_top_k: usize,
     #[arg(long, default_value_t = 0.0)]
     pub mask_anchor_prob: f64,
     #[arg(long, default_value_t = 16_384)]
     pub max_samples: usize,
-    /// Bilinear projection width (`proj_dim = 256` -> ~5.1M params on D=6656)
-    #[arg(long, default_value_t = 256)]
+    /// Bilinear projection width (`proj_dim = 64` -> ~1.28M params on D=6656)
+    #[arg(long, default_value_t = 64)]
     pub proj_dim: usize,
     #[arg(long, default_value_t = 64)]
     pub mlp_hidden: usize,
@@ -1281,8 +1470,14 @@ pub struct GlimmerLitetreeTrainCli {
     pub steps: usize,
     #[arg(long, default_value_t = 64)]
     pub batch_size: usize,
-    #[arg(long, default_value_t = 1e-3)]
+    #[arg(long, default_value_t = 3e-4)]
     pub lr: f64,
+    /// LR multiplier for bilinear tensors (`w_parent/w_child/w_ctx/b_*`) relative to `--lr`
+    #[arg(long, default_value_t = 0.05)]
+    pub bilinear_lr_scale: f64,
+    /// Evaluate `val_nll` every N steps and save the best checkpoint (`0` = auto)
+    #[arg(long, default_value_t = 25)]
+    pub eval_every: usize,
     #[arg(long, default_value_t = 10)]
     pub warmup_steps: u64,
     #[arg(long, default_value_t = 1.0)]
@@ -1560,6 +1755,8 @@ mod tests {
             steps: 80,
             batch_size: 4,
             lr: 5e-2,
+            bilinear_lr_scale: 1.0,
+            eval_every: 20,
             warmup_steps: 5,
             grad_clip: 1.0,
             weight_decay: 0.0,
@@ -1593,5 +1790,69 @@ mod tests {
         ] {
             assert!(names.contains(&key), "missing key {key} in {names:?}");
         }
+    }
+
+    #[test]
+    fn litetree_bilinear_lr_scale_and_best_val_guard() {
+        let emb = synth_embed(16, 16, 7);
+        let samples: Vec<LiteTreeSample> = (0..16u32)
+            .map(|i| LiteTreeSample {
+                parent_token: i,
+                draft_depth: 1 + (i as usize % 4),
+                cand_tokens: vec![(i + 1) % 16, (i + 2) % 16, (i + 3) % 16, (i + 4) % 16],
+                cand_log_q: vec![-0.4, -1.3, -2.1, -3.0],
+                cand_target_probs: vec![0.1, 0.7, 0.15, 0.05],
+                target_token: Some((i + 2) % 16),
+                hidden_bf16: vec![0; 16],
+            })
+            .collect();
+        let td = tempfile::tempdir().unwrap();
+        let out_a = td.path().join("frozen_bi.safetensors");
+        let opts_frozen = LiteTreeTrainOpts {
+            proj_dim: 16,
+            mlp_hidden: 16,
+            steps: 10,
+            batch_size: 16,
+            lr: 5e-2,
+            bilinear_lr_scale: 0.0,
+            eval_every: 5,
+            warmup_steps: 1,
+            grad_clip: 1.0,
+            weight_decay: 0.0,
+            seed: 123,
+        };
+        let init = SoloSpecLiteTreeHead::init_zero_invariant(16, 16, 16, 16, 123);
+        let (h_f, r_f) =
+            train_litetree_samples(&samples, &samples, Some(&emb), 16, &opts_frozen, &out_a, None)
+                .unwrap();
+        assert_eq!(h_f.w_parent, init.w_parent, "bilinear w_parent moved despite bilinear_lr_scale=0");
+        assert_eq!(h_f.w_child, init.w_child, "bilinear w_child moved despite bilinear_lr_scale=0");
+        assert_eq!(h_f.w_ctx, init.w_ctx, "bilinear w_ctx moved despite bilinear_lr_scale=0");
+        assert!(r_f.final_val.mean_nll <= r_f.initial_val.mean_nll + 1e-12);
+
+        // Explosive LR must still never save a head worse than step 0, and parallel execution is deterministic.
+        let opts_big = LiteTreeTrainOpts {
+            proj_dim: 64,
+            mlp_hidden: 16,
+            steps: 12,
+            batch_size: 64,
+            lr: 5.0,
+            bilinear_lr_scale: 1.0,
+            eval_every: 4,
+            warmup_steps: 0,
+            grad_clip: 0.0,
+            weight_decay: 0.0,
+            seed: 77,
+        };
+        let out_b1 = td.path().join("big1.safetensors");
+        let out_b2 = td.path().join("big2.safetensors");
+        let (h1, r1) =
+            train_litetree_samples(&samples, &samples, Some(&emb), 16, &opts_big, &out_b1, None).unwrap();
+        let (h2, r2) =
+            train_litetree_samples(&samples, &samples, Some(&emb), 16, &opts_big, &out_b2, None).unwrap();
+        assert!(r1.final_val.mean_nll <= r1.initial_val.mean_nll + 1e-12);
+        assert_eq!(r1.best_step, r2.best_step);
+        assert_eq!(r1.final_val.mean_nll, r2.final_val.mean_nll);
+        assert_eq!(h1.w_parent, h2.w_parent);
     }
 }

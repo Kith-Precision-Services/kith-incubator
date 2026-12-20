@@ -5323,10 +5323,10 @@ mod tests {
         }
         // Verify LiteTree collection also traverses across both shards identically.
         let s1 = crate::glimmer::litetree::collect_litetree_samples_from_cache(
-            &draft, &tc_single, &[0, 1, 2, 3], Some(&lora_s), None, None, 4, 8, 0, 0, 4, 0.0, 64, 9, GlimmerBackend::Cpu,
+            &draft, &tc_single, &[0, 1, 2, 3], Some(&lora_s), None, None, 4, 8, 0, 0, 2, 4, 0.0, 64, 9, GlimmerBackend::Cpu,
         ).unwrap();
         let s2 = crate::glimmer::litetree::collect_litetree_samples_from_cache(
-            &draft, &tc_parent, &[0, 1, 2, 3], Some(&lora_p), None, None, 4, 8, 0, 0, 4, 0.0, 64, 9, GlimmerBackend::Cpu,
+            &draft, &tc_parent, &[0, 1, 2, 3], Some(&lora_p), None, None, 4, 8, 0, 0, 2, 4, 0.0, 64, 9, GlimmerBackend::Cpu,
         ).unwrap();
         assert_eq!(s1.len(), s2.len());
         for (a, b) in s1.iter().zip(&s2) {
