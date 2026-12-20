@@ -89,6 +89,7 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
         "glimmer_bf16_mm_t_skinny", "glimmer_bf16_mm_dx_skinny", "glimmer_bf16_mm_dx_reduce",
         "glimmer_bf16_mm_t_tile", "glimmer_bf16_mm_dx_tile",
         "glimmer_head_softcap_argmax", "glimmer_head_loss_stats", "glimmer_head_loss_grad",
+        "glimmer_head_topk",
     ];
 
     let mut jobs: Vec<(String, String, bool)> = Vec::new();

@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+// Exact per-row top-K softmax over GPU-resident post-softcap logits `[total_t, vocab]`.
+// One workgroup of 256 threads processes one requested row from `req_rows[]` using
+// lexicographic `(val desc, idx asc)` selection (skipping NaN/Inf), then computes softmax
+// strictly over the selected top-K entries (matching `TopKCarry::from_logits_f64`).
+// Writes `0xFFFFFFFFu` / `0.0` sentinels for missing slots when fewer than `top_k` values are finite.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf {
+    float logits[];
+};
+
+layout(std430, binding = 1) readonly buffer ReqRowsBuf {
+    uint req_rows[];
+};
+
+layout(std430, binding = 2) writeonly buffer OutIdsBuf {
+    uint out_ids[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutProbsBuf {
+    float out_probs[];
+};
+
+layout(push_constant) uniform Params {
+    uint n_rows;
+    uint vocab;
+    uint top_k;
+} p;
+
+const uint MAX_TOP_K = 32u;
+const uint SENTINEL_ID = 0xFFFFFFFFu;
+const float NEG_MAX = -3.402823466e+38;
+
+shared float s_val[256];
+shared uint s_idx[256];
+shared uint s_found[256];
+shared float s_win_v[MAX_TOP_K];
+shared uint s_win_i[MAX_TOP_K];
+
+void main() {
+    uint wi = gl_WorkGroupID.x;
+    if (wi >= p.n_rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint k = min(p.top_k, min(p.vocab, MAX_TOP_K));
+    uint out_base = wi * p.top_k;
+    if (k == 0u) {
+        if (tid < p.top_k) {
+            out_ids[out_base + tid] = SENTINEL_ID;
+            out_probs[out_base + tid] = 0.0;
+        }
+        return;
+    }
+    uint row = req_rows[wi];
+    uint base = row * p.vocab;
+
+    float prev_v = 0.0;
+    uint prev_i = 0u;
+    uint found_k = 0u;
+
+    for (uint r = 0u; r < k; ++r) {
+        float best_v = NEG_MAX;
+        uint best_i = SENTINEL_ID;
+        uint found = 0u;
+
+        for (uint c = tid; c < p.vocab; c += 256u) {
+            float val = logits[base + c];
+            if (isnan(val) || isinf(val)) {
+                continue;
+            }
+            if (r > 0u) {
+                if (val > prev_v || (val == prev_v && c <= prev_i)) {
+                    continue;
+                }
+            }
+            if (found == 0u || val > best_v || (val == best_v && c < best_i)) {
+                best_v = val;
+                best_i = c;
+                found = 1u;
+            }
+        }
+
+        s_val[tid] = best_v;
+        s_idx[tid] = best_i;
+        s_found[tid] = found;
+        barrier();
+
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                uint of = s_found[tid + stride];
+                uint cf = s_found[tid];
+                if (of != 0u) {
+                    float ov = s_val[tid + stride];
+                    uint oi = s_idx[tid + stride];
+                    float cv = s_val[tid];
+                    uint ci = s_idx[tid];
+                    if (cf == 0u || ov > cv || (ov == cv && oi < ci)) {
+                        s_val[tid] = ov;
+                        s_idx[tid] = oi;
+                        s_found[tid] = 1u;
+                    }
+                }
+            }
+            barrier();
+        }
+
+        if (s_found[0] == 0u) {
+            break;
+        }
+        prev_v = s_val[0];
+        prev_i = s_idx[0];
+        if (tid == 0u) {
+            s_win_v[r] = prev_v;
+            s_win_i[r] = prev_i;
+        }
+        found_k = r + 1u;
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float sum_e = 0.0;
+        if (found_k > 0u) {
+            float max_l = s_win_v[0];
+            for (uint r = 0u; r < found_k; ++r) {
+                sum_e += exp(s_win_v[r] - max_l);
+            }
+            float inv = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+            for (uint r = 0u; r < found_k; ++r) {
+                out_ids[out_base + r] = s_win_i[r];
+                out_probs[out_base + r] = exp(s_win_v[r] - max_l) * inv;
+            }
+        }
+        for (uint r = found_k; r < p.top_k; ++r) {
+            out_ids[out_base + r] = SENTINEL_ID;
+            out_probs[out_base + r] = 0.0;
+        }
+    }
+}

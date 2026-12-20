@@ -70,6 +70,7 @@ pub mod spv {
     pub const GLIMMER_HEAD_SOFTCAP_ARGMAX: &[u8] = spv!("glimmer_head_softcap_argmax");
     pub const GLIMMER_HEAD_LOSS_STATS: &[u8] = spv!("glimmer_head_loss_stats");
     pub const GLIMMER_HEAD_LOSS_GRAD: &[u8] = spv!("glimmer_head_loss_grad");
+    pub const GLIMMER_HEAD_TOPK: &[u8] = spv!("glimmer_head_topk");
 }
 
 /// The one device (P4's `Gpu`), opened once, with M2's buffers, pipelines and recorder on it.

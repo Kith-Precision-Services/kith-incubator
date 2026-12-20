@@ -1142,6 +1142,31 @@ pub(crate) fn forward_solospec_draft_batch_inner(
     keep_bwd_cache: bool,
     resident_head: bool,
 ) -> Result<DraftForwardCache> {
+    forward_solospec_draft_batch_impl(
+        draft,
+        items,
+        mask_mode,
+        lora,
+        keep_lora,
+        backend,
+        keep_bwd_cache,
+        resident_head,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_solospec_draft_batch_impl(
+    draft: &GlimmerDraftBody,
+    items: &[DraftBatchItem<'_>],
+    mask_mode: BlockMaskMode,
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+    keep_bwd_cache: bool,
+    resident_head: bool,
+    mut prof: Option<&mut StepProfile>,
+) -> Result<DraftForwardCache> {
     let cfg = &draft.cfg;
     let h = cfg.hidden_size;
     if items.is_empty() {
@@ -1185,12 +1210,43 @@ pub(crate) fn forward_solospec_draft_batch_inner(
         let ll = lora.map(|a| &a.layers[phys_l]);
         let kl = keep_lora.map(|a| &a.layers[phys_l]);
         let inp_sa = x;
+        let t_norm = prof.as_ref().map(|_| std::time::Instant::now());
         let attn_inp = rms_norm_forward(&inp_sa, Some(&layer.input_norm), cfg.rms_norm_eps, total_t, h);
+        if let (Some(t0), Some(ref mut p)) = (t_norm, prof.as_deref_mut()) {
+            p.fwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
-        let mut q = layer.q_proj.matmul_t_on(&attn_inp, total_t, backend)?;
-        let mut k = layer.k_proj.matmul_t_on(&attn_inp, total_t, backend)?;
-        let mut v_blk = layer.v_proj.matmul_t_on(&attn_inp, total_t, backend)?;
-        let mut gate_pre = layer.gate_proj.matmul_t_on(&attn_inp, total_t, backend)?;
+        let t_mm = prof.as_ref().map(|_| std::time::Instant::now());
+        let (mut q, mut k, mut v_blk, mut gate_pre) = match backend {
+            GlimmerBackend::Vulkan(vk) => {
+                let mut outs = vk.matmul_t_multi(
+                    &attn_inp,
+                    &[
+                        (&layer.q_proj.data, layer.q_proj.out_dim),
+                        (&layer.k_proj.data, layer.k_proj.out_dim),
+                        (&layer.v_proj.data, layer.v_proj.out_dim),
+                        (&layer.gate_proj.data, layer.gate_proj.out_dim),
+                    ],
+                    total_t,
+                    h,
+                )?;
+                let gate_pre = outs.pop().unwrap();
+                let v_blk = outs.pop().unwrap();
+                let k = outs.pop().unwrap();
+                let q = outs.pop().unwrap();
+                (q, k, v_blk, gate_pre)
+            }
+            _ => (
+                layer.q_proj.matmul_t_on(&attn_inp, total_t, backend)?,
+                layer.k_proj.matmul_t_on(&attn_inp, total_t, backend)?,
+                layer.v_proj.matmul_t_on(&attn_inp, total_t, backend)?,
+                layer.gate_proj.matmul_t_on(&attn_inp, total_t, backend)?,
+            ),
+        };
+        if let (Some(t0), Some(ref mut p)) = (t_mm, prof.as_deref_mut()) {
+            p.fwd_mm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_lora = prof.as_ref().map(|_| std::time::Instant::now());
         for src in [ll, kl].into_iter().flatten() {
             if let Some(m) = &src.q {
                 m.add_forward(&attn_inp, total_t, &mut q);
@@ -1205,7 +1261,11 @@ pub(crate) fn forward_solospec_draft_batch_inner(
                 m.add_forward(&attn_inp, total_t, &mut gate_pre);
             }
         }
+        if let (Some(t0), Some(ref mut p)) = (t_lora, prof.as_deref_mut()) {
+            p.fwd_lora_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_attn = prof.as_ref().map(|_| std::time::Instant::now());
         let mut qr = rms_norm_forward(&q, None, cfg.rms_norm_eps, total_t * n_heads, hd);
         for s in &mut qr {
             *s *= cfg.qk_scale_factor;
@@ -1322,42 +1382,79 @@ pub(crate) fn forward_solospec_draft_batch_inner(
         if n_items <= 1 {
             run_attn_item(prefix_lens[0], block_lens[0], &qr, &k_all_vec[0], &v_all_vec[0], &mut attn_out);
         } else {
-            let mut out_rem = attn_out.as_mut_slice();
-            let mut slices = Vec::with_capacity(n_items);
-            for gi in 0..n_items {
+            let out_ptr = attn_out.as_mut_ptr() as usize;
+            par_for(n_items, |gi| {
                 let b_len = block_lens[gi];
                 let off = offsets[gi];
-                let (os, rest) = out_rem.split_at_mut(b_len * qd);
-                out_rem = rest;
-                slices.push((
+                let os = unsafe {
+                    std::slice::from_raw_parts_mut((out_ptr as *mut f64).add(off * qd), b_len * qd)
+                };
+                run_attn_item(
                     prefix_lens[gi],
                     b_len,
                     &qr[off * qd..(off + b_len) * qd],
                     k_all_vec[gi].as_slice(),
                     v_all_vec[gi].as_slice(),
                     os,
-                ));
-            }
-            std::thread::scope(|sc| {
-                for (p_len, b_len, qr_s, ka, va, os) in slices {
-                    sc.spawn(move || run_attn_item(p_len, b_len, qr_s, ka, va, os));
-                }
+                );
             });
         }
+        if let (Some(t0), Some(ref mut p)) = (t_attn, prof.as_deref_mut()) {
+            p.fwd_attn_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_norm2 = prof.as_ref().map(|_| std::time::Instant::now());
         let (gate, gated) = par_gate_gated_fwd(&attn_out, &gate_pre);
+        if let (Some(t0), Some(ref mut p)) = (t_norm2, prof.as_deref_mut()) {
+            p.fwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_mm_o = prof.as_ref().map(|_| std::time::Instant::now());
         let mut ao = layer.o_proj.matmul_t_on(&gated, total_t, backend)?;
+        if let (Some(t0), Some(ref mut p)) = (t_mm_o, prof.as_deref_mut()) {
+            p.fwd_mm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_lora_o = prof.as_ref().map(|_| std::time::Instant::now());
         for src in [ll, kl].into_iter().flatten() {
             if let Some(m) = &src.o {
                 m.add_forward(&gated, total_t, &mut ao);
             }
         }
+        if let (Some(t0), Some(ref mut p)) = (t_lora_o, prof.as_deref_mut()) {
+            p.fwd_lora_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_norm3 = prof.as_ref().map(|_| std::time::Instant::now());
         let ao_norm = rms_norm_forward(&ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, total_t, h);
         let ffn_inp = par_add_vec(&inp_sa, &ao_norm);
 
         let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, total_t, h);
-        let mut fg = layer.ff_gate_proj.matmul_t_on(&fn_in, total_t, backend)?;
-        let mut fu = layer.ff_up_proj.matmul_t_on(&fn_in, total_t, backend)?;
+        if let (Some(t0), Some(ref mut p)) = (t_norm3, prof.as_deref_mut()) {
+            p.fwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_mm_ff = prof.as_ref().map(|_| std::time::Instant::now());
+        let (mut fg, mut fu) = match backend {
+            GlimmerBackend::Vulkan(vk) => {
+                let mut outs = vk.matmul_t_multi(
+                    &fn_in,
+                    &[
+                        (&layer.ff_gate_proj.data, layer.ff_gate_proj.out_dim),
+                        (&layer.ff_up_proj.data, layer.ff_up_proj.out_dim),
+                    ],
+                    total_t,
+                    h,
+                )?;
+                let fu = outs.pop().unwrap();
+                let fg = outs.pop().unwrap();
+                (fg, fu)
+            }
+            _ => (
+                layer.ff_gate_proj.matmul_t_on(&fn_in, total_t, backend)?,
+                layer.ff_up_proj.matmul_t_on(&fn_in, total_t, backend)?,
+            ),
+        };
+        if let (Some(t0), Some(ref mut p)) = (t_mm_ff, prof.as_deref_mut()) {
+            p.fwd_mm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_lora_ff = prof.as_ref().map(|_| std::time::Instant::now());
         for src in [ll, kl].into_iter().flatten() {
             if let Some(m) = &src.ff_gate {
                 m.add_forward(&fn_in, total_t, &mut fg);
@@ -1366,15 +1463,34 @@ pub(crate) fn forward_solospec_draft_batch_inner(
                 m.add_forward(&fn_in, total_t, &mut fu);
             }
         }
+        if let (Some(t0), Some(ref mut p)) = (t_lora_ff, prof.as_deref_mut()) {
+            p.fwd_lora_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_norm4 = prof.as_ref().map(|_| std::time::Instant::now());
         let fm = par_swiglu_fwd(&fg, &fu);
+        if let (Some(t0), Some(ref mut p)) = (t_norm4, prof.as_deref_mut()) {
+            p.fwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_mm_fd = prof.as_ref().map(|_| std::time::Instant::now());
         let mut fo = layer.ff_down_proj.matmul_t_on(&fm, total_t, backend)?;
+        if let (Some(t0), Some(ref mut p)) = (t_mm_fd, prof.as_deref_mut()) {
+            p.fwd_mm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_lora_fd = prof.as_ref().map(|_| std::time::Instant::now());
         for src in [ll, kl].into_iter().flatten() {
             if let Some(m) = &src.ff_down {
                 m.add_forward(&fm, total_t, &mut fo);
             }
         }
+        if let (Some(t0), Some(ref mut p)) = (t_lora_fd, prof.as_deref_mut()) {
+            p.fwd_lora_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_norm5 = prof.as_ref().map(|_| std::time::Instant::now());
         let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, total_t, h);
         x = par_add_vec(&ffn_inp, &fo_norm);
+        if let (Some(t0), Some(ref mut p)) = (t_norm5, prof.as_deref_mut()) {
+            p.fwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
         if keep_bwd_cache {
             let need_mlp_in = [ll, kl].into_iter().flatten().any(|s| {
@@ -1403,9 +1519,14 @@ pub(crate) fn forward_solospec_draft_batch_inner(
         }
     }
 
+    let t_norm_out = prof.as_ref().map(|_| std::time::Instant::now());
     let out_normed = rms_norm_forward(&x, Some(&draft.output_norm), cfg.rms_norm_eps, total_t, h);
+    if let (Some(t0), Some(ref mut p)) = (t_norm_out, prof.as_deref_mut()) {
+        p.fwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+    }
     let om = cfg.output_multiplier;
     let cap = cfg.final_logit_softcapping;
+    let t_head = prof.as_ref().map(|_| std::time::Instant::now());
     let (capped_logits, vk_head) = match (resident_head, backend) {
         (true, GlimmerBackend::Vulkan(vk)) => {
             let head = vk.head_forward_softcap_argmax(
@@ -1432,6 +1553,9 @@ pub(crate) fn forward_solospec_draft_batch_inner(
             (capped, None)
         }
     };
+    if let (Some(t0), Some(ref mut p)) = (t_head, prof.as_deref_mut()) {
+        p.fwd_head_ms += t0.elapsed().as_secs_f64() * 1e3;
+    }
 
     Ok(DraftForwardCache {
         prefix_lens,
@@ -1621,7 +1745,7 @@ fn backward_solospec_draft_from_dh_with_dx0(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn backward_solospec_draft_from_dh_into(
+fn backward_solospec_draft_from_dh_into_impl(
     draft: &GlimmerDraftBody,
     cache: &DraftForwardCache,
     act_dst_rows: &[usize],
@@ -1631,6 +1755,7 @@ fn backward_solospec_draft_from_dh_into(
     backend: GlimmerBackend<'_>,
     grads: &mut GlimmerLoraGrads,
     want_dx0: bool,
+    mut prof: Option<&mut StepProfile>,
 ) -> Result<Option<Vec<f64>>> {
     let cfg = &draft.cfg;
     let total_t = cache.total_t;
@@ -1686,24 +1811,61 @@ fn backward_solospec_draft_from_dh_into(
         let kl = keep_lora.map(|k| &k.layers[phys_l]);
         let lg = &mut grads.layers[phys_l];
 
+        let t_norm = prof.as_ref().map(|_| std::time::Instant::now());
         let mut d_fo = vec![0.0f64; total_t * h];
         rms_norm_backward(&lc.fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, total_t, h, &d_x, &mut d_fo);
         let mut d_ffn_inp = d_x.clone();
+        if let (Some(t0), Some(ref mut p)) = (t_norm, prof.as_deref_mut()) {
+            p.bwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_mm_fd = prof.as_ref().map(|_| std::time::Instant::now());
         let mut d_fm = vec![0.0f64; total_t * inter];
         layer.ff_down_proj.matmul_add_dx_on(&d_fo, total_t, &mut d_fm, backend)?;
+        if let (Some(t0), Some(ref mut p)) = (t_mm_fd, prof.as_deref_mut()) {
+            p.bwd_mm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_lora_fd = prof.as_ref().map(|_| std::time::Instant::now());
         if let (Some(a), Some(g)) = (&ll.ff_down, &mut lg.ff_down) {
             a.backward(&lc.fm, &d_fo, total_t, &mut d_fm, g);
         }
         if let Some(a) = kl.and_then(|k| k.ff_down.as_ref()) {
             backward_dx_only(a, &lc.fm, &d_fo, &mut d_fm);
         }
+        if let (Some(t0), Some(ref mut p)) = (t_lora_fd, prof.as_deref_mut()) {
+            p.bwd_lora_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_sw = prof.as_ref().map(|_| std::time::Instant::now());
         let (d_fg, d_fu) = par_swiglu_bwd(&lc.fg, &lc.fu, &d_fm);
+        if let (Some(t0), Some(ref mut p)) = (t_sw, prof.as_deref_mut()) {
+            p.bwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_mm_ff = prof.as_ref().map(|_| std::time::Instant::now());
         let mut d_fn_in = vec![0.0f64; total_t * h];
-        layer.ff_gate_proj.matmul_add_dx_on(&d_fg, total_t, &mut d_fn_in, backend)?;
-        layer.ff_up_proj.matmul_add_dx_on(&d_fu, total_t, &mut d_fn_in, backend)?;
+        match backend {
+            GlimmerBackend::Vulkan(vk) => {
+                vk.matmul_add_dx_multi(
+                    &[
+                        (&d_fg, &layer.ff_gate_proj.data, layer.ff_gate_proj.out_dim),
+                        (&d_fu, &layer.ff_up_proj.data, layer.ff_up_proj.out_dim),
+                    ],
+                    total_t,
+                    h,
+                    &mut d_fn_in,
+                    false,
+                )?;
+            }
+            _ => {
+                layer.ff_gate_proj.matmul_add_dx_on(&d_fg, total_t, &mut d_fn_in, backend)?;
+                layer.ff_up_proj.matmul_add_dx_on(&d_fu, total_t, &mut d_fn_in, backend)?;
+            }
+        }
+        if let (Some(t0), Some(ref mut p)) = (t_mm_ff, prof.as_deref_mut()) {
+            p.bwd_mm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_lora_ff = prof.as_ref().map(|_| std::time::Instant::now());
         if let (Some(a), Some(g)) = (&ll.ff_gate, &mut lg.ff_gate) {
             a.backward(&lc.fn_in, &d_fg, total_t, &mut d_fn_in, g);
         }
@@ -1716,22 +1878,43 @@ fn backward_solospec_draft_from_dh_into(
         if let Some(a) = kl.and_then(|k| k.ff_up.as_ref()) {
             backward_dx_only(a, &lc.fn_in, &d_fu, &mut d_fn_in);
         }
+        if let (Some(t0), Some(ref mut p)) = (t_lora_ff, prof.as_deref_mut()) {
+            p.bwd_lora_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_norm2 = prof.as_ref().map(|_| std::time::Instant::now());
         rms_norm_backward(&lc.ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, total_t, h, &d_fn_in, &mut d_ffn_inp);
 
         let mut d_ao = vec![0.0f64; total_t * h];
         rms_norm_backward(&lc.ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, total_t, h, &d_ffn_inp, &mut d_ao);
         let mut d_inp_sa = d_ffn_inp;
+        if let (Some(t0), Some(ref mut p)) = (t_norm2, prof.as_deref_mut()) {
+            p.bwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_mm_o = prof.as_ref().map(|_| std::time::Instant::now());
         let mut d_gated = vec![0.0f64; total_t * qd];
         layer.o_proj.matmul_add_dx_on(&d_ao, total_t, &mut d_gated, backend)?;
+        if let (Some(t0), Some(ref mut p)) = (t_mm_o, prof.as_deref_mut()) {
+            p.bwd_mm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_lora_o = prof.as_ref().map(|_| std::time::Instant::now());
         if let (Some(a), Some(g)) = (&ll.o, &mut lg.o) {
             a.backward(&lc.gated, &d_ao, total_t, &mut d_gated, g);
         }
         if let Some(a) = kl.and_then(|k| k.o.as_ref()) {
             backward_dx_only(a, &lc.gated, &d_ao, &mut d_gated);
         }
+        if let (Some(t0), Some(ref mut p)) = (t_lora_o, prof.as_deref_mut()) {
+            p.bwd_lora_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_gate = prof.as_ref().map(|_| std::time::Instant::now());
         let (d_attn_out, d_gate_pre) = par_gate_bwd(&lc.gate, &lc.attn_out, &d_gated);
+        if let (Some(t0), Some(ref mut p)) = (t_gate, prof.as_deref_mut()) {
+            p.bwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let t_attn = prof.as_ref().map(|_| std::time::Instant::now());
 
         let window = cfg.is_sliding(phys_l).then_some(cfg.sliding_window);
         let theta = cfg.rope_theta(phys_l);
@@ -1859,20 +2042,22 @@ fn backward_solospec_draft_from_dh_into(
                 &mut d_v_blk,
             );
         } else {
-            let mut dqr_rem = d_qr.as_mut_slice();
-            let mut dkr_rem = d_kr.as_mut_slice();
-            let mut dvb_rem = d_v_blk.as_mut_slice();
-            let mut slices = Vec::with_capacity(n_items);
-            for gi in 0..n_items {
+            let dqr_ptr = d_qr.as_mut_ptr() as usize;
+            let dkr_ptr = d_kr.as_mut_ptr() as usize;
+            let dvb_ptr = d_v_blk.as_mut_ptr() as usize;
+            par_for(n_items, |gi| {
                 let b_len = cache.block_lens[gi];
                 let off = cache.offsets[gi];
-                let (dqr_s, r1) = dqr_rem.split_at_mut(b_len * qd);
-                let (dkr_s, r2) = dkr_rem.split_at_mut(b_len * kvd);
-                let (dvb_s, r3) = dvb_rem.split_at_mut(b_len * kvd);
-                dqr_rem = r1;
-                dkr_rem = r2;
-                dvb_rem = r3;
-                slices.push((
+                let dqr_s = unsafe {
+                    std::slice::from_raw_parts_mut((dqr_ptr as *mut f64).add(off * qd), b_len * qd)
+                };
+                let dkr_s = unsafe {
+                    std::slice::from_raw_parts_mut((dkr_ptr as *mut f64).add(off * kvd), b_len * kvd)
+                };
+                let dvb_s = unsafe {
+                    std::slice::from_raw_parts_mut((dvb_ptr as *mut f64).add(off * kvd), b_len * kvd)
+                };
+                run_attn_bwd_item(
                     cache.prefix_lens[gi],
                     b_len,
                     &lc.qr[off * qd..(off + b_len) * qd],
@@ -1882,14 +2067,7 @@ fn backward_solospec_draft_from_dh_into(
                     dqr_s,
                     dkr_s,
                     dvb_s,
-                ));
-            }
-            std::thread::scope(|sc| {
-                for (p_len, b_len, qr_s, ka, va, dao_s, dqr_s, dkr_s, dvb_s) in slices {
-                    sc.spawn(move || {
-                        run_attn_bwd_item(p_len, b_len, qr_s, ka, va, dao_s, dqr_s, dkr_s, dvb_s);
-                    });
-                }
+                );
             });
         }
 
@@ -1901,12 +2079,38 @@ fn backward_solospec_draft_from_dh_into(
         let mut d_k = vec![0.0f64; total_t * kvd];
         rms_norm_backward(&lc.q, None, cfg.rms_norm_eps, total_t * n_heads, hd, &d_qn, &mut d_q);
         rms_norm_backward(&lc.k, None, cfg.rms_norm_eps, total_t * n_kv, hd, &d_kn, &mut d_k);
+        if let (Some(t0), Some(ref mut p)) = (t_attn, prof.as_deref_mut()) {
+            p.bwd_attn_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_mm_qkv = prof.as_ref().map(|_| std::time::Instant::now());
         let mut d_attn_inp = vec![0.0f64; total_t * h];
-        layer.q_proj.matmul_add_dx_on(&d_q, total_t, &mut d_attn_inp, backend)?;
-        layer.k_proj.matmul_add_dx_on(&d_k, total_t, &mut d_attn_inp, backend)?;
-        layer.v_proj.matmul_add_dx_on(&d_v_blk, total_t, &mut d_attn_inp, backend)?;
-        layer.gate_proj.matmul_add_dx_on(&d_gate_pre, total_t, &mut d_attn_inp, backend)?;
+        match backend {
+            GlimmerBackend::Vulkan(vk) => {
+                vk.matmul_add_dx_multi(
+                    &[
+                        (&d_q, &layer.q_proj.data, layer.q_proj.out_dim),
+                        (&d_k, &layer.k_proj.data, layer.k_proj.out_dim),
+                        (&d_v_blk, &layer.v_proj.data, layer.v_proj.out_dim),
+                        (&d_gate_pre, &layer.gate_proj.data, layer.gate_proj.out_dim),
+                    ],
+                    total_t,
+                    h,
+                    &mut d_attn_inp,
+                    false,
+                )?;
+            }
+            _ => {
+                layer.q_proj.matmul_add_dx_on(&d_q, total_t, &mut d_attn_inp, backend)?;
+                layer.k_proj.matmul_add_dx_on(&d_k, total_t, &mut d_attn_inp, backend)?;
+                layer.v_proj.matmul_add_dx_on(&d_v_blk, total_t, &mut d_attn_inp, backend)?;
+                layer.gate_proj.matmul_add_dx_on(&d_gate_pre, total_t, &mut d_attn_inp, backend)?;
+            }
+        }
+        if let (Some(t0), Some(ref mut p)) = (t_mm_qkv, prof.as_deref_mut()) {
+            p.bwd_mm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_lora_qkv = prof.as_ref().map(|_| std::time::Instant::now());
         if let (Some(a), Some(g)) = (&ll.q, &mut lg.q) {
             a.backward(&lc.attn_inp, &d_q, total_t, &mut d_attn_inp, g);
         }
@@ -1931,7 +2135,11 @@ fn backward_solospec_draft_from_dh_into(
         if let Some(a) = kl.and_then(|k| k.gate.as_ref()) {
             backward_dx_only(a, &lc.attn_inp, &d_gate_pre, &mut d_attn_inp);
         }
+        if let (Some(t0), Some(ref mut p)) = (t_lora_qkv, prof.as_deref_mut()) {
+            p.bwd_lora_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
 
+        let t_norm3 = prof.as_ref().map(|_| std::time::Instant::now());
         rms_norm_backward(
             &lc.inp_sa,
             Some(&layer.input_norm),
@@ -1941,10 +2149,39 @@ fn backward_solospec_draft_from_dh_into(
             &d_attn_inp,
             &mut d_inp_sa,
         );
+        if let (Some(t0), Some(ref mut p)) = (t_norm3, prof.as_deref_mut()) {
+            p.bwd_norm_ms += t0.elapsed().as_secs_f64() * 1e3;
+        }
         d_x = d_inp_sa;
     }
 
     Ok(want_dx0.then_some(d_x))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backward_solospec_draft_from_dh_into(
+    draft: &GlimmerDraftBody,
+    cache: &DraftForwardCache,
+    act_dst_rows: &[usize],
+    d_act_h: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+    grads: &mut GlimmerLoraGrads,
+    want_dx0: bool,
+) -> Result<Option<Vec<f64>>> {
+    backward_solospec_draft_from_dh_into_impl(
+        draft,
+        cache,
+        act_dst_rows,
+        d_act_h,
+        lora,
+        keep_lora,
+        backend,
+        grads,
+        want_dx0,
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3139,8 +3376,18 @@ struct StepProfile {
     load_ms: f64,
     tf_fwd_ms: f64,
     fwd_ms: f64,
+    fwd_mm_ms: f64,
+    fwd_head_ms: f64,
+    fwd_attn_ms: f64,
+    fwd_lora_ms: f64,
+    fwd_norm_ms: f64,
     carry_ms: f64,
     bwd_ms: f64,
+    bwd_mm_ms: f64,
+    bwd_head_ms: f64,
+    bwd_attn_ms: f64,
+    bwd_lora_ms: f64,
+    bwd_norm_ms: f64,
     tf_bwd_ms: f64,
     adamw_ms: f64,
 }
@@ -3884,7 +4131,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                     .collect();
                 let use_vk_head = matches!(backend, GlimmerBackend::Vulkan(_));
                 let t_fwd = std::time::Instant::now();
-                let fcache = forward_solospec_draft_batch_inner(
+                let fcache = forward_solospec_draft_batch_impl(
                     draft,
                     &items,
                     spec_cfg.block_mask_mode,
@@ -3893,6 +4140,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                     backend,
                     need_bwd,
                     use_vk_head,
+                    prof.as_deref_mut(),
                 )?;
                 if let Some(ref mut p) = prof {
                     p.fwd_ms += t_fwd.elapsed().as_secs_f64() * 1e3;
@@ -4006,6 +4254,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                                 .collect();
                             let sp_refs: Vec<&[&[(u32, f64)]]> =
                                 sp_inner.iter().map(Vec::as_slice).collect();
+                            let t_hb = prof.as_ref().map(|_| std::time::Instant::now());
                             let (summaries, act_abs_rows, d_act_h) = vk.head_solospec_loss_and_dx(
                                 vk_head,
                                 &draft.lm_head.data,
@@ -4015,13 +4264,16 @@ pub fn run_cached_solospec_sit_with_fusion(
                                 &sp_refs,
                                 &opts.loss_cfg,
                             )?;
+                            if let (Some(t0), Some(ref mut p)) = (t_hb, prof.as_deref_mut()) {
+                                p.bwd_head_ms += t0.elapsed().as_secs_f64() * 1e3;
+                            }
                             for s in summaries {
                                 sum_loss += s.loss;
                                 sum_tv += s.tv_component;
                                 sum_ce += s.ce_component;
                                 sum_el += s.expected_length;
                             }
-                            backward_solospec_draft_from_dh_into(
+                            backward_solospec_draft_from_dh_into_impl(
                                 draft,
                                 &fcache,
                                 &act_abs_rows,
@@ -4031,9 +4283,11 @@ pub fn run_cached_solospec_sit_with_fusion(
                                 backend,
                                 acc,
                                 want_dx0,
+                                prof.as_deref_mut(),
                             )?
                         }
                         _ => {
+                            let t_hb = prof.as_ref().map(|_| std::time::Instant::now());
                             let mut d_logits_list = Vec::with_capacity(active_g.len());
                             for bi in 0..active_g.len() {
                                 let sp_refs: Vec<&[(u32, f64)]> =
@@ -4088,7 +4342,10 @@ pub fn run_cached_solospec_sit_with_fusion(
                                 &mut d_act_h,
                                 backend,
                             )?;
-                            backward_solospec_draft_from_dh_into(
+                            if let (Some(t0), Some(ref mut p)) = (t_hb, prof.as_deref_mut()) {
+                                p.bwd_head_ms += t0.elapsed().as_secs_f64() * 1e3;
+                            }
+                            backward_solospec_draft_from_dh_into_impl(
                                 draft,
                                 &fcache,
                                 &act_dst_rows,
@@ -4098,6 +4355,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                                 backend,
                                 acc,
                                 want_dx0,
+                                prof.as_deref_mut(),
                             )?
                         }
                     };
@@ -4147,6 +4405,11 @@ pub fn run_cached_solospec_sit_with_fusion(
     for step in 1..=opts.steps {
         let t_step = std::time::Instant::now();
         let mut prof = (step == 1 || opts.profile_steps).then(StepProfile::default);
+        if prof.is_some() {
+            if let GlimmerBackend::Vulkan(vk) = backend {
+                vk.reset_step_counters();
+            }
+        }
         if step > 1 {
             accum.clear();
             if let Some(ref mut fg) = fusion_accum {
@@ -4212,6 +4475,24 @@ pub fn run_cached_solospec_sit_with_fusion(
                 "glimmer-solospec-sit(profile) step={step} load={:.1}ms tf_fwd={:.1}ms fwd={:.1}ms carry={:.1}ms bwd={:.1}ms tf_bwd={:.1}ms adamw={:.1}ms total={step_ms:.1}ms",
                 p.load_ms, p.tf_fwd_ms, p.fwd_ms, p.carry_ms, p.bwd_ms, p.tf_bwd_ms, p.adamw_ms
             );
+            let vk_c = match backend {
+                GlimmerBackend::Vulkan(vk) => Some(vk.take_step_counters()),
+                _ => None,
+            };
+            if let Some(c) = vk_c {
+                eprintln!(
+                    "glimmer-solospec-sit(profile-sub) step={step} fwd(mm={:.1} head={:.1} attn={:.1} lora={:.1} norm={:.1}) bwd(mm={:.1} head={:.1} attn={:.1} lora={:.1} norm={:.1}) vk(disp={} w_up={} cvt={:.1}ms carry_gpu={:.1}ms)",
+                    p.fwd_mm_ms, p.fwd_head_ms, p.fwd_attn_ms, p.fwd_lora_ms, p.fwd_norm_ms,
+                    p.bwd_mm_ms, p.bwd_head_ms, p.bwd_attn_ms, p.bwd_lora_ms, p.bwd_norm_ms,
+                    c.dispatches, c.weight_uploads, c.cvt_ms, c.carry_gpu_ms
+                );
+            } else {
+                eprintln!(
+                    "glimmer-solospec-sit(profile-sub) step={step} fwd(mm={:.1} head={:.1} attn={:.1} lora={:.1} norm={:.1}) bwd(mm={:.1} head={:.1} attn={:.1} lora={:.1} norm={:.1})",
+                    p.fwd_mm_ms, p.fwd_head_ms, p.fwd_attn_ms, p.fwd_lora_ms, p.fwd_norm_ms,
+                    p.bwd_mm_ms, p.bwd_head_ms, p.bwd_attn_ms, p.bwd_lora_ms, p.bwd_norm_ms
+                );
+            }
         }
 
         let denom = blocks.max(1) as f64;
