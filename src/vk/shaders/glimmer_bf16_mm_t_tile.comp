@@ -3,11 +3,14 @@
 // Clean-room tiled BF16 matmul for Muse Glimmer 1.5 (`t > 16`):
 //   y[t, out_dim] = x[t, in_dim] @ W[out_dim, in_dim]^T
 //
-// Tile: 64 x 64 outputs per 16 x 16 workgroup (4 x 4 outputs per thread), BK = 16.
-// W is read through a u32 buffer with `w_elem_offset` so no 16-bit storage extension is
-// required and 2-byte-aligned host imports work cleanly. Shared tiles are padded by +1.
+// Tile: BM x 64 outputs per 16 x 16 workgroup (`BM = 32` for `17 <= t <= 32`,
+// `BM = 64` for `t > 32`), BK = 16. W is read through a u32 buffer with `w_elem_offset`
+// so no 16-bit storage extension is required and 2-byte-aligned host imports work cleanly.
+// Shared tiles are padded by +1.
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint BM = 64u;
 
 layout(binding = 0) readonly buffer X { float data_x[]; };
 layout(binding = 1) readonly buffer W { uint data_w_u32[]; };
@@ -20,12 +23,12 @@ layout(push_constant) uniform Push {
     uint w_elem_offset;
 } p;
 
-const uint BM = 64u;
 const uint BN = 64u;
 const uint BK = 16u;
-const uint TT = 4u;
+const uint TT_M = BM / 16u;
+const uint TT_N = 4u;
 
-shared float sx[BK][BM + 1u];
+shared float sx[BK][65u];
 shared float sw[BK][BN + 1u];
 
 float load_bf16(uint elem_idx) {
@@ -41,36 +44,43 @@ void main() {
     const uint row0 = gl_WorkGroupID.y * BM;
     const uint col0 = gl_WorkGroupID.x * BN;
 
-    float acc[TT][TT];
-    for (uint i = 0u; i < TT; ++i) {
-        for (uint j = 0u; j < TT; ++j) {
+    float acc[4][TT_N];
+    for (uint i = 0u; i < TT_M; ++i) {
+        for (uint j = 0u; j < TT_N; ++j) {
             acc[i][j] = 0.0;
         }
     }
 
     for (uint k0 = 0u; k0 < p.in_dim; k0 += BK) {
-        for (uint s = 0u; s < (BM * BK) / 256u; ++s) {
-            const uint e = tid + 256u * s;
+        for (uint e = tid; e < BM * BK; e += 256u) {
             const uint r = e / BK;
             const uint kk = e % BK;
             const uint gk = k0 + kk;
             const uint gm = row0 + r;
-            const uint gn = col0 + r;
             sx[kk][r] = (gm < p.t && gk < p.in_dim) ? data_x[gm * p.in_dim + gk] : 0.0;
+        }
+        for (uint s = 0u; s < (BN * BK) / 256u; ++s) {
+            const uint e = tid + 256u * s;
+            const uint r = e / BK;
+            const uint kk = e % BK;
+            const uint gk = k0 + kk;
+            const uint gn = col0 + r;
             sw[kk][r] = (gn < p.out_dim && gk < p.in_dim) ? load_bf16(p.w_elem_offset + gn * p.in_dim + gk) : 0.0;
         }
         barrier();
 
         const uint kn = min(BK, p.in_dim - k0);
         for (uint kk = 0u; kk < kn; ++kk) {
-            float xv[TT];
-            float wv[TT];
-            for (uint i = 0u; i < TT; ++i) {
+            float xv[4];
+            float wv[TT_N];
+            for (uint i = 0u; i < TT_M; ++i) {
                 xv[i] = sx[kk][ty + 16u * i];
-                wv[i] = sw[kk][tx + 16u * i];
             }
-            for (uint i = 0u; i < TT; ++i) {
-                for (uint j = 0u; j < TT; ++j) {
+            for (uint j = 0u; j < TT_N; ++j) {
+                wv[j] = sw[kk][tx + 16u * j];
+            }
+            for (uint i = 0u; i < TT_M; ++i) {
+                for (uint j = 0u; j < TT_N; ++j) {
                     acc[i][j] = fma(xv[i], wv[j], acc[i][j]);
                 }
             }
@@ -78,10 +88,10 @@ void main() {
         barrier();
     }
 
-    for (uint i = 0u; i < TT; ++i) {
+    for (uint i = 0u; i < TT_M; ++i) {
         const uint gm = row0 + ty + 16u * i;
         if (gm < p.t) {
-            for (uint j = 0u; j < TT; ++j) {
+            for (uint j = 0u; j < TT_N; ++j) {
                 const uint gn = col0 + tx + 16u * j;
                 if (gn < p.out_dim) {
                     data_y[gm * p.out_dim + gn] = acc[i][j];

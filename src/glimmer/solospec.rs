@@ -700,6 +700,14 @@ pub fn verify_block_stashed(
     Ok(logits)
 }
 
+/// One independent prompt block in a cross-prompt batched SoloSpec draft forward/backward pass.
+pub struct DraftBatchItem<'a> {
+    pub prefix_kv: Option<&'a [Option<GlimmerPrefixLayerKv>]>,
+    pub prefix_len: usize,
+    pub block_embeds: &'a [f64],
+    pub block_len: usize,
+}
+
 struct DraftLayerCache {
     phys_layer: usize,
     inp_sa: Vec<f64>,
@@ -707,8 +715,8 @@ struct DraftLayerCache {
     q: Vec<f64>,
     k: Vec<f64>,
     qr: Vec<f64>,
-    k_all: Vec<f64>,
-    v_all: Vec<f64>,
+    k_all: Vec<Vec<f64>>,
+    v_all: Vec<Vec<f64>>,
     attn_out: Vec<f64>,
     gate: Vec<f64>,
     gated: Vec<f64>,
@@ -719,14 +727,16 @@ struct DraftLayerCache {
     fo: Vec<f64>,
 }
 
-/// Saved intermediate activations for exact reverse-mode draft LoRA backward.
+/// Saved intermediate activations for exact reverse-mode draft LoRA backward
+/// (supports both single-prompt and cross-prompt batched passes).
 pub struct DraftForwardCache {
-    prefix_len: usize,
-    block_len: usize,
+    prefix_lens: Vec<usize>,
+    block_lens: Vec<usize>,
+    offsets: Vec<usize>,
+    total_t: usize,
+    vocab_size: usize,
     mask_mode: BlockMaskMode,
     pre_out_norm: Vec<f64>,
-    out_normed: Vec<f64>,
-    raw_logits: Vec<f64>,
     capped_logits: Vec<f64>,
     layers: Vec<DraftLayerCache>,
 }
@@ -734,6 +744,16 @@ pub struct DraftForwardCache {
 impl DraftForwardCache {
     pub fn capped_logits(&self) -> &[f64] {
         &self.capped_logits
+    }
+
+    pub fn num_items(&self) -> usize {
+        self.block_lens.len()
+    }
+
+    pub fn item_capped_logits(&self, item_idx: usize) -> &[f64] {
+        let start = self.offsets[item_idx] * self.vocab_size;
+        let end = self.offsets[item_idx + 1] * self.vocab_size;
+        &self.capped_logits[start..end]
     }
 }
 
@@ -752,14 +772,64 @@ pub fn forward_solospec_draft(
     keep_lora: Option<&GlimmerLora>,
     backend: GlimmerBackend<'_>,
 ) -> Result<DraftForwardCache> {
+    let item = DraftBatchItem {
+        prefix_kv,
+        prefix_len,
+        block_embeds,
+        block_len,
+    };
+    forward_solospec_draft_batch(draft, &[item], mask_mode, lora, keep_lora, backend)
+}
+
+/// Cross-prompt batched SoloSpec draft forward pass: concatenates all `items` along the token
+/// dimension so every dense BF16 projection (`q, k, v, gate, o, ff_gate, ff_up, ff_down, lm_head`)
+/// reads the base weights ONCE per rollout tick. Attention and RoPE remain strictly per-item.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_solospec_draft_batch(
+    draft: &GlimmerDraftBody,
+    items: &[DraftBatchItem<'_>],
+    mask_mode: BlockMaskMode,
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<DraftForwardCache> {
+    forward_solospec_draft_batch_inner(draft, items, mask_mode, lora, keep_lora, backend, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_solospec_draft_batch_inner(
+    draft: &GlimmerDraftBody,
+    items: &[DraftBatchItem<'_>],
+    mask_mode: BlockMaskMode,
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+    keep_bwd_cache: bool,
+) -> Result<DraftForwardCache> {
     let cfg = &draft.cfg;
     let h = cfg.hidden_size;
-    if block_len == 0 || block_embeds.len() != block_len * h {
-        bail!(
-            "block_embeds len {} != [{block_len}, {h}]",
-            block_embeds.len()
-        );
+    if items.is_empty() {
+        bail!("forward_solospec_draft_batch requires at least one item");
     }
+    let mut prefix_lens = Vec::with_capacity(items.len());
+    let mut block_lens = Vec::with_capacity(items.len());
+    let mut offsets = Vec::with_capacity(items.len() + 1);
+    offsets.push(0usize);
+    let mut total_t = 0usize;
+    for (gi, it) in items.iter().enumerate() {
+        if it.block_len == 0 || it.block_embeds.len() != it.block_len * h {
+            bail!(
+                "item {gi}: block_embeds len {} != [{}, {h}]",
+                it.block_embeds.len(),
+                it.block_len
+            );
+        }
+        prefix_lens.push(it.prefix_len);
+        block_lens.push(it.block_len);
+        total_t += it.block_len;
+        offsets.push(total_t);
+    }
+
     let qd = cfg.q_dim();
     let kvd = cfg.kv_dim();
     let n_heads = cfg.num_attention_heads;
@@ -768,188 +838,225 @@ pub fn forward_solospec_draft(
     let inter = cfg.intermediate_size;
     let g_size = cfg.kv_group_size();
     let attn_scale = 1.0 / (hd as f64).sqrt();
-    let total = prefix_len + block_len;
+    let n_items = items.len();
 
-    let mut x = block_embeds.to_vec();
-    let mut layer_caches = Vec::with_capacity(draft.layers.len());
+    let mut x = Vec::with_capacity(total_t * h);
+    for it in items {
+        x.extend_from_slice(it.block_embeds);
+    }
+    let mut layer_caches = Vec::with_capacity(if keep_bwd_cache { draft.layers.len() } else { 0 });
 
     for (&phys_l, layer) in draft.draft_layer_ids.iter().zip(&draft.layers) {
         let ll = lora.map(|a| &a.layers[phys_l]);
         let kl = keep_lora.map(|a| &a.layers[phys_l]);
         let inp_sa = x;
-        let attn_inp = rms_norm_forward(&inp_sa, Some(&layer.input_norm), cfg.rms_norm_eps, block_len, h);
+        let attn_inp = rms_norm_forward(&inp_sa, Some(&layer.input_norm), cfg.rms_norm_eps, total_t, h);
 
-        let mut q = layer.q_proj.matmul_t_on(&attn_inp, block_len, backend)?;
-        let mut k = layer.k_proj.matmul_t_on(&attn_inp, block_len, backend)?;
-        let mut v_blk = layer.v_proj.matmul_t_on(&attn_inp, block_len, backend)?;
-        let mut gate_pre = layer.gate_proj.matmul_t_on(&attn_inp, block_len, backend)?;
+        let mut q = layer.q_proj.matmul_t_on(&attn_inp, total_t, backend)?;
+        let mut k = layer.k_proj.matmul_t_on(&attn_inp, total_t, backend)?;
+        let mut v_blk = layer.v_proj.matmul_t_on(&attn_inp, total_t, backend)?;
+        let mut gate_pre = layer.gate_proj.matmul_t_on(&attn_inp, total_t, backend)?;
         for src in [ll, kl].into_iter().flatten() {
             if let Some(m) = &src.q {
-                m.add_forward(&attn_inp, block_len, &mut q);
+                m.add_forward(&attn_inp, total_t, &mut q);
             }
             if let Some(m) = &src.k {
-                m.add_forward(&attn_inp, block_len, &mut k);
+                m.add_forward(&attn_inp, total_t, &mut k);
             }
             if let Some(m) = &src.v {
-                m.add_forward(&attn_inp, block_len, &mut v_blk);
+                m.add_forward(&attn_inp, total_t, &mut v_blk);
             }
             if let Some(m) = &src.gate {
-                m.add_forward(&attn_inp, block_len, &mut gate_pre);
+                m.add_forward(&attn_inp, total_t, &mut gate_pre);
             }
         }
 
-        let mut qr = rms_norm_forward(&q, None, cfg.rms_norm_eps, block_len * n_heads, hd);
+        let mut qr = rms_norm_forward(&q, None, cfg.rms_norm_eps, total_t * n_heads, hd);
         for s in &mut qr {
             *s *= cfg.qk_scale_factor;
         }
-        let mut kr = rms_norm_forward(&k, None, cfg.rms_norm_eps, block_len * n_kv, hd);
-        if let Some(theta) = cfg.rope_theta(phys_l) {
-            apply_rotate_half_rope_with_offset(
-                &mut qr,
-                block_len,
-                prefix_len,
-                n_heads,
-                hd,
-                theta,
-                false,
-            );
-            apply_rotate_half_rope_with_offset(
-                &mut kr,
-                block_len,
-                prefix_len,
-                n_kv,
-                hd,
-                theta,
-                false,
-            );
+        let mut kr = rms_norm_forward(&k, None, cfg.rms_norm_eps, total_t * n_kv, hd);
+        let theta = cfg.rope_theta(phys_l);
+        let window = cfg.is_sliding(phys_l).then_some(cfg.sliding_window);
+
+        // Validate prefix KV up front before splitting slices across threads.
+        let mut k_all_vec: Vec<Vec<f64>> = Vec::with_capacity(n_items);
+        let mut v_all_vec: Vec<Vec<f64>> = Vec::with_capacity(n_items);
+        for (gi, it) in items.iter().enumerate() {
+            let b_len = it.block_len;
+            let p_len = it.prefix_len;
+            let off = offsets[gi];
+            let qr_slice = &mut qr[off * qd..(off + b_len) * qd];
+            let kr_slice = &mut kr[off * kvd..(off + b_len) * kvd];
+            if let Some(th) = theta {
+                apply_rotate_half_rope_with_offset(qr_slice, b_len, p_len, n_heads, hd, th, false);
+                apply_rotate_half_rope_with_offset(kr_slice, b_len, p_len, n_kv, hd, th, false);
+            }
+            let v_slice = &v_blk[off * kvd..(off + b_len) * kvd];
+            if p_len > 0 {
+                let pkv = it
+                    .prefix_kv
+                    .and_then(|arr| arr.get(phys_l))
+                    .and_then(|opt| opt.as_ref())
+                    .with_context(|| {
+                        format!("item {gi}: missing verifier prefix KV for draft layer {phys_l} (prefix_len={p_len})")
+                    })?;
+                if pkv.k.len() < p_len * kvd || pkv.v.len() < p_len * kvd {
+                    bail!("item {gi} layer {phys_l}: prefix KV shorter than prefix_len={p_len}");
+                }
+                let mut ka = Vec::with_capacity((p_len + b_len) * kvd);
+                ka.extend_from_slice(&pkv.k[..p_len * kvd]);
+                ka.extend_from_slice(kr_slice);
+                let mut va = Vec::with_capacity((p_len + b_len) * kvd);
+                va.extend_from_slice(&pkv.v[..p_len * kvd]);
+                va.extend_from_slice(v_slice);
+                k_all_vec.push(ka);
+                v_all_vec.push(va);
+            } else {
+                k_all_vec.push(kr_slice.to_vec());
+                v_all_vec.push(v_slice.to_vec());
+            }
         }
 
-        let (k_all, v_all) = if prefix_len > 0 {
-            let pkv = prefix_kv
-                .and_then(|arr| arr.get(phys_l))
-                .and_then(|opt| opt.as_ref())
-                .with_context(|| {
-                    format!("missing verifier prefix KV for draft layer {phys_l} (prefix_len={prefix_len})")
-                })?;
-            if pkv.k.len() < prefix_len * kvd || pkv.v.len() < prefix_len * kvd {
-                bail!("layer {phys_l}: prefix KV shorter than prefix_len={prefix_len}");
-            }
-            let mut ka = Vec::with_capacity(total * kvd);
-            ka.extend_from_slice(&pkv.k[..prefix_len * kvd]);
-            ka.extend_from_slice(&kr);
-            let mut va = Vec::with_capacity(total * kvd);
-            va.extend_from_slice(&pkv.v[..prefix_len * kvd]);
-            va.extend_from_slice(&v_blk);
-            (ka, va)
-        } else {
-            (kr, v_blk)
-        };
-
-        let window = cfg.is_sliding(phys_l).then_some(cfg.sliding_window);
-        let mut attn_out = vec![0.0f64; block_len * qd];
-        let mut scores = vec![f64::NEG_INFINITY; total];
-
-        for qh in 0..n_heads {
-            let kvh = qh / g_size;
-            for bi in 0..block_len {
-                let abs_i = prefix_len + bi;
-                let j_hi = match mask_mode {
-                    BlockMaskMode::Causal => abs_i + 1,
-                    BlockMaskMode::BidirectionalBlock => total,
-                };
-                let j_lo = window.map_or(0, |w| (abs_i + 1).saturating_sub(w));
-                for s in &mut scores[j_lo..j_hi] {
-                    *s = f64::NEG_INFINITY;
-                }
-                let mut max_s = f64::NEG_INFINITY;
-                let q_off = bi * qd + qh * hd;
-                for j in j_lo..j_hi {
-                    if let Some(w) = window {
-                        if abs_i.abs_diff(j) >= w {
-                            continue;
+        let mut attn_out = vec![0.0f64; total_t * qd];
+        let run_attn_item = |p_len: usize,
+                             b_len: usize,
+                             qr_s: &[f64],
+                             ka: &[f64],
+                             va: &[f64],
+                             out_s: &mut [f64]| {
+            let total = p_len + b_len;
+            let mut scores = vec![f64::NEG_INFINITY; total];
+            for qh in 0..n_heads {
+                let kvh = qh / g_size;
+                for bi in 0..b_len {
+                    let abs_i = p_len + bi;
+                    let j_hi = match mask_mode {
+                        BlockMaskMode::Causal => abs_i + 1,
+                        BlockMaskMode::BidirectionalBlock => total,
+                    };
+                    let j_lo = window.map_or(0, |w| (abs_i + 1).saturating_sub(w));
+                    for s in &mut scores[j_lo..j_hi] {
+                        *s = f64::NEG_INFINITY;
+                    }
+                    let mut max_s = f64::NEG_INFINITY;
+                    let q_off = bi * qd + qh * hd;
+                    for j in j_lo..j_hi {
+                        if let Some(w) = window {
+                            if abs_i.abs_diff(j) >= w {
+                                continue;
+                            }
+                        }
+                        let k_off = j * kvd + kvh * hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            dot += qr_s[q_off + d] * ka[k_off + d];
+                        }
+                        let sc = dot * attn_scale;
+                        scores[j] = sc;
+                        if sc > max_s {
+                            max_s = sc;
                         }
                     }
-                    let k_off = j * kvd + kvh * hd;
-                    let mut dot = 0.0f64;
-                    for d in 0..hd {
-                        dot += qr[q_off + d] * k_all[k_off + d];
+                    let mut sum_e = 0.0f64;
+                    for j in j_lo..j_hi {
+                        if scores[j].is_finite() {
+                            let e = (scores[j] - max_s).exp();
+                            scores[j] = e;
+                            sum_e += e;
+                        } else {
+                            scores[j] = 0.0;
+                        }
                     }
-                    let sc = dot * attn_scale;
-                    scores[j] = sc;
-                    if sc > max_s {
-                        max_s = sc;
-                    }
-                }
-                let mut sum_e = 0.0f64;
-                for j in j_lo..j_hi {
-                    if scores[j].is_finite() {
-                        let e = (scores[j] - max_s).exp();
-                        scores[j] = e;
-                        sum_e += e;
-                    } else {
-                        scores[j] = 0.0;
-                    }
-                }
-                let inv_e = 1.0 / sum_e;
-                let out_off = bi * qd + qh * hd;
-                for j in j_lo..j_hi {
-                    let w = scores[j] * inv_e;
-                    if w == 0.0 {
-                        continue;
-                    }
-                    let v_off = j * kvd + kvh * hd;
-                    for d in 0..hd {
-                        attn_out[out_off + d] += w * v_all[v_off + d];
+                    let inv_e = 1.0 / sum_e;
+                    let out_off = bi * qd + qh * hd;
+                    for j in j_lo..j_hi {
+                        let w = scores[j] * inv_e;
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let v_off = j * kvd + kvh * hd;
+                        for d in 0..hd {
+                            out_s[out_off + d] += w * va[v_off + d];
+                        }
                     }
                 }
             }
+        };
+
+        if n_items <= 1 {
+            run_attn_item(prefix_lens[0], block_lens[0], &qr, &k_all_vec[0], &v_all_vec[0], &mut attn_out);
+        } else {
+            let mut out_rem = attn_out.as_mut_slice();
+            let mut slices = Vec::with_capacity(n_items);
+            for gi in 0..n_items {
+                let b_len = block_lens[gi];
+                let off = offsets[gi];
+                let (os, rest) = out_rem.split_at_mut(b_len * qd);
+                out_rem = rest;
+                slices.push((
+                    prefix_lens[gi],
+                    b_len,
+                    &qr[off * qd..(off + b_len) * qd],
+                    k_all_vec[gi].as_slice(),
+                    v_all_vec[gi].as_slice(),
+                    os,
+                ));
+            }
+            std::thread::scope(|sc| {
+                for (p_len, b_len, qr_s, ka, va, os) in slices {
+                    sc.spawn(move || run_attn_item(p_len, b_len, qr_s, ka, va, os));
+                }
+            });
         }
 
         let gate: Vec<f64> = gate_pre.iter().map(|&z| sigmoid(z)).collect();
-        let gated: Vec<f64> = (0..block_len * qd)
+        let gated: Vec<f64> = (0..total_t * qd)
             .map(|idx| attn_out[idx] * gate[idx])
             .collect();
-        let mut ao = layer.o_proj.matmul_t_on(&gated, block_len, backend)?;
+        let mut ao = layer.o_proj.matmul_t_on(&gated, total_t, backend)?;
         for src in [ll, kl].into_iter().flatten() {
             if let Some(m) = &src.o {
-                m.add_forward(&gated, block_len, &mut ao);
+                m.add_forward(&gated, total_t, &mut ao);
             }
         }
-        let ao_norm = rms_norm_forward(&ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, block_len, h);
-        let ffn_inp: Vec<f64> = (0..block_len * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
+        let ao_norm = rms_norm_forward(&ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, total_t, h);
+        let ffn_inp: Vec<f64> = (0..total_t * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
 
-        let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, block_len, h);
-        let fg = layer.ff_gate_proj.matmul_t_on(&fn_in, block_len, backend)?;
-        let fu = layer.ff_up_proj.matmul_t_on(&fn_in, block_len, backend)?;
-        let fm: Vec<f64> = (0..block_len * inter)
+        let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, total_t, h);
+        let fg = layer.ff_gate_proj.matmul_t_on(&fn_in, total_t, backend)?;
+        let fu = layer.ff_up_proj.matmul_t_on(&fn_in, total_t, backend)?;
+        let fm: Vec<f64> = (0..total_t * inter)
             .map(|idx| fg[idx] * sigmoid(fg[idx]) * fu[idx])
             .collect();
-        let fo = layer.ff_down_proj.matmul_t_on(&fm, block_len, backend)?;
-        let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, block_len, h);
-        x = (0..block_len * h).map(|idx| ffn_inp[idx] + fo_norm[idx]).collect();
+        let fo = layer.ff_down_proj.matmul_t_on(&fm, total_t, backend)?;
+        let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, total_t, h);
+        x = (0..total_t * h).map(|idx| ffn_inp[idx] + fo_norm[idx]).collect();
 
-        layer_caches.push(DraftLayerCache {
-            phys_layer: phys_l,
-            inp_sa,
-            attn_inp,
-            q,
-            k,
-            qr,
-            k_all,
-            v_all,
-            attn_out,
-            gate,
-            gated,
-            ao,
-            ffn_inp,
-            fg,
-            fu,
-            fo,
-        });
+        if keep_bwd_cache {
+            layer_caches.push(DraftLayerCache {
+                phys_layer: phys_l,
+                inp_sa,
+                attn_inp,
+                q,
+                k,
+                qr,
+                k_all: k_all_vec,
+                v_all: v_all_vec,
+                attn_out,
+                gate,
+                gated,
+                ao,
+                ffn_inp,
+                fg,
+                fu,
+                fo,
+            });
+        }
     }
 
-    let out_normed = rms_norm_forward(&x, Some(&draft.output_norm), cfg.rms_norm_eps, block_len, h);
-    let raw_logits = draft.lm_head.matmul_t_on(&out_normed, block_len, backend)?;
+    let out_normed = rms_norm_forward(&x, Some(&draft.output_norm), cfg.rms_norm_eps, total_t, h);
+    let raw_logits = draft.lm_head.matmul_t_on(&out_normed, total_t, backend)?;
     let om = cfg.output_multiplier;
     let cap = cfg.final_logit_softcapping;
     let capped_logits: Vec<f64> = raw_logits
@@ -965,12 +1072,13 @@ pub fn forward_solospec_draft(
         .collect();
 
     Ok(DraftForwardCache {
-        prefix_len,
-        block_len,
+        prefix_lens,
+        block_lens,
+        offsets,
+        total_t,
+        vocab_size: cfg.vocab_size,
         mask_mode,
         pre_out_norm: x,
-        out_normed,
-        raw_logits,
         capped_logits,
         layers: layer_caches,
     })
@@ -988,52 +1096,88 @@ pub fn backward_solospec_draft(
     keep_lora: Option<&GlimmerLora>,
     backend: GlimmerBackend<'_>,
 ) -> Result<GlimmerLoraGrads> {
+    backward_solospec_draft_batch(
+        draft,
+        cache,
+        &[d_capped_logits],
+        &[active_positions],
+        lora,
+        keep_lora,
+        backend,
+    )
+}
+
+/// Cross-prompt batched exact analytical backward pass matching `forward_solospec_draft_batch`.
+/// Every dense BF16 backward projection reads base weights ONCE across all prompts in the batch.
+#[allow(clippy::too_many_arguments)]
+pub fn backward_solospec_draft_batch(
+    draft: &GlimmerDraftBody,
+    cache: &DraftForwardCache,
+    d_capped_logits: &[&[f64]],
+    active_positions: &[&[usize]],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<GlimmerLoraGrads> {
     let cfg = &draft.cfg;
-    let b = cache.block_len;
-    let p_len = cache.prefix_len;
-    let total = p_len + b;
+    let n_items = cache.block_lens.len();
+    if d_capped_logits.len() != n_items || active_positions.len() != n_items {
+        bail!(
+            "backward_solospec_draft_batch item count mismatch: cache={n_items}, d_logits={}, active={}",
+            d_capped_logits.len(),
+            active_positions.len()
+        );
+    }
+    let total_t = cache.total_t;
     let v = cfg.vocab_size;
     let h = cfg.hidden_size;
     let mut grads = GlimmerLoraGrads::zeros_like(lora);
-    if active_positions.is_empty() {
+    let sum_n_act: usize = active_positions.iter().map(|a| a.len()).sum();
+    if sum_n_act == 0 {
         return Ok(grads);
     }
 
     let om = cfg.output_multiplier;
     let cap = cfg.final_logit_softcapping;
-    let n_act = active_positions.len();
-    let mut d_act_logits = vec![0.0f64; n_act * v];
-    for (ai, &pos) in active_positions.iter().enumerate() {
-        let src = &d_capped_logits[pos * v..(pos + 1) * v];
-        let cap_row = &cache.capped_logits[pos * v..(pos + 1) * v];
-        let dst = &mut d_act_logits[ai * v..(ai + 1) * v];
-        for j in 0..v {
-            let mut g = src[j];
-            if g == 0.0 {
-                continue;
+    let mut d_act_logits = vec![0.0f64; sum_n_act * v];
+    let mut act_dst_rows = Vec::with_capacity(sum_n_act);
+    let mut ai = 0usize;
+    for gi in 0..n_items {
+        let base_t = cache.offsets[gi];
+        let src_item = d_capped_logits[gi];
+        for &pos in active_positions[gi] {
+            let abs_row = base_t + pos;
+            let src = &src_item[pos * v..(pos + 1) * v];
+            let cap_row = &cache.capped_logits[abs_row * v..(abs_row + 1) * v];
+            let dst = &mut d_act_logits[ai * v..(ai + 1) * v];
+            for j in 0..v {
+                let mut g = src[j];
+                if g == 0.0 {
+                    continue;
+                }
+                if cap > 0.0 {
+                    let s = cap_row[j] / cap;
+                    g *= 1.0 - s * s;
+                }
+                dst[j] = g * om;
             }
-            if cap > 0.0 {
-                let s = cap_row[j] / cap;
-                g *= 1.0 - s * s;
-            }
-            dst[j] = g * om;
+            act_dst_rows.push(abs_row);
+            ai += 1;
         }
     }
-    let _ = &cache.out_normed;
-    let _ = &cache.raw_logits;
-    let mut d_act_h = vec![0.0f64; n_act * h];
-    draft.lm_head.matmul_add_dx_on(&d_act_logits, n_act, &mut d_act_h, backend)?;
-    let mut d_h = vec![0.0f64; b * h];
-    for (ai, &pos) in active_positions.iter().enumerate() {
-        d_h[pos * h..(pos + 1) * h].copy_from_slice(&d_act_h[ai * h..(ai + 1) * h]);
+    let mut d_act_h = vec![0.0f64; sum_n_act * h];
+    draft.lm_head.matmul_add_dx_on(&d_act_logits, sum_n_act, &mut d_act_h, backend)?;
+    let mut d_h = vec![0.0f64; total_t * h];
+    for (ai_idx, &abs_row) in act_dst_rows.iter().enumerate() {
+        d_h[abs_row * h..(abs_row + 1) * h].copy_from_slice(&d_act_h[ai_idx * h..(ai_idx + 1) * h]);
     }
 
-    let mut d_x = vec![0.0f64; b * h];
+    let mut d_x = vec![0.0f64; total_t * h];
     rms_norm_backward(
         &cache.pre_out_norm,
         Some(&draft.output_norm),
         cfg.rms_norm_eps,
-        b,
+        total_t,
         h,
         &d_h,
         &mut d_x,
@@ -1058,11 +1202,8 @@ pub fn backward_solospec_draft(
 
     let backward_dx_only = |m: &GlimmerLoraMat, x: &[f64], dy: &[f64], dx: &mut [f64]| {
         let mut throwaway = m.zero_grad();
-        m.backward(x, dy, b, dx, &mut throwaway);
+        m.backward(x, dy, total_t, dx, &mut throwaway);
     };
-
-    let mut scores = vec![0.0f64; total];
-    let mut d_probs = vec![0.0f64; total];
 
     for idx in (first_idx..draft.layers.len()).rev() {
         let layer = &draft.layers[idx];
@@ -1072,16 +1213,16 @@ pub fn backward_solospec_draft(
         let kl = keep_lora.map(|k| &k.layers[phys_l]);
         let lg = &mut grads.layers[phys_l];
 
-        let mut d_fo = vec![0.0f64; b * h];
-        rms_norm_backward(&lc.fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, b, h, &d_x, &mut d_fo);
+        let mut d_fo = vec![0.0f64; total_t * h];
+        rms_norm_backward(&lc.fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, total_t, h, &d_x, &mut d_fo);
         let mut d_ffn_inp = d_x.clone();
 
-        let mut d_fm = vec![0.0f64; b * inter];
-        layer.ff_down_proj.matmul_add_dx_on(&d_fo, b, &mut d_fm, backend)?;
+        let mut d_fm = vec![0.0f64; total_t * inter];
+        layer.ff_down_proj.matmul_add_dx_on(&d_fo, total_t, &mut d_fm, backend)?;
 
-        let mut d_fg = vec![0.0f64; b * inter];
-        let mut d_fu = vec![0.0f64; b * inter];
-        for i in 0..b * inter {
+        let mut d_fg = vec![0.0f64; total_t * inter];
+        let mut d_fu = vec![0.0f64; total_t * inter];
+        for i in 0..total_t * inter {
             let s = sigmoid(lc.fg[i]);
             let silu_g = lc.fg[i] * s;
             let d_silu = s * (1.0 + lc.fg[i] * (1.0 - s));
@@ -1089,165 +1230,226 @@ pub fn backward_solospec_draft(
             d_fg[i] = d_fm[i] * lc.fu[i] * d_silu;
         }
 
-        let mut d_fn_in = vec![0.0f64; b * h];
-        layer.ff_gate_proj.matmul_add_dx_on(&d_fg, b, &mut d_fn_in, backend)?;
-        layer.ff_up_proj.matmul_add_dx_on(&d_fu, b, &mut d_fn_in, backend)?;
-        rms_norm_backward(&lc.ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, b, h, &d_fn_in, &mut d_ffn_inp);
+        let mut d_fn_in = vec![0.0f64; total_t * h];
+        layer.ff_gate_proj.matmul_add_dx_on(&d_fg, total_t, &mut d_fn_in, backend)?;
+        layer.ff_up_proj.matmul_add_dx_on(&d_fu, total_t, &mut d_fn_in, backend)?;
+        rms_norm_backward(&lc.ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, total_t, h, &d_fn_in, &mut d_ffn_inp);
 
-        let mut d_ao = vec![0.0f64; b * h];
-        rms_norm_backward(&lc.ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, b, h, &d_ffn_inp, &mut d_ao);
+        let mut d_ao = vec![0.0f64; total_t * h];
+        rms_norm_backward(&lc.ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, total_t, h, &d_ffn_inp, &mut d_ao);
         let mut d_inp_sa = d_ffn_inp;
 
-        let mut d_gated = vec![0.0f64; b * qd];
-        layer.o_proj.matmul_add_dx_on(&d_ao, b, &mut d_gated, backend)?;
+        let mut d_gated = vec![0.0f64; total_t * qd];
+        layer.o_proj.matmul_add_dx_on(&d_ao, total_t, &mut d_gated, backend)?;
         if let (Some(a), Some(g)) = (&ll.o, &mut lg.o) {
-            a.backward(&lc.gated, &d_ao, b, &mut d_gated, g);
+            a.backward(&lc.gated, &d_ao, total_t, &mut d_gated, g);
         }
         if let Some(a) = kl.and_then(|k| k.o.as_ref()) {
             backward_dx_only(a, &lc.gated, &d_ao, &mut d_gated);
         }
 
-        let mut d_attn_out = vec![0.0f64; b * qd];
-        let mut d_gate_pre = vec![0.0f64; b * qd];
-        for i in 0..b * qd {
+        let mut d_attn_out = vec![0.0f64; total_t * qd];
+        let mut d_gate_pre = vec![0.0f64; total_t * qd];
+        for i in 0..total_t * qd {
             let g = lc.gate[i];
             d_attn_out[i] = d_gated[i] * g;
             d_gate_pre[i] = d_gated[i] * lc.attn_out[i] * g * (1.0 - g);
         }
 
         let window = cfg.is_sliding(phys_l).then_some(cfg.sliding_window);
-        let mut d_qr = vec![0.0f64; b * qd];
-        let mut d_kr = vec![0.0f64; b * kvd];
-        let mut d_v_blk = vec![0.0f64; b * kvd];
+        let theta = cfg.rope_theta(phys_l);
+        let mut d_qr = vec![0.0f64; total_t * qd];
+        let mut d_kr = vec![0.0f64; total_t * kvd];
+        let mut d_v_blk = vec![0.0f64; total_t * kvd];
 
-        for qh in 0..n_heads {
-            let kvh = qh / g_size;
-            for bi in 0..b {
-                let abs_i = p_len + bi;
-                let j_hi = match cache.mask_mode {
-                    BlockMaskMode::Causal => abs_i + 1,
-                    BlockMaskMode::BidirectionalBlock => total,
-                };
-                let j_lo = window.map_or(0, |w| (abs_i + 1).saturating_sub(w));
-                for s in &mut scores[j_lo..j_hi] {
-                    *s = f64::NEG_INFINITY;
-                }
-                let mut max_s = f64::NEG_INFINITY;
-                let q_off = bi * qd + qh * hd;
-                for j in j_lo..j_hi {
-                    if let Some(w) = window {
-                        if abs_i.abs_diff(j) >= w {
+        let run_attn_bwd_item = |p_len: usize,
+                                 b_len: usize,
+                                 qr_s: &[f64],
+                                 ka: &[f64],
+                                 va: &[f64],
+                                 d_ao_s: &[f64],
+                                 d_qr_s: &mut [f64],
+                                 d_kr_s: &mut [f64],
+                                 d_vb_s: &mut [f64]| {
+            let total = p_len + b_len;
+            let mut scores = vec![0.0f64; total];
+            let mut d_probs = vec![0.0f64; total];
+            for qh in 0..n_heads {
+                let kvh = qh / g_size;
+                for bi in 0..b_len {
+                    let abs_i = p_len + bi;
+                    let j_hi = match cache.mask_mode {
+                        BlockMaskMode::Causal => abs_i + 1,
+                        BlockMaskMode::BidirectionalBlock => total,
+                    };
+                    let j_lo = window.map_or(0, |w| (abs_i + 1).saturating_sub(w));
+                    for s in &mut scores[j_lo..j_hi] {
+                        *s = f64::NEG_INFINITY;
+                    }
+                    let mut max_s = f64::NEG_INFINITY;
+                    let q_off = bi * qd + qh * hd;
+                    for j in j_lo..j_hi {
+                        if let Some(w) = window {
+                            if abs_i.abs_diff(j) >= w {
+                                continue;
+                            }
+                        }
+                        let k_off = j * kvd + kvh * hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            dot += qr_s[q_off + d] * ka[k_off + d];
+                        }
+                        let sc = dot * attn_scale;
+                        scores[j] = sc;
+                        if sc > max_s {
+                            max_s = sc;
+                        }
+                    }
+                    let mut sum_e = 0.0f64;
+                    for j in j_lo..j_hi {
+                        if scores[j].is_finite() {
+                            let e = (scores[j] - max_s).exp();
+                            scores[j] = e;
+                            sum_e += e;
+                        } else {
+                            scores[j] = 0.0;
+                        }
+                    }
+                    let inv_e = 1.0 / sum_e;
+                    for j in j_lo..j_hi {
+                        scores[j] *= inv_e;
+                    }
+
+                    let out_off = bi * qd + qh * hd;
+                    let mut dot_dp = 0.0f64;
+                    for j in j_lo..j_hi {
+                        let p = scores[j];
+                        if p == 0.0 {
+                            d_probs[j] = 0.0;
                             continue;
                         }
-                    }
-                    let k_off = j * kvd + kvh * hd;
-                    let mut dot = 0.0f64;
-                    for d in 0..hd {
-                        dot += lc.qr[q_off + d] * lc.k_all[k_off + d];
-                    }
-                    let sc = dot * attn_scale;
-                    scores[j] = sc;
-                    if sc > max_s {
-                        max_s = sc;
-                    }
-                }
-                let mut sum_e = 0.0f64;
-                for j in j_lo..j_hi {
-                    if scores[j].is_finite() {
-                        let e = (scores[j] - max_s).exp();
-                        scores[j] = e;
-                        sum_e += e;
-                    } else {
-                        scores[j] = 0.0;
-                    }
-                }
-                let inv_e = 1.0 / sum_e;
-                for j in j_lo..j_hi {
-                    scores[j] *= inv_e;
-                }
-
-                let out_off = bi * qd + qh * hd;
-                let mut dot_dp = 0.0f64;
-                for j in j_lo..j_hi {
-                    let p = scores[j];
-                    if p == 0.0 {
-                        d_probs[j] = 0.0;
-                        continue;
-                    }
-                    let v_off = j * kvd + kvh * hd;
-                    let mut dp = 0.0f64;
-                    for d in 0..hd {
-                        dp += d_attn_out[out_off + d] * lc.v_all[v_off + d];
-                    }
-                    if j >= p_len {
-                        let jb = j - p_len;
-                        let vb_off = jb * kvd + kvh * hd;
+                        let v_off = j * kvd + kvh * hd;
+                        let mut dp = 0.0f64;
                         for d in 0..hd {
-                            d_v_blk[vb_off + d] += p * d_attn_out[out_off + d];
+                            dp += d_ao_s[out_off + d] * va[v_off + d];
                         }
+                        if j >= p_len {
+                            let jb = j - p_len;
+                            let vb_off = jb * kvd + kvh * hd;
+                            for d in 0..hd {
+                                d_vb_s[vb_off + d] += p * d_ao_s[out_off + d];
+                            }
+                        }
+                        d_probs[j] = dp;
+                        dot_dp += p * dp;
                     }
-                    d_probs[j] = dp;
-                    dot_dp += p * dp;
-                }
-                for j in j_lo..j_hi {
-                    let p = scores[j];
-                    if p == 0.0 {
-                        continue;
-                    }
-                    let ds = p * (d_probs[j] - dot_dp) * attn_scale;
-                    let k_off = j * kvd + kvh * hd;
-                    for d in 0..hd {
-                        d_qr[q_off + d] += ds * lc.k_all[k_off + d];
-                    }
-                    if j >= p_len {
-                        let jb = j - p_len;
-                        let kb_off = jb * kvd + kvh * hd;
+                    for j in j_lo..j_hi {
+                        let p = scores[j];
+                        if p == 0.0 {
+                            continue;
+                        }
+                        let ds = p * (d_probs[j] - dot_dp) * attn_scale;
+                        let k_off = j * kvd + kvh * hd;
                         for d in 0..hd {
-                            d_kr[kb_off + d] += ds * lc.qr[q_off + d];
+                            d_qr_s[q_off + d] += ds * ka[k_off + d];
+                        }
+                        if j >= p_len {
+                            let jb = j - p_len;
+                            let kb_off = jb * kvd + kvh * hd;
+                            for d in 0..hd {
+                                d_kr_s[kb_off + d] += ds * qr_s[q_off + d];
+                            }
                         }
                     }
                 }
             }
+            if let Some(th) = theta {
+                apply_rotate_half_rope_with_offset(d_qr_s, b_len, p_len, n_heads, hd, th, true);
+                apply_rotate_half_rope_with_offset(d_kr_s, b_len, p_len, n_kv, hd, th, true);
+            }
+        };
+
+        if n_items <= 1 {
+            run_attn_bwd_item(
+                cache.prefix_lens[0],
+                cache.block_lens[0],
+                &lc.qr,
+                &lc.k_all[0],
+                &lc.v_all[0],
+                &d_attn_out,
+                &mut d_qr,
+                &mut d_kr,
+                &mut d_v_blk,
+            );
+        } else {
+            let mut dqr_rem = d_qr.as_mut_slice();
+            let mut dkr_rem = d_kr.as_mut_slice();
+            let mut dvb_rem = d_v_blk.as_mut_slice();
+            let mut slices = Vec::with_capacity(n_items);
+            for gi in 0..n_items {
+                let b_len = cache.block_lens[gi];
+                let off = cache.offsets[gi];
+                let (dqr_s, r1) = dqr_rem.split_at_mut(b_len * qd);
+                let (dkr_s, r2) = dkr_rem.split_at_mut(b_len * kvd);
+                let (dvb_s, r3) = dvb_rem.split_at_mut(b_len * kvd);
+                dqr_rem = r1;
+                dkr_rem = r2;
+                dvb_rem = r3;
+                slices.push((
+                    cache.prefix_lens[gi],
+                    b_len,
+                    &lc.qr[off * qd..(off + b_len) * qd],
+                    lc.k_all[gi].as_slice(),
+                    lc.v_all[gi].as_slice(),
+                    &d_attn_out[off * qd..(off + b_len) * qd],
+                    dqr_s,
+                    dkr_s,
+                    dvb_s,
+                ));
+            }
+            std::thread::scope(|sc| {
+                for (p_len, b_len, qr_s, ka, va, dao_s, dqr_s, dkr_s, dvb_s) in slices {
+                    sc.spawn(move || {
+                        run_attn_bwd_item(p_len, b_len, qr_s, ka, va, dao_s, dqr_s, dkr_s, dvb_s);
+                    });
+                }
+            });
         }
 
-        let (mut d_qn, mut d_kn) = (d_qr, d_kr);
-        if let Some(theta) = cfg.rope_theta(phys_l) {
-            apply_rotate_half_rope_with_offset(&mut d_qn, b, p_len, n_heads, hd, theta, true);
-            apply_rotate_half_rope_with_offset(&mut d_kn, b, p_len, n_kv, hd, theta, true);
-        }
+        let (mut d_qn, d_kn) = (d_qr, d_kr);
         for s in &mut d_qn {
             *s *= cfg.qk_scale_factor;
         }
-        let mut d_q = vec![0.0f64; b * qd];
-        let mut d_k = vec![0.0f64; b * kvd];
-        rms_norm_backward(&lc.q, None, cfg.rms_norm_eps, b * n_heads, hd, &d_qn, &mut d_q);
-        rms_norm_backward(&lc.k, None, cfg.rms_norm_eps, b * n_kv, hd, &d_kn, &mut d_k);
+        let mut d_q = vec![0.0f64; total_t * qd];
+        let mut d_k = vec![0.0f64; total_t * kvd];
+        rms_norm_backward(&lc.q, None, cfg.rms_norm_eps, total_t * n_heads, hd, &d_qn, &mut d_q);
+        rms_norm_backward(&lc.k, None, cfg.rms_norm_eps, total_t * n_kv, hd, &d_kn, &mut d_k);
 
-        let mut d_attn_inp = vec![0.0f64; b * h];
-        layer.q_proj.matmul_add_dx_on(&d_q, b, &mut d_attn_inp, backend)?;
-        layer.k_proj.matmul_add_dx_on(&d_k, b, &mut d_attn_inp, backend)?;
-        layer.v_proj.matmul_add_dx_on(&d_v_blk, b, &mut d_attn_inp, backend)?;
-        layer.gate_proj.matmul_add_dx_on(&d_gate_pre, b, &mut d_attn_inp, backend)?;
+        let mut d_attn_inp = vec![0.0f64; total_t * h];
+        layer.q_proj.matmul_add_dx_on(&d_q, total_t, &mut d_attn_inp, backend)?;
+        layer.k_proj.matmul_add_dx_on(&d_k, total_t, &mut d_attn_inp, backend)?;
+        layer.v_proj.matmul_add_dx_on(&d_v_blk, total_t, &mut d_attn_inp, backend)?;
+        layer.gate_proj.matmul_add_dx_on(&d_gate_pre, total_t, &mut d_attn_inp, backend)?;
         if let (Some(a), Some(g)) = (&ll.q, &mut lg.q) {
-            a.backward(&lc.attn_inp, &d_q, b, &mut d_attn_inp, g);
+            a.backward(&lc.attn_inp, &d_q, total_t, &mut d_attn_inp, g);
         }
         if let Some(a) = kl.and_then(|k| k.q.as_ref()) {
             backward_dx_only(a, &lc.attn_inp, &d_q, &mut d_attn_inp);
         }
         if let (Some(a), Some(g)) = (&ll.k, &mut lg.k) {
-            a.backward(&lc.attn_inp, &d_k, b, &mut d_attn_inp, g);
+            a.backward(&lc.attn_inp, &d_k, total_t, &mut d_attn_inp, g);
         }
         if let Some(a) = kl.and_then(|k| k.k.as_ref()) {
             backward_dx_only(a, &lc.attn_inp, &d_k, &mut d_attn_inp);
         }
         if let (Some(a), Some(g)) = (&ll.v, &mut lg.v) {
-            a.backward(&lc.attn_inp, &d_v_blk, b, &mut d_attn_inp, g);
+            a.backward(&lc.attn_inp, &d_v_blk, total_t, &mut d_attn_inp, g);
         }
         if let Some(a) = kl.and_then(|k| k.v.as_ref()) {
             backward_dx_only(a, &lc.attn_inp, &d_v_blk, &mut d_attn_inp);
         }
         if let (Some(a), Some(g)) = (&ll.gate, &mut lg.gate) {
-            a.backward(&lc.attn_inp, &d_gate_pre, b, &mut d_attn_inp, g);
+            a.backward(&lc.attn_inp, &d_gate_pre, total_t, &mut d_attn_inp, g);
         }
         if let Some(a) = kl.and_then(|k| k.gate.as_ref()) {
             backward_dx_only(a, &lc.attn_inp, &d_gate_pre, &mut d_attn_inp);
@@ -1257,7 +1459,7 @@ pub fn backward_solospec_draft(
             &lc.inp_sa,
             Some(&layer.input_norm),
             cfg.rms_norm_eps,
-            b,
+            total_t,
             h,
             &d_attn_inp,
             &mut d_inp_sa,
@@ -2586,134 +2788,192 @@ pub fn run_cached_solospec_sit(
     let b = opts.block_size;
     let k_top = tcache.meta.top_k;
 
-    let run_row = |row_pos_in_meta: usize,
-                   start_pos_offset: usize,
-                   mask_anchor: bool,
-                   lora_cur: &GlimmerLora,
-                   mut acc_grads: Option<&mut GlimmerLoraGrads>,
-                   row_weight: f64|
-     -> Result<(f64, f64, f64, f64, f64, usize)> {
-        let rmeta = &tcache.meta.rows[row_pos_in_meta];
-        let max_prefix_len = rmeta.p0 + rmeta.n_pos;
-        let prefix_kv = tcache.load_row_kv_prefix(rmeta.row_index, max_prefix_len)?;
-        let (topk_ids, topk_probs) = tcache.load_row_topk(rmeta.row_index)?;
+    const MAX_SOLOSPEC_BATCH_PROMPTS: usize = 8;
 
-        let end_pos = rmeta.p0 + rmeta.n_pos;
-        let mut pos = (rmeta.p0 + start_pos_offset).min(end_pos.saturating_sub(1));
-        let mut prev_acc = 0usize;
-        let mut prev_carry: Vec<TopKCarry> = Vec::new();
+    struct LoadedPrompt<'a> {
+        rmeta: &'a TeacherCacheRowMeta,
+        prefix_kv: Vec<Option<GlimmerPrefixLayerKv>>,
+        topk_ids: Vec<u32>,
+        topk_probs: Vec<f32>,
+        pos: usize,
+        end_pos: usize,
+        mask_anchor: bool,
+        prev_acc: usize,
+        prev_carry: Vec<TopKCarry>,
+    }
+
+    let run_rows_batched = |row_specs: &[(usize, usize, bool)],
+                            lora_cur: &GlimmerLora,
+                            mut acc_grads: Option<&mut GlimmerLoraGrads>,
+                            row_weight: f64|
+     -> Result<(f64, f64, f64, f64, f64, usize)> {
         let mut sum_loss = 0.0f64;
         let mut sum_tv = 0.0f64;
         let mut sum_ce = 0.0f64;
         let mut sum_el = 0.0f64;
         let mut sum_acc = 0.0f64;
         let mut n_blk = 0usize;
+        let need_bwd = acc_grads.is_some();
 
-        for _ in 0..opts.blocks_per_prompt {
-            if pos >= end_pos {
-                break;
+        for chunk in row_specs.chunks(MAX_SOLOSPEC_BATCH_PROMPTS) {
+            let mut prompts = Vec::with_capacity(chunk.len());
+            for &(row_pos_in_meta, start_pos_offset, mask_anchor) in chunk {
+                let rmeta = &tcache.meta.rows[row_pos_in_meta];
+                let end_pos = rmeta.p0 + rmeta.n_pos;
+                let prefix_kv = tcache.load_row_kv_prefix(rmeta.row_index, end_pos)?;
+                let (topk_ids, topk_probs) = tcache.load_row_topk(rmeta.row_index)?;
+                let pos = (rmeta.p0 + start_pos_offset).min(end_pos.saturating_sub(1));
+                prompts.push(LoadedPrompt {
+                    rmeta,
+                    prefix_kv,
+                    topk_ids,
+                    topk_probs,
+                    pos,
+                    end_pos,
+                    mask_anchor,
+                    prev_acc: 0,
+                    prev_carry: Vec::new(),
+                });
             }
-            let rem = end_pos - pos;
-            let eval_b = rem.min(b);
-            let bonus_token = if mask_anchor {
-                spec_cfg.mask_token_id
-            } else {
-                rmeta.ids[pos]
-            };
-            let embeds = build_glimmer_draft_canvas(
-                &draft.cfg,
-                &draft.embed_tokens,
-                bonus_token,
-                prev_acc,
-                b,
-                spec_cfg.mask_token_id,
-                &prev_carry,
-            )?;
-            let fcache = forward_solospec_draft(
-                draft,
-                Some(&prefix_kv),
-                pos,
-                &embeds,
-                b,
-                spec_cfg.block_mask_mode,
-                Some(lora_cur),
-                keep_lora,
-                backend,
-            )?;
-            let draft_tokens: Vec<u32> = (0..eval_b)
-                .map(|j| argmax_f64(&fcache.capped_logits[j * v..(j + 1) * v]) as u32)
-                .collect();
-            let mut teacher_tokens = Vec::with_capacity(eval_b);
-            let mut verifier_probs = vec![0.0f64; b * v];
-            for j in 0..b {
-                if j < eval_b {
-                    let t_idx = (pos - rmeta.p0) + j;
-                    let id_slice = &topk_ids[t_idx * k_top..(t_idx + 1) * k_top];
-                    let pr_slice = &topk_probs[t_idx * k_top..(t_idx + 1) * k_top];
-                    teacher_tokens.push(id_slice[0]);
-                    for (&tid, &pr) in id_slice.iter().zip(pr_slice) {
-                        verifier_probs[j * v + tid as usize] += pr as f64;
-                    }
-                } else {
-                    verifier_probs[j * v] = 1.0;
+
+            // Cross-prompt batched rollout: each tick `k` runs ONE forward (+ ONE backward) over
+            // all still-active prompts in the chunk, preserving exact per-prompt `prev_carry`.
+            for _ in 0..opts.blocks_per_prompt {
+                let active_g: Vec<usize> = (0..prompts.len())
+                    .filter(|&g| prompts[g].pos < prompts[g].end_pos)
+                    .collect();
+                if active_g.is_empty() {
+                    break;
                 }
-            }
-            let raw_acc = accepted_prefix_len(&draft_tokens, &teacher_tokens)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let active_cap = match opts.active_mode {
-                SoloSpecActiveMode::Prefix => (raw_acc + 1).min(eval_b),
-                SoloSpecActiveMode::All => eval_b,
-            };
-            let active: Vec<usize> = (0..active_cap).collect();
-            let loss_out = solospec_loss_and_grad(
-                &fcache.capped_logits,
-                &verifier_probs,
-                b,
-                v,
-                &active,
-                &opts.loss_cfg,
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            if let Some(ref mut acc) = acc_grads {
-                let grads = backward_solospec_draft(
+                let mut embeds_list = Vec::with_capacity(active_g.len());
+                for &g in &active_g {
+                    let pr = &prompts[g];
+                    let bonus_token = if pr.mask_anchor {
+                        spec_cfg.mask_token_id
+                    } else {
+                        pr.rmeta.ids[pr.pos]
+                    };
+                    embeds_list.push(build_glimmer_draft_canvas(
+                        &draft.cfg,
+                        &draft.embed_tokens,
+                        bonus_token,
+                        pr.prev_acc,
+                        b,
+                        spec_cfg.mask_token_id,
+                        &pr.prev_carry,
+                    )?);
+                }
+                let items: Vec<DraftBatchItem<'_>> = active_g
+                    .iter()
+                    .enumerate()
+                    .map(|(bi, &g)| DraftBatchItem {
+                        prefix_kv: Some(&prompts[g].prefix_kv),
+                        prefix_len: prompts[g].pos,
+                        block_embeds: &embeds_list[bi],
+                        block_len: b,
+                    })
+                    .collect();
+                let fcache = forward_solospec_draft_batch_inner(
                     draft,
-                    &fcache,
-                    &loss_out.d_logits,
-                    &active,
-                    lora_cur,
+                    &items,
+                    spec_cfg.block_mask_mode,
+                    Some(lora_cur),
                     keep_lora,
                     backend,
+                    need_bwd,
                 )?;
-                acc.add_scaled(&grads, row_weight);
-            }
-            sum_loss += loss_out.loss;
-            sum_tv += loss_out.tv_component;
-            sum_ce += loss_out.ce_component;
-            sum_el += loss_out.expected_length;
-            sum_acc += raw_acc as f64;
-            n_blk += 1;
 
-            let mut next_carry = Vec::new();
-            let carry_end = b.saturating_sub(raw_acc);
-            if spec_cfg.carry_top_k > 0 && carry_end > 1 {
-                for j_next in 1..carry_end {
-                    let j_src = raw_acc + j_next;
-                    let t_idx = (pos - rmeta.p0) + j_src;
-                    if j_src < b && t_idx < rmeta.n_pos {
-                        let pairs: Vec<(u32, f32)> = topk_ids[t_idx * k_top..(t_idx + 1) * k_top]
-                            .iter()
-                            .copied()
-                            .zip(topk_probs[t_idx * k_top..(t_idx + 1) * k_top].iter().copied())
-                            .collect();
-                        if let Ok(c) = TopKCarry::from_sparse(&pairs, spec_cfg.carry_top_k) {
-                            next_carry.push(c);
+                let mut d_logits_list: Vec<Vec<f64>> = Vec::with_capacity(if need_bwd { active_g.len() } else { 0 });
+                let mut active_lists: Vec<Vec<usize>> = Vec::with_capacity(if need_bwd { active_g.len() } else { 0 });
+
+                for (bi, &g) in active_g.iter().enumerate() {
+                    let pr = &mut prompts[g];
+                    let logits_g = fcache.item_capped_logits(bi);
+                    let rem = pr.end_pos - pr.pos;
+                    let eval_b = rem.min(b);
+                    let draft_tokens: Vec<u32> = (0..eval_b)
+                        .map(|j| argmax_f64(&logits_g[j * v..(j + 1) * v]) as u32)
+                        .collect();
+                    let mut teacher_tokens = Vec::with_capacity(eval_b);
+                    let mut verifier_probs = vec![0.0f64; b * v];
+                    for j in 0..b {
+                        if j < eval_b {
+                            let t_idx = (pr.pos - pr.rmeta.p0) + j;
+                            let id_slice = &pr.topk_ids[t_idx * k_top..(t_idx + 1) * k_top];
+                            let pr_slice = &pr.topk_probs[t_idx * k_top..(t_idx + 1) * k_top];
+                            teacher_tokens.push(id_slice[0]);
+                            for (&tid, &prob) in id_slice.iter().zip(pr_slice) {
+                                verifier_probs[j * v + tid as usize] += prob as f64;
+                            }
+                        } else {
+                            verifier_probs[j * v] = 1.0;
                         }
                     }
+                    let raw_acc = accepted_prefix_len(&draft_tokens, &teacher_tokens)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let active_cap = match opts.active_mode {
+                        SoloSpecActiveMode::Prefix => (raw_acc + 1).min(eval_b),
+                        SoloSpecActiveMode::All => eval_b,
+                    };
+                    let active: Vec<usize> = (0..active_cap).collect();
+                    let loss_out = solospec_loss_and_grad(
+                        logits_g,
+                        &verifier_probs,
+                        b,
+                        v,
+                        &active,
+                        &opts.loss_cfg,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if need_bwd {
+                        d_logits_list.push(loss_out.d_logits);
+                        active_lists.push(active);
+                    }
+                    sum_loss += loss_out.loss;
+                    sum_tv += loss_out.tv_component;
+                    sum_ce += loss_out.ce_component;
+                    sum_el += loss_out.expected_length;
+                    sum_acc += raw_acc as f64;
+                    n_blk += 1;
+
+                    let mut next_carry = Vec::new();
+                    let carry_end = b.saturating_sub(raw_acc);
+                    if spec_cfg.carry_top_k > 0 && carry_end > 1 {
+                        for j_next in 1..carry_end {
+                            let j_src = raw_acc + j_next;
+                            let t_idx = (pr.pos - pr.rmeta.p0) + j_src;
+                            if j_src < b && t_idx < pr.rmeta.n_pos {
+                                let pairs: Vec<(u32, f32)> = pr.topk_ids[t_idx * k_top..(t_idx + 1) * k_top]
+                                    .iter()
+                                    .copied()
+                                    .zip(pr.topk_probs[t_idx * k_top..(t_idx + 1) * k_top].iter().copied())
+                                    .collect();
+                                if let Ok(c) = TopKCarry::from_sparse(&pairs, spec_cfg.carry_top_k) {
+                                    next_carry.push(c);
+                                }
+                            }
+                        }
+                    }
+                    pr.prev_acc = raw_acc;
+                    pr.prev_carry = next_carry;
+                    pr.pos += raw_acc + 1;
+                }
+
+                if let Some(ref mut acc) = acc_grads {
+                    let dl_refs: Vec<&[f64]> = d_logits_list.iter().map(Vec::as_slice).collect();
+                    let act_refs: Vec<&[usize]> = active_lists.iter().map(Vec::as_slice).collect();
+                    let grads = backward_solospec_draft_batch(
+                        draft,
+                        &fcache,
+                        &dl_refs,
+                        &act_refs,
+                        lora_cur,
+                        keep_lora,
+                        backend,
+                    )?;
+                    acc.add_scaled(&grads, row_weight);
                 }
             }
-            prev_acc = raw_acc;
-            prev_carry = next_carry;
-            pos += raw_acc + 1;
         }
         Ok((sum_loss, sum_tv, sum_ce, sum_el, sum_acc, n_blk))
     };
@@ -2722,13 +2982,11 @@ pub fn run_cached_solospec_sit(
         if indices.is_empty() {
             return Ok(None);
         }
-        let mut tot_acc = 0.0f64;
-        let mut tot_blk = 0usize;
-        for &idx in indices {
-            let (_, _, _, _, sa, nb) = run_row(idx, opts.pos_offset, false, lora_cur, None, 1.0)?;
-            tot_acc += sa;
-            tot_blk += nb;
-        }
+        let specs: Vec<(usize, usize, bool)> = indices
+            .iter()
+            .map(|&idx| (idx, opts.pos_offset, false))
+            .collect();
+        let (_, _, _, _, tot_acc, tot_blk) = run_rows_batched(&specs, lora_cur, None, 1.0)?;
         Ok(Some(tot_acc / tot_blk.max(1) as f64))
     };
 
@@ -2745,14 +3003,10 @@ pub fn run_cached_solospec_sit(
 
     for step in 1..=opts.steps {
         let mut accum = GlimmerLoraGrads::zeros_like(&lora);
-        let mut sum_loss = 0.0f64;
-        let mut sum_tv = 0.0f64;
-        let mut sum_ce = 0.0f64;
-        let mut sum_el = 0.0f64;
-        let mut sum_acc = 0.0f64;
-        let mut blocks = 0usize;
         let row_w = 1.0 / ((opts.grad_accum * opts.blocks_per_prompt) as f64);
 
+        // Preserve exact RNG draw order across `grad_accum` prompts before running batched ticks.
+        let mut step_specs = Vec::with_capacity(opts.grad_accum);
         for _ in 0..opts.grad_accum {
             let idx = train_indices[(rng.next_u64() as usize) % train_indices.len()];
             let off = if opts.random_pos_offset {
@@ -2765,15 +3019,10 @@ pub fn run_cached_solospec_sit(
             };
             let mask_anchor = opts.mask_anchor_prob > 0.0
                 && ((rng.next_u64() as f64) / (u64::MAX as f64)) < opts.mask_anchor_prob;
-            let (l, tv, ce, el, acc, nb) =
-                run_row(idx, off, mask_anchor, &lora, Some(&mut accum), row_w)?;
-            sum_loss += l;
-            sum_tv += tv;
-            sum_ce += ce;
-            sum_el += el;
-            sum_acc += acc;
-            blocks += nb;
+            step_specs.push((idx, off, mask_anchor));
         }
+        let (sum_loss, sum_tv, sum_ce, sum_el, sum_acc, blocks) =
+            run_rows_batched(&step_specs, &lora, Some(&mut accum), row_w)?;
 
         let lr_step = lr_at(step as u64 - 1, opts.lr, opts.warmup_steps, opts.steps as u64);
         let scfg = GlimmerSitConfig {
@@ -3829,5 +4078,175 @@ mod tests {
         .unwrap();
         assert!(p_unmasked["ce_by_depth"][0].as_f64().unwrap().is_finite());
         assert!(p_masked["ce_by_depth"][0].as_f64().unwrap().is_finite());
+    }
+
+    #[test]
+    fn batched_solospec_draft_matches_single_prompt_cpu_and_vulkan() {
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 4242);
+        let draft_layers: Vec<usize> = (0..cfg.num_hidden_layers).collect();
+        let draft = GlimmerDraftBody::from_body(&body, &draft_layers).unwrap();
+        let lora = GlimmerLora::init_draft_layers(
+            &cfg,
+            &draft_layers,
+            3,
+            6.0,
+            &GlimmerLoraTargets::attn_only(),
+            999,
+        );
+        let b = 4usize;
+        let v = cfg.vocab_size;
+
+        // Three prompts with distinct prefix lengths, distinct active sets, and non-empty prev_carry.
+        let p0_toks = vec![1u32, 3, 5, 7, 9];
+        let p1_toks = vec![2u32, 4, 6, 8, 10, 12, 14];
+        let p2_toks = vec![3u32, 6, 9];
+        let (vc0, _) = prefill_verifier_cache(&body, &p0_toks, Some(&lora), GlimmerBackend::Cpu).unwrap();
+        let (vc1, _) = prefill_verifier_cache(&body, &p1_toks, Some(&lora), GlimmerBackend::Cpu).unwrap();
+        let (vc2, _) = prefill_verifier_cache(&body, &p2_toks, Some(&lora), GlimmerBackend::Cpu).unwrap();
+
+        let carry0 = vec![TopKCarry { entries: vec![(11, 0.7), (13, 0.3)] }];
+        let carry1 = vec![
+            TopKCarry { entries: vec![(5, 0.6), (17, 0.4)] },
+            TopKCarry { entries: vec![(21, 1.0)] },
+        ];
+        let e0 = build_glimmer_draft_canvas(&cfg, &body.embed_tokens, 15, 1, b, 0, &carry0).unwrap();
+        let e1 = build_glimmer_draft_canvas(&cfg, &body.embed_tokens, 16, 0, b, 0, &carry1).unwrap();
+        let e2 = build_glimmer_draft_canvas(&cfg, &body.embed_tokens, 12, 2, b, 0, &[]).unwrap();
+
+        let d0: Vec<f64> = (0..b * v).map(|i| ((i % 13) as f64 - 6.0) * 0.02).collect();
+        let d1: Vec<f64> = (0..b * v).map(|i| ((i % 17) as f64 - 8.0) * 0.015).collect();
+        let d2: Vec<f64> = (0..b * v).map(|i| ((i % 11) as f64 - 5.0) * 0.025).collect();
+        let a0: Vec<usize> = vec![0, 1];
+        let a1: Vec<usize> = vec![0, 1, 2, 3];
+        let a2: Vec<usize> = vec![0];
+
+        let items = [
+            DraftBatchItem { prefix_kv: Some(&vc0.layers), prefix_len: p0_toks.len(), block_embeds: &e0, block_len: b },
+            DraftBatchItem { prefix_kv: Some(&vc1.layers), prefix_len: p1_toks.len(), block_embeds: &e1, block_len: b },
+            DraftBatchItem { prefix_kv: Some(&vc2.layers), prefix_len: p2_toks.len(), block_embeds: &e2, block_len: b },
+        ];
+        let d_refs: [&[f64]; 3] = [&d0, &d1, &d2];
+        let a_refs: [&[usize]; 3] = [&a0, &a1, &a2];
+
+        // Single-prompt CPU reference.
+        let mut ref_logits = Vec::new();
+        let mut ref_grads = GlimmerLoraGrads::zeros_like(&lora);
+        for gi in 0..3 {
+            let fc = forward_solospec_draft(
+                &draft,
+                items[gi].prefix_kv,
+                items[gi].prefix_len,
+                items[gi].block_embeds,
+                b,
+                BlockMaskMode::BidirectionalBlock,
+                Some(&lora),
+                None,
+                GlimmerBackend::Cpu,
+            )
+            .unwrap();
+            let gs = backward_solospec_draft(
+                &draft,
+                &fc,
+                d_refs[gi],
+                a_refs[gi],
+                &lora,
+                None,
+                GlimmerBackend::Cpu,
+            )
+            .unwrap();
+            ref_logits.push(fc.capped_logits().to_vec());
+            ref_grads.add_scaled(&gs, 1.0);
+        }
+
+        let max_grad_diff = |g1: &GlimmerLoraGrads, g2: &GlimmerLoraGrads| -> f64 {
+            let mut mx = 0.0f64;
+            for (l1, l2) in g1.layers.iter().zip(&g2.layers) {
+                for (m1, m2) in [
+                    (&l1.q, &l2.q),
+                    (&l1.k, &l2.k),
+                    (&l1.v, &l2.v),
+                    (&l1.gate, &l2.gate),
+                    (&l1.o, &l2.o),
+                ] {
+                    if let (Some(a), Some(b)) = (m1, m2) {
+                        for (x, y) in a.a.iter().zip(&b.a).chain(a.b.iter().zip(&b.b)) {
+                            mx = mx.max((x - y).abs());
+                        }
+                    }
+                }
+            }
+            mx
+        };
+
+        // Batched CPU parity (< 1e-10).
+        let bc = forward_solospec_draft_batch(
+            &draft,
+            &items,
+            BlockMaskMode::BidirectionalBlock,
+            Some(&lora),
+            None,
+            GlimmerBackend::Cpu,
+        )
+        .unwrap();
+        for gi in 0..3 {
+            let ml = ref_logits[gi]
+                .iter()
+                .zip(bc.item_capped_logits(gi))
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f64, f64::max);
+            assert!(ml < 1e-10, "cpu batch logit diff item {gi}: {ml:.3e}");
+        }
+        let bg = backward_solospec_draft_batch(
+            &draft,
+            &bc,
+            &d_refs,
+            &a_refs,
+            &lora,
+            None,
+            GlimmerBackend::Cpu,
+        )
+        .unwrap();
+        let mg = max_grad_diff(&ref_grads, &bg);
+        assert!(mg < 1e-10, "cpu batch grad diff: {mg:.3e}");
+
+        // Batched Vulkan parity (< 1e-4), skipped cleanly if no Vulkan device is available.
+        let vk = match crate::glimmer::vk_mm::GlimmerVulkan::new() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("skipping Vulkan batch parity check: {e}");
+                return;
+            }
+        };
+        let bcv = forward_solospec_draft_batch(
+            &draft,
+            &items,
+            BlockMaskMode::BidirectionalBlock,
+            Some(&lora),
+            None,
+            GlimmerBackend::Vulkan(&vk),
+        )
+        .unwrap();
+        for gi in 0..3 {
+            let ml = ref_logits[gi]
+                .iter()
+                .zip(bcv.item_capped_logits(gi))
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f64, f64::max);
+            assert!(ml < 1e-4, "vk batch logit diff item {gi}: {ml:.3e}");
+        }
+        let bgv = backward_solospec_draft_batch(
+            &draft,
+            &bcv,
+            &d_refs,
+            &a_refs,
+            &lora,
+            None,
+            GlimmerBackend::Vulkan(&vk),
+        )
+        .unwrap();
+        vk.clear_weight_cache();
+        let mgv = max_grad_diff(&ref_grads, &bgv);
+        assert!(mgv < 1e-4, "vk batch grad diff: {mgv:.3e}");
     }
 }

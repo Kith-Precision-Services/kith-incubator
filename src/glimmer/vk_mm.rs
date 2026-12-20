@@ -101,7 +101,9 @@ pub struct GlimmerVulkan {
     pipe_mm_dx_skinny_t8: vk::Pipeline,
     pipe_mm_dx_skinny_t16: vk::Pipeline,
     pipe_mm_dx_reduce: vk::Pipeline,
+    pipe_mm_t_tile_m32: vk::Pipeline,
     pipe_mm_t_tile: vk::Pipeline,
+    pipe_mm_dx_tile_m32: vk::Pipeline,
     pipe_mm_dx_tile: vk::Pipeline,
     desc_pool: vk::DescriptorPool,
     desc_set: vk::DescriptorSet,
@@ -338,7 +340,9 @@ impl GlimmerVulkan {
         let mut pipe_mm_dx_skinny_t8 = vk::Pipeline::null();
         let mut pipe_mm_dx_skinny_t16 = vk::Pipeline::null();
         let mut pipe_mm_dx_reduce = vk::Pipeline::null();
+        let mut pipe_mm_t_tile_m32 = vk::Pipeline::null();
         let mut pipe_mm_t_tile = vk::Pipeline::null();
+        let mut pipe_mm_dx_tile_m32 = vk::Pipeline::null();
         let mut pipe_mm_dx_tile = vk::Pipeline::null();
         let mut desc_pool = vk::DescriptorPool::null();
         let mut cmd_pool = vk::CommandPool::null();
@@ -356,8 +360,10 @@ impl GlimmerVulkan {
             pipe_mm_dx_skinny_t8 = create_compute_pipeline(d, pipe_layout, mod_mm_dx_skinny, Some(8), "mm_dx_skinny_t8")?;
             pipe_mm_dx_skinny_t16 = create_compute_pipeline(d, pipe_layout, mod_mm_dx_skinny, Some(16), "mm_dx_skinny_t16")?;
             pipe_mm_dx_reduce = create_compute_pipeline(d, pipe_layout_reduce, mod_mm_dx_reduce, None, "mm_dx_reduce")?;
-            pipe_mm_t_tile = create_compute_pipeline(d, pipe_layout, mod_mm_t_tile, None, "mm_t_tile")?;
-            pipe_mm_dx_tile = create_compute_pipeline(d, pipe_layout, mod_mm_dx_tile, None, "mm_dx_tile")?;
+            pipe_mm_t_tile_m32 = create_compute_pipeline(d, pipe_layout, mod_mm_t_tile, Some(32), "mm_t_tile_m32")?;
+            pipe_mm_t_tile = create_compute_pipeline(d, pipe_layout, mod_mm_t_tile, Some(64), "mm_t_tile_m64")?;
+            pipe_mm_dx_tile_m32 = create_compute_pipeline(d, pipe_layout, mod_mm_dx_tile, Some(32), "mm_dx_tile_m32")?;
+            pipe_mm_dx_tile = create_compute_pipeline(d, pipe_layout, mod_mm_dx_tile, Some(64), "mm_dx_tile_m64")?;
 
             let sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -406,7 +412,7 @@ impl GlimmerVulkan {
                     for p in [
                         pipe_mm_t_skinny_t8, pipe_mm_t_skinny_t16,
                         pipe_mm_dx_skinny_t8, pipe_mm_dx_skinny_t16,
-                        pipe_mm_dx_reduce, pipe_mm_t_tile, pipe_mm_dx_tile,
+                        pipe_mm_dx_reduce, pipe_mm_t_tile_m32, pipe_mm_t_tile, pipe_mm_dx_tile_m32, pipe_mm_dx_tile,
                     ] {
                         if p != vk::Pipeline::null() { d.destroy_pipeline(p, None); }
                     }
@@ -438,7 +444,7 @@ impl GlimmerVulkan {
                 for p in [
                     pipe_mm_t_skinny_t8, pipe_mm_t_skinny_t16,
                     pipe_mm_dx_skinny_t8, pipe_mm_dx_skinny_t16,
-                    pipe_mm_dx_reduce, pipe_mm_t_tile, pipe_mm_dx_tile,
+                    pipe_mm_dx_reduce, pipe_mm_t_tile_m32, pipe_mm_t_tile, pipe_mm_dx_tile_m32, pipe_mm_dx_tile,
                 ] {
                     d.destroy_pipeline(p, None);
                 }
@@ -473,7 +479,9 @@ impl GlimmerVulkan {
             pipe_mm_dx_skinny_t8,
             pipe_mm_dx_skinny_t16,
             pipe_mm_dx_reduce,
+            pipe_mm_t_tile_m32,
             pipe_mm_t_tile,
+            pipe_mm_dx_tile_m32,
             pipe_mm_dx_tile,
             desc_pool,
             desc_set,
@@ -1078,6 +1086,12 @@ impl GlimmerVulkan {
         } else if t <= 16 {
             let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(4), max_wg[0], max_wg[1])?;
             (self.pipe_mm_t_skinny_t16, gx, gy)
+        } else if t <= 32 {
+            (
+                self.pipe_mm_t_tile_m32,
+                (out_dim as u32).div_ceil(64),
+                1,
+            )
         } else {
             (
                 self.pipe_mm_t_tile,
@@ -1153,6 +1167,13 @@ impl GlimmerVulkan {
         } else if t <= 16 {
             let (gx, gy) = split_1d_grid((in_dim as u32).div_ceil(64), max_wg[0], max_wg[1])?;
             (self.pipe_mm_dx_skinny_t16, gx, gy, self.choose_dx_split_k(t, out_dim, in_dim))
+        } else if t <= 32 {
+            (
+                self.pipe_mm_dx_tile_m32,
+                (in_dim as u32).div_ceil(64),
+                1,
+                1,
+            )
         } else {
             (
                 self.pipe_mm_dx_tile,
@@ -1229,7 +1250,9 @@ impl Drop for GlimmerVulkan {
                 self.pipe_mm_dx_skinny_t8,
                 self.pipe_mm_dx_skinny_t16,
                 self.pipe_mm_dx_reduce,
+                self.pipe_mm_t_tile_m32,
                 self.pipe_mm_t_tile,
+                self.pipe_mm_dx_tile_m32,
                 self.pipe_mm_dx_tile,
             ] {
                 d.destroy_pipeline(p, None);
@@ -1524,6 +1547,54 @@ mod tests {
                 dx[0]
             );
             assert!(y[0].is_finite() && dx[0].is_finite());
+            vk.clear_weight_cache();
+        }
+    }
+
+    #[test]
+    #[ignore = "real-shape GPU T-sweep microbenchmark (T=8,16,32,64; allocates up to ~3.5 GiB for lm_head)"]
+    fn vk_solospec_batch_t_sweep() {
+        let Some(vk) = try_open_vk() else { return };
+        let shapes = [
+            ("attn_q/o", 6656usize, 6656usize),
+            ("ff_gate/up", 19968, 6656),
+            ("ff_down", 6656, 19968),
+            ("lm_head", 262144, 6656),
+        ];
+        for (name, out_dim, in_dim) in shapes {
+            let bytes_w = (out_dim * in_dim * 2) as f64;
+            let w = vec![half::bf16::from_f32(0.01).to_bits(); out_dim * in_dim];
+            for t in [8usize, 16, 32, 64] {
+                let x = vec![0.01f64; t * in_dim];
+                let dy = vec![0.01f64; t * out_dim];
+                let iters = if out_dim >= 100_000 { 3 } else { 8 };
+
+                let y = vk.matmul_t(&x, &w, t, out_dim, in_dim).unwrap();
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let _ = vk.matmul_t(&x, &w, t, out_dim, in_dim).unwrap();
+                }
+                let ms_t = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                let gbs_t = (bytes_w / 1e9) / (ms_t / 1000.0);
+
+                let mut dx = vec![0.0f64; t * in_dim];
+                vk.matmul_add_dx(&dy, &w, t, out_dim, in_dim, &mut dx).unwrap();
+                let t1 = std::time::Instant::now();
+                for _ in 0..iters {
+                    dx.fill(0.0);
+                    vk.matmul_add_dx(&dy, &w, t, out_dim, in_dim, &mut dx).unwrap();
+                }
+                let ms_dx = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+                let gbs_dx = (bytes_w / 1e9) / (ms_dx / 1000.0);
+
+                eprintln!(
+                    "SWEEP {name:10} T={t:2} [{out_dim:6}x{in_dim:5}] imported={} | mm_t: {ms_t:6.2} ms ({gbs_t:6.1} GB/s, {:.3} ms/tok) | mm_dx: {ms_dx:6.2} ms ({gbs_dx:6.1} GB/s, {:.3} ms/tok)",
+                    vk.imported_weights(),
+                    ms_t / t as f64,
+                    ms_dx / t as f64,
+                );
+                assert!(y[0].is_finite() && dx[0].is_finite());
+            }
             vk.clear_weight_cache();
         }
     }
