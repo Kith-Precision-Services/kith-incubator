@@ -22,6 +22,7 @@ pub mod orth;
 pub mod sit;
 pub mod solospec;
 pub mod template;
+pub mod vk_mm;
 
 pub use body::{
     GlimmerBackend, GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads, GlimmerLoraTargets,
@@ -52,3 +53,4 @@ pub use template::{
     escape_attr, escape_header, escape_text, render_atem_call, render_conversation, ChatMessage,
     RenderedTurn, ToolCall,
 };
+pub use vk_mm::GlimmerVulkan;

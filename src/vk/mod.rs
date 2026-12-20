@@ -62,6 +62,11 @@ pub mod spv {
     pub const EXPERT_FOLD: &[u8] = spv!("expert_fold");
     pub const EXPERT_FOLD_DP: &[u8] = spv!("expert_fold_dp");
     pub const MATMUL_BF16U16_F32: &[u8] = spv!("matmul_bf16u16_f32");
+    pub const GLIMMER_BF16_MM_T_SKINNY: &[u8] = spv!("glimmer_bf16_mm_t_skinny");
+    pub const GLIMMER_BF16_MM_DX_SKINNY: &[u8] = spv!("glimmer_bf16_mm_dx_skinny");
+    pub const GLIMMER_BF16_MM_DX_REDUCE: &[u8] = spv!("glimmer_bf16_mm_dx_reduce");
+    pub const GLIMMER_BF16_MM_T_TILE: &[u8] = spv!("glimmer_bf16_mm_t_tile");
+    pub const GLIMMER_BF16_MM_DX_TILE: &[u8] = spv!("glimmer_bf16_mm_dx_tile");
 }
 
 /// The one device (P4's `Gpu`), opened once, with M2's buffers, pipelines and recorder on it.

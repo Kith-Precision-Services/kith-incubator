@@ -33,6 +33,7 @@ use crate::glimmer::config::GlimmerConfig;
 use crate::glimmer::load::ShardedSafetensors;
 #[cfg(target_os = "macos")]
 use crate::glimmer::metal_mm::GlimmerMetal;
+use crate::glimmer::vk_mm::GlimmerVulkan;
 
 /// Compute backend for BF16 linear projections inside Muse Glimmer 1.5.
 #[derive(Clone, Copy)]
@@ -40,9 +41,7 @@ pub enum GlimmerBackend<'a> {
     Cpu,
     #[cfg(target_os = "macos")]
     Metal(&'a GlimmerMetal),
-    #[cfg(not(target_os = "macos"))]
-    #[doc(hidden)]
-    _Phantom(std::marker::PhantomData<&'a ()>),
+    Vulkan(&'a GlimmerVulkan),
 }
 
 impl<'a> GlimmerBackend<'a> {
@@ -52,8 +51,7 @@ impl<'a> GlimmerBackend<'a> {
             GlimmerBackend::Cpu => {}
             #[cfg(target_os = "macos")]
             GlimmerBackend::Metal(m) => m.clear_weight_cache(),
-            #[cfg(not(target_os = "macos"))]
-            GlimmerBackend::_Phantom(_) => {}
+            GlimmerBackend::Vulkan(v) => v.clear_weight_cache(),
         }
     }
 }
@@ -239,8 +237,7 @@ impl Bf16Mat {
             GlimmerBackend::Cpu => Ok(self.matmul_t(x, t)),
             #[cfg(target_os = "macos")]
             GlimmerBackend::Metal(m) => m.matmul_t(x, &self.data, t, self.out_dim, self.in_dim),
-            #[cfg(not(target_os = "macos"))]
-            GlimmerBackend::_Phantom(_) => unreachable!(),
+            GlimmerBackend::Vulkan(v) => v.matmul_t(x, &self.data, t, self.out_dim, self.in_dim),
         }
     }
 
@@ -258,8 +255,7 @@ impl Bf16Mat {
             }
             #[cfg(target_os = "macos")]
             GlimmerBackend::Metal(m) => m.matmul_add_dx(dy, &self.data, t, self.out_dim, self.in_dim, dx),
-            #[cfg(not(target_os = "macos"))]
-            GlimmerBackend::_Phantom(_) => unreachable!(),
+            GlimmerBackend::Vulkan(v) => v.matmul_add_dx(dy, &self.data, t, self.out_dim, self.in_dim, dx),
         }
     }
 }
@@ -965,7 +961,7 @@ pub(crate) fn tail_loss_and_grads(
     )
 }
 
-/// Backend-parameterized tail forward + backward (`Cpu` or `Metal`).
+/// Backend-parameterized tail forward + backward (`Cpu`, `Metal`, or `Vulkan`).
 /// Evaluates `lm_head` strictly on supervised positions (`loss_mask[pos] == true`), skipping
 /// prompt positions entirely with zero mathematical change.
 #[allow(clippy::too_many_arguments)]

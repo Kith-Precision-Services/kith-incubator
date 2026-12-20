@@ -44,7 +44,7 @@ pub struct GlimmerCacheCli {
     /// Output directory receiving `hid.safetensors` and `meta.json`
     #[arg(long)]
     pub out_dir: PathBuf,
-    /// Compute backend: `metal` (default on macOS) or `cpu`
+    /// Compute backend: `metal` (default on macOS), `vulkan`/`vk`, or `cpu` (default elsewhere)
     #[arg(long, default_value = if cfg!(target_os = "macos") { "metal" } else { "cpu" })]
     pub device: String,
 }
@@ -138,7 +138,7 @@ pub struct GlimmerSftCli {
     pub o_proj_only: bool,
     #[arg(long)]
     pub attn_only: bool,
-    /// Compute backend: `metal` (default on macOS) or `cpu`
+    /// Compute backend: `metal` (default on macOS), `vulkan`/`vk`, or `cpu` (default elsewhere)
     #[arg(long, default_value = if cfg!(target_os = "macos") { "metal" } else { "cpu" })]
     pub device: String,
     #[arg(long, default_value_t = 42)]
@@ -380,6 +380,7 @@ enum OwnedBackend {
     Cpu,
     #[cfg(target_os = "macos")]
     Metal(crate::glimmer::metal_mm::GlimmerMetal),
+    Vulkan(crate::glimmer::vk_mm::GlimmerVulkan),
 }
 
 impl OwnedBackend {
@@ -396,7 +397,8 @@ impl OwnedBackend {
                     bail!("--device metal is only available on macOS")
                 }
             }
-            other => bail!("unsupported --device {other:?}; expected `metal` or `cpu`"),
+            "vulkan" | "vk" => Ok(OwnedBackend::Vulkan(crate::glimmer::vk_mm::GlimmerVulkan::new()?)),
+            other => bail!("unsupported --device {other:?}; expected `metal`, `vulkan`/`vk`, or `cpu`"),
         }
     }
 
@@ -405,6 +407,7 @@ impl OwnedBackend {
             OwnedBackend::Cpu => GlimmerBackend::Cpu,
             #[cfg(target_os = "macos")]
             OwnedBackend::Metal(m) => GlimmerBackend::Metal(m),
+            OwnedBackend::Vulkan(v) => GlimmerBackend::Vulkan(v),
         }
     }
 
@@ -413,6 +416,7 @@ impl OwnedBackend {
             OwnedBackend::Cpu => "cpu",
             #[cfg(target_os = "macos")]
             OwnedBackend::Metal(_) => "metal",
+            OwnedBackend::Vulkan(_) => "vulkan",
         }
     }
 }
@@ -567,7 +571,7 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         let body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
         for epoch in 0..a.epochs {
             for chunk in rows.chunks(a.grad_accum) {
-                let loss = if keep_lora.is_some() || orth_sub.is_some() || backend.name() == "metal" {
+                let loss = if keep_lora.is_some() || orth_sub.is_some() || backend.name() != "cpu" {
                     let tail = GlimmerTail::from_body(&body, 0);
                     let cached: Vec<_> = chunk
                         .iter()

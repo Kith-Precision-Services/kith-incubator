@@ -177,6 +177,10 @@ pub struct Gpu {
     pub coopmat: bool,
     /// VK_KHR_shader_bfloat16 with bf16 cooperative matrices enabled (under the same lift, where the device has them; else false)
     pub coopmat_bf16: bool,
+    /// VK_EXT_external_memory_host enabled (only when opened via `open_index_with_host_import`).
+    pub ext_memory_host: bool,
+    /// Minimum host pointer alignment reported by VK_EXT_external_memory_host (0 when unavailable).
+    pub min_imported_host_ptr_alignment: u64,
     pool: vk::CommandPool,
     // Dropped last: the device is destroyed before the instance.
     pub inst: Instance,
@@ -188,6 +192,11 @@ impl Gpu {
     }
 
     pub fn open_index(explicit: Option<usize>) -> VkRes<Self> {
+        Self::open_index_with_host_import(explicit, false)
+    }
+
+    /// Open a Vulkan compute device, optionally enabling `VK_EXT_external_memory_host` when present.
+    pub fn open_index_with_host_import(explicit: Option<usize>, want_host_import: bool) -> VkRes<Self> {
         let inst = Instance::new()?;
         let (index, physical) = inst.pick_index(explicit)?;
         let i = &inst.instance;
@@ -196,15 +205,20 @@ impl Gpu {
         let exts = inst.device_extensions(physical);
         let has_ext = |n: &str| exts.iter().any(|e| e == n);
         let sgsc_ok = props.api_version >= vk::API_VERSION_1_3 || has_ext("VK_EXT_subgroup_size_control");
+        let ext_host_ok = want_host_import && has_ext("VK_EXT_external_memory_host");
         let mut maint3 = vk::PhysicalDeviceMaintenance3Properties::default();
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut sgsc_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         let mut float_controls = vk::PhysicalDeviceFloatControlsProperties::default();
+        let mut host_mem_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
         {
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut maint3).push_next(&mut driver).push_next(&mut subgroup).push_next(&mut float_controls);
             if sgsc_ok {
                 p2 = p2.push_next(&mut sgsc_props);
+            }
+            if ext_host_ok {
+                p2 = p2.push_next(&mut host_mem_props);
             }
             unsafe { i.get_physical_device_properties2(physical, &mut p2) };
         }
@@ -224,6 +238,10 @@ impl Gpu {
         }
         if sgsc_ok && props.api_version < vk::API_VERSION_1_3 {
             names.push(c"VK_EXT_subgroup_size_control".as_ptr());
+        }
+        let ext_memory_host = ext_host_ok && host_mem_props.min_imported_host_pointer_alignment > 0;
+        if ext_memory_host {
+            names.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
         let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
         let mut s16 = vk::PhysicalDevice16BitStorageFeatures::default();
@@ -345,6 +363,8 @@ impl Gpu {
             timestamp_valid_bits: families[queue_family as usize].timestamp_valid_bits,
             coopmat,
             coopmat_bf16,
+            ext_memory_host,
+            min_imported_host_ptr_alignment: if ext_memory_host { host_mem_props.min_imported_host_pointer_alignment } else { 0 },
             pool,
             inst,
         })

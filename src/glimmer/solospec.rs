@@ -2947,6 +2947,7 @@ pub struct GlimmerSolospecCacheCli {
     pub keep_alpha: f64,
     #[arg(long)]
     pub out_dir: PathBuf,
+    /// Compute backend: `metal` (default on macOS), `vulkan`/`vk`, or `cpu` (default elsewhere)
     #[arg(long, default_value = if cfg!(target_os = "macos") { "metal" } else { "cpu" })]
     pub device: String,
 }
@@ -3027,6 +3028,7 @@ pub struct GlimmerSolospecSitCli {
     pub out_peft: Option<PathBuf>,
     #[arg(long)]
     pub out_gguf: Option<PathBuf>,
+    /// Compute backend: `metal` (default on macOS), `vulkan`/`vk`, or `cpu` (default elsewhere)
     #[arg(long, default_value = if cfg!(target_os = "macos") { "metal" } else { "cpu" })]
     pub device: String,
     #[arg(long, default_value_t = 42)]
@@ -3071,6 +3073,7 @@ pub struct GlimmerSolospecProbeCli {
     pub keep_lora: Option<PathBuf>,
     #[arg(long, default_value_t = 16.0)]
     pub keep_alpha: f64,
+    /// Compute backend: `metal` (default on macOS), `vulkan`/`vk`, or `cpu` (default elsewhere)
     #[arg(long, default_value = if cfg!(target_os = "macos") { "metal" } else { "cpu" })]
     pub device: String,
 }
