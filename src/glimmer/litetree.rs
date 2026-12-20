@@ -1244,6 +1244,7 @@ pub struct GlimmerLitetreeTrainCli {
     /// Optional pre-extracted JSONL samples (`LiteTreeSample`); if omitted, `--teacher-cache` is required.
     #[arg(long)]
     pub samples: Option<PathBuf>,
+    /// Single teacher cache dir, parent dir of shard subdirs, or comma-separated shard dirs
     #[arg(long)]
     pub teacher_cache: Option<PathBuf>,
     /// PEFT dir, `.safetensors` checkpoint, or `"zero"` for unadapted draft body baseline

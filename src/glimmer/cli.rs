@@ -831,6 +831,13 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
 
     let report = if let Some(cache_dir) = a.teacher_cache.as_deref() {
         let tcache = GlimmerTeacherCache::open(cache_dir)?;
+        if tcache.shard_count() > 1 {
+            eprintln!(
+                "glimmer-solospec-sit: opened {} teacher cache shards ({} rows total)",
+                tcache.shard_count(),
+                tcache.meta.rows.len()
+            );
+        }
         let active_layers = if tcache.meta.draft_layer_ids.is_empty() {
             draft_layers
         } else {
@@ -1050,6 +1057,13 @@ pub fn run_litetree_train_cli(a: GlimmerLitetreeTrainCli) -> Result<Value> {
             .as_deref()
             .context("either --samples or --teacher-cache is required")?;
         let tcache = GlimmerTeacherCache::open(cache_dir)?;
+        if tcache.shard_count() > 1 {
+            eprintln!(
+                "glimmer-litetree-train: opened {} teacher cache shards ({} rows total)",
+                tcache.shard_count(),
+                tcache.meta.rows.len()
+            );
+        }
         let (lora, fusion, spec_opt) = load_optional_draft_adapter(&a.adapter, a.alpha, &cfg)?;
         let draft_layers = if let Some(ref sc) = spec_opt {
             if !sc.draft_layer_ids.is_empty() {
