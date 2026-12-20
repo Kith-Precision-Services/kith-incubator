@@ -826,11 +826,11 @@ struct DraftLayerCache {
 pub struct DraftForwardCache {
     prefix_lens: Vec<usize>,
     block_lens: Vec<usize>,
-    offsets: Vec<usize>,
-    total_t: usize,
+    pub(crate) offsets: Vec<usize>,
+    pub(crate) total_t: usize,
     vocab_size: usize,
     mask_mode: BlockMaskMode,
-    pre_out_norm: Vec<f64>,
+    pub(crate) pre_out_norm: Vec<f64>,
     capped_logits: Vec<f64>,
     vk_head: Option<GlimmerVkHeadLogits>,
     layers: Vec<DraftLayerCache>,
@@ -1080,7 +1080,7 @@ pub fn forward_solospec_draft_batch(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn forward_solospec_draft_batch_inner(
+pub(crate) fn forward_solospec_draft_batch_inner(
     draft: &GlimmerDraftBody,
     items: &[DraftBatchItem<'_>],
     mask_mode: BlockMaskMode,
@@ -1553,14 +1553,39 @@ fn backward_solospec_draft_from_dh_with_dx0(
     backend: GlimmerBackend<'_>,
     want_dx0: bool,
 ) -> Result<(GlimmerLoraGrads, Option<Vec<f64>>)> {
+    let mut grads = GlimmerLoraGrads::zeros_like(lora);
+    let dx0 = backward_solospec_draft_from_dh_into(
+        draft,
+        cache,
+        act_dst_rows,
+        d_act_h,
+        lora,
+        keep_lora,
+        backend,
+        &mut grads,
+        want_dx0,
+    )?;
+    Ok((grads, dx0))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backward_solospec_draft_from_dh_into(
+    draft: &GlimmerDraftBody,
+    cache: &DraftForwardCache,
+    act_dst_rows: &[usize],
+    d_act_h: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+    grads: &mut GlimmerLoraGrads,
+    want_dx0: bool,
+) -> Result<Option<Vec<f64>>> {
     let cfg = &draft.cfg;
     let total_t = cache.total_t;
     let n_items = cache.block_lens.len();
     let h = cfg.hidden_size;
-    let mut grads = GlimmerLoraGrads::zeros_like(lora);
     if act_dst_rows.is_empty() {
-        let z = want_dx0.then(|| vec![0.0f64; total_t * h]);
-        return Ok((grads, z));
+        return Ok(want_dx0.then(|| vec![0.0f64; total_t * h]));
     }
     let mut d_h = vec![0.0f64; total_t * h];
     for (ai_idx, &abs_row) in act_dst_rows.iter().enumerate() {
@@ -1583,7 +1608,7 @@ fn backward_solospec_draft_from_dh_with_dx0(
     } else {
         match cache.layers.iter().position(|lc| lora.layers[lc.phys_layer].has_any()) {
             Some(i) => i,
-            None => return Ok((grads, None)),
+            None => return Ok(None),
         }
     };
 
@@ -1867,7 +1892,7 @@ fn backward_solospec_draft_from_dh_with_dx0(
         d_x = d_inp_sa;
     }
 
-    Ok((grads, want_dx0.then_some(d_x)))
+    Ok(want_dx0.then_some(d_x))
 }
 
 // ---------------------------------------------------------------------------
@@ -3427,8 +3452,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                             lora_cur: &GlimmerLora,
                             fusion_cur: Option<&GlimmerTailFusion>,
                             mut acc_grads: Option<&mut GlimmerLoraGrads>,
-                            mut acc_fusion: Option<&mut TailFusionGrads>,
-                            row_weight: f64|
+                            mut acc_fusion: Option<&mut TailFusionGrads>|
      -> Result<(f64, f64, f64, f64, f64, usize)> {
         let mut sum_loss = 0.0f64;
         let mut sum_tv = 0.0f64;
@@ -3627,7 +3651,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                 if let Some(ref mut acc) = acc_grads {
                     let want_dx0 = fusion_cache.is_some() && acc_fusion.is_some();
                     let act_refs: Vec<&[usize]> = active_lists.iter().map(Vec::as_slice).collect();
-                    let (grads, dx0_opt) = match (&fcache.vk_head, backend) {
+                    let dx0_opt = match (&fcache.vk_head, backend) {
                         (Some(vk_head), GlimmerBackend::Vulkan(vk)) => {
                             let sp_inner: Vec<Vec<&[(u32, f64)]>> = sparse_per_item
                                 .iter()
@@ -3650,7 +3674,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                                 sum_ce += s.ce_component;
                                 sum_el += s.expected_length;
                             }
-                            backward_solospec_draft_from_dh_with_dx0(
+                            backward_solospec_draft_from_dh_into(
                                 draft,
                                 &fcache,
                                 &act_abs_rows,
@@ -3658,6 +3682,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                                 lora_cur,
                                 keep_lora,
                                 backend,
+                                acc,
                                 want_dx0,
                             )?
                         }
@@ -3716,7 +3741,7 @@ pub fn run_cached_solospec_sit_with_fusion(
                                 &mut d_act_h,
                                 backend,
                             )?;
-                            backward_solospec_draft_from_dh_with_dx0(
+                            backward_solospec_draft_from_dh_into(
                                 draft,
                                 &fcache,
                                 &act_dst_rows,
@@ -3724,17 +3749,15 @@ pub fn run_cached_solospec_sit_with_fusion(
                                 lora_cur,
                                 keep_lora,
                                 backend,
+                                acc,
                                 want_dx0,
                             )?
                         }
                     };
-                    acc.add_scaled(&grads, row_weight);
                     if let (Some(f), Some(fc), Some(dx0), Some(ref mut fg_acc)) =
                         (fusion_cur, fusion_cache.as_ref(), dx0_opt.as_deref(), acc_fusion.as_mut())
                     {
-                        let mut fg_loc = f.zero_grad();
-                        f.backward(fc, dx0, &mut fg_loc);
-                        fg_acc.add_scaled(&fg_loc, row_weight);
+                        f.backward(fc, dx0, fg_acc);
                     }
                 }
             }
@@ -3750,7 +3773,7 @@ pub fn run_cached_solospec_sit_with_fusion(
             .iter()
             .map(|&idx| (idx, opts.pos_offset, false))
             .collect();
-        let (_, _, _, _, tot_acc, tot_blk) = run_rows_batched(&specs, lora_cur, fusion_cur, None, None, 1.0)?;
+        let (_, _, _, _, tot_acc, tot_blk) = run_rows_batched(&specs, lora_cur, fusion_cur, None, None)?;
         Ok(Some(tot_acc / tot_blk.max(1) as f64))
     };
 
@@ -3792,7 +3815,6 @@ pub fn run_cached_solospec_sit_with_fusion(
             fusion.as_ref(),
             Some(&mut accum),
             fusion_accum.as_mut(),
-            row_w,
         )?;
 
         let lr_step = lr_at(step as u64 - 1, opts.lr, opts.warmup_steps, opts.steps as u64);
@@ -3802,21 +3824,22 @@ pub fn run_cached_solospec_sit_with_fusion(
             weight_decay: opts.weight_decay,
             ..Default::default()
         };
-        let mut norm_sq = opt.grad_norm_sq(&accum);
+        let mut raw_norm_sq = opt.grad_norm_sq(&accum);
         if let Some(ref fg) = fusion_accum {
-            norm_sq += fg.norm_sq();
+            raw_norm_sq += fg.norm_sq();
         }
-        let gnorm = norm_sq.sqrt();
+        let gnorm = raw_norm_sq.sqrt() * row_w;
         let clip_scale = if scfg.grad_clip > 0.0 && gnorm > scfg.grad_clip {
             scfg.grad_clip / gnorm
         } else {
             1.0
         };
-        opt.apply_with_clip_scale(&mut lora, &accum, &scfg, clip_scale);
+        let eff_scale = row_w * clip_scale;
+        opt.apply_with_clip_scale(&mut lora, &accum, &scfg, eff_scale);
         if let (Some(ref mut f), Some(ref mut fopt), Some(ref fg)) =
             (&mut fusion, &mut fusion_opt, &fusion_accum)
         {
-            fopt.apply_with_clip_scale(f, fg, &scfg, clip_scale);
+            fopt.apply_with_clip_scale(f, fg, &scfg, eff_scale);
         }
 
         let denom = blocks.max(1) as f64;
@@ -4946,8 +4969,12 @@ mod tests {
 
         let mut opts_masked = opts.clone();
         opts_masked.steps = 2;
+        opts_masked.carry_top_k = 6;
+        opts_masked.blocks_per_prompt = 2;
         opts_masked.mask_anchor_prob = 0.5;
-        let (lora_m, _, _) = run_cached_solospec_sit(
+        let masked_peft = dir.path().join("peft_carry6");
+        let masked_gguf = dir.path().join("carry6.gguf");
+        let (lora_m, sc_m, _) = run_cached_solospec_sit(
             &draft,
             &tcache,
             &[0],
@@ -4955,12 +4982,45 @@ mod tests {
             &opts_masked,
             None,
             None,
-            None,
-            None,
+            Some(&masked_peft),
+            Some(&masked_gguf),
             "muse-tiny",
             GlimmerBackend::Cpu,
         )
         .unwrap();
+        assert_eq!(sc_m.carry_top_k, 6);
+        let sc_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(masked_peft.join(SOLOSPEC_CONFIG_FILE)).unwrap()).unwrap();
+        assert_eq!(sc_json["carry_top_k"].as_u64(), Some(6));
+        let gguf_bytes = std::fs::read(&masked_gguf).unwrap();
+        assert!(gguf_bytes.windows(b"solospec.carry_top_k".len()).any(|w| w == b"solospec.carry_top_k"));
+        if let Ok(vk) = crate::glimmer::vk_mm::GlimmerVulkan::new() {
+            let (lora_vk, sc_vk, rep_vk) = run_cached_solospec_sit(
+                &draft,
+                &tcache,
+                &[0],
+                &[1],
+                &opts_masked,
+                None,
+                None,
+                None,
+                None,
+                "muse-tiny",
+                GlimmerBackend::Vulkan(&vk),
+            )
+            .unwrap();
+            assert_eq!(sc_vk.carry_top_k, 6);
+            assert!(rep_vk.final_loss.is_finite());
+            let mut max_diff = 0.0f32;
+            for (lc, lv) in lora_m.layers.iter().zip(lora_vk.layers.iter()) {
+                if let (Some(mc), Some(mv)) = (&lc.q, &lv.q) {
+                    for (&a, &b) in mc.b.iter().zip(mv.b.iter()) {
+                        max_diff = max_diff.max((a - b).abs());
+                    }
+                }
+            }
+            assert!(max_diff < 1e-4, "vulkan carry_top_k=6 mask_anchor=0.5 diverged from CPU: {max_diff}");
+        }
         let p_unmasked = probe_solospec_teacher_cache(
             &draft,
             &tcache,

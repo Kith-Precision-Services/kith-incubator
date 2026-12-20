@@ -15,6 +15,7 @@ pub mod body;
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod litetree;
 pub mod load;
 #[cfg(target_os = "macos")]
 pub mod metal_mm;
@@ -31,11 +32,17 @@ pub use body::{
 };
 pub use cache::{build_hidden_cache, load_hidden_cache, CachedHiddenRow, GlimmerTail};
 pub use cli::{
-    run_cache_cli, run_sft_cli, run_solospec_cache_cli, run_solospec_compress_cli,
-    run_solospec_probe_cli, run_solospec_sit_cli, run_translate_cli, GlimmerCacheCli,
-    GlimmerSftCli, GlimmerTranslateCli,
+    run_cache_cli, run_litetree_train_cli, run_sft_cli, run_solospec_cache_cli,
+    run_solospec_compress_cli, run_solospec_probe_cli, run_solospec_sit_cli, run_translate_cli,
+    GlimmerCacheCli, GlimmerSftCli, GlimmerTranslateCli,
 };
 pub use config::{GlimmerConfig, LayerKind};
+pub use litetree::{
+    collect_litetree_samples_from_cache, eval_litetree_metrics, load_samples_jsonl,
+    train_litetree_samples, F32EmbedTable, GlimmerLitetreeTrainCli, LiteTreeAdamW,
+    LiteTreeGrads, LiteTreeMetrics, LiteTreeReport, LiteTreeSample, LiteTreeTrainOpts,
+    SoloSpecLiteTreeHead, TokenEmbedReader, LITETREE_MAX_BLOCK_SIZE,
+};
 pub use load::ShardedSafetensors;
 #[cfg(target_os = "macos")]
 pub use metal_mm::GlimmerMetal;

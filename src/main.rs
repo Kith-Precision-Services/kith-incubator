@@ -121,6 +121,8 @@ enum Verb {
     GlimmerSolospecProbe(incubator::glimmer::GlimmerSolospecProbeCli),
     /// Compress a trained Muse Glimmer 1.5 SoloSpec PEFT adapter via exact QR-SVD (`r_train -> r_deploy`)
     GlimmerSolospecCompress(incubator::glimmer::GlimmerSolospecCompressCli),
+    /// Train a clean-room SoloSpec LiteTree 2-gram candidate rescoring head and export safetensors
+    GlimmerLitetreeTrain(incubator::glimmer::GlimmerLitetreeTrainCli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -4466,6 +4468,10 @@ fn main() -> ExitCode {
         Verb::GlimmerSolospecCompress(a) => match incubator::glimmer::run_solospec_compress_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
             Err(e) => { eprintln!("glimmer-solospec-compress: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerLitetreeTrain(a) => match incubator::glimmer::run_litetree_train_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-litetree-train: FAILED: {e:#}"); 1 }
         },
     };
     ExitCode::from(code)

@@ -12,9 +12,14 @@ use clap::Args;
 use serde_json::{json, Map, Value};
 use tokenizers::Tokenizer;
 
-use crate::glimmer::body::{GlimmerBackend, GlimmerBody, GlimmerLora, GlimmerLoraTargets};
+use crate::glimmer::body::{Bf16Mat, GlimmerBackend, GlimmerBody, GlimmerLora, GlimmerLoraTargets};
 use crate::glimmer::cache::{build_hidden_cache, load_hidden_cache, load_sit_rows_file, GlimmerTail};
 use crate::glimmer::config::GlimmerConfig;
+use crate::glimmer::litetree::{
+    collect_litetree_samples_from_cache, train_litetree_samples, GlimmerLitetreeTrainCli,
+    LiteTreeTrainOpts,
+};
+use crate::glimmer::load::ShardedSafetensors;
 use crate::glimmer::orth::{load_lora_safetensors, OrthSubspace};
 use crate::glimmer::sit::{
     run_glimmer_sft_step, run_glimmer_tail_sft_step_on, save_lora_safetensors, GlimmerAdamW,
@@ -904,27 +909,34 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
     Ok(serde_json::to_value(&report)?)
 }
 
+fn load_optional_draft_adapter(
+    adapter: &str,
+    alpha: f64,
+    cfg: &GlimmerConfig,
+) -> Result<(Option<GlimmerLora>, Option<GlimmerTailFusion>, Option<crate::glimmer::solospec::GlimmerSoloSpecConfig>)> {
+    if adapter.eq_ignore_ascii_case("zero") || adapter.eq_ignore_ascii_case("none") {
+        return Ok((None, None, None));
+    }
+    let p = PathBuf::from(adapter);
+    if p.is_dir() {
+        let (l, f, sc) = import_glimmer_solospec_peft_with_fusion(&p, cfg)?;
+        Ok((Some(l), f, Some(sc)))
+    } else {
+        let l = load_lora_safetensors(&p, cfg, alpha)?;
+        let f_path = sibling_fusion_path(&p);
+        let f = if f_path.is_file() {
+            Some(GlimmerTailFusion::load_safetensors(&f_path, cfg.rms_norm_eps)?)
+        } else {
+            None
+        };
+        Ok((Some(l), f, None))
+    }
+}
+
 pub fn run_solospec_probe_cli(a: GlimmerSolospecProbeCli) -> Result<Value> {
     let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
     let tcache = GlimmerTeacherCache::open(&a.teacher_cache)?;
-    let (lora, fusion, spec_opt) = if a.adapter.eq_ignore_ascii_case("zero") || a.adapter.eq_ignore_ascii_case("none") {
-        (None, None, None)
-    } else {
-        let p = PathBuf::from(&a.adapter);
-        if p.is_dir() {
-            let (l, f, sc) = import_glimmer_solospec_peft_with_fusion(&p, &cfg)?;
-            (Some(l), f, Some(sc))
-        } else {
-            let l = load_lora_safetensors(&p, &cfg, a.alpha)?;
-            let f_path = sibling_fusion_path(&p);
-            let f = if f_path.is_file() {
-                Some(GlimmerTailFusion::load_safetensors(&f_path, cfg.rms_norm_eps)?)
-            } else {
-                None
-            };
-            (Some(l), f, None)
-        }
-    };
+    let (lora, fusion, spec_opt) = load_optional_draft_adapter(&a.adapter, a.alpha, &cfg)?;
     let draft_layers = if let Some(ref sc) = spec_opt {
         if !sc.draft_layer_ids.is_empty() {
             sc.draft_layer_ids.clone()
@@ -994,6 +1006,122 @@ pub fn run_solospec_probe_cli(a: GlimmerSolospecProbeCli) -> Result<Value> {
         a.dump_row,
         backend.as_ref(),
     )
+}
+
+pub fn run_litetree_train_cli(a: GlimmerLitetreeTrainCli) -> Result<Value> {
+    if a.steps == 0 || a.batch_size == 0 {
+        bail!("steps and batch_size must be >= 1");
+    }
+    if !(0.0..0.5).contains(&a.val_frac) {
+        bail!("--val-frac must be in [0.0, 0.5), got {}", a.val_frac);
+    }
+    let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
+    let out_cfg = a.out_config.clone().unwrap_or_else(|| {
+        let stem = a.out.file_stem().and_then(|s| s.to_str()).unwrap_or("litetree");
+        match a.out.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(format!("{stem}.config.json")),
+            _ => PathBuf::from(format!("{stem}.config.json")),
+        }
+    });
+    let opts = LiteTreeTrainOpts {
+        proj_dim: a.proj_dim,
+        mlp_hidden: a.mlp_hidden,
+        steps: a.steps,
+        batch_size: a.batch_size,
+        lr: a.lr,
+        warmup_steps: a.warmup_steps,
+        grad_clip: a.grad_clip,
+        weight_decay: a.weight_decay,
+        seed: a.seed,
+    };
+
+    let (all_samples, embeds): (Vec<_>, Bf16Mat) = if let Some(sp) = a.samples.as_deref() {
+        let samples = crate::glimmer::litetree::load_samples_jsonl(sp)?;
+        let mut st = ShardedSafetensors::open_dir(&a.model_dir)?;
+        let emb = Bf16Mat::from_bf16(
+            cfg.vocab_size,
+            cfg.hidden_size,
+            st.read_bf16("model.language_model.embed_tokens.weight", &[cfg.vocab_size, cfg.hidden_size])?,
+        );
+        (samples, emb)
+    } else {
+        let cache_dir = a
+            .teacher_cache
+            .as_deref()
+            .context("either --samples or --teacher-cache is required")?;
+        let tcache = GlimmerTeacherCache::open(cache_dir)?;
+        let (lora, fusion, spec_opt) = load_optional_draft_adapter(&a.adapter, a.alpha, &cfg)?;
+        let draft_layers = if let Some(ref sc) = spec_opt {
+            if !sc.draft_layer_ids.is_empty() {
+                sc.draft_layer_ids.clone()
+            } else {
+                parse_draft_layer_spec(&a.draft_layers, cfg.num_hidden_layers)?
+            }
+        } else {
+            parse_draft_layer_spec(&a.draft_layers, cfg.num_hidden_layers)?
+        };
+        for &l in &draft_layers {
+            if !tcache.meta.draft_layer_ids.contains(&l) {
+                bail!("requested draft layer {l} not cached in {}", cache_dir.display());
+            }
+        }
+        let backend = OwnedBackend::open(&a.device)?;
+        let draft = GlimmerDraftBody::load_from_dir_on(
+            &a.model_dir,
+            cfg.clone(),
+            &draft_layers,
+            backend.as_ref(),
+        )?;
+        let keep_lora = match a.keep_lora.as_deref() {
+            Some(p) => Some(load_lora_safetensors(p, &cfg, a.keep_alpha)?),
+            None => None,
+        };
+        let block_size = spec_opt.as_ref().map_or(a.block_size, |sc| sc.block_size);
+        let mask_token_id = spec_opt.as_ref().map_or(a.mask_token_id, |sc| sc.mask_token_id);
+        let indices: Vec<usize> = (0..tcache.meta.rows.len()).collect();
+        let samples = collect_litetree_samples_from_cache(
+            &draft,
+            &tcache,
+            &indices,
+            lora.as_ref(),
+            fusion.as_ref(),
+            keep_lora.as_ref(),
+            block_size,
+            a.top_k,
+            mask_token_id,
+            a.pos_offset,
+            a.carry_top_k,
+            a.mask_anchor_prob.clamp(0.0, 1.0),
+            a.max_samples,
+            a.seed,
+            backend.as_ref(),
+        )?;
+        (samples, draft.embed_tokens)
+    };
+
+    if all_samples.is_empty() {
+        bail!("no LiteTree samples collected");
+    }
+    let mut order: Vec<usize> = (0..all_samples.len()).collect();
+    deterministic_shuffle(&mut order, a.seed);
+    let n_val = if a.val_frac > 0.0 && all_samples.len() > 1 {
+        ((all_samples.len() as f64) * a.val_frac).round().max(1.0) as usize
+    } else {
+        0
+    }
+    .min(all_samples.len().saturating_sub(1));
+    let val_samples: Vec<_> = order[..n_val].iter().map(|&i| all_samples[i].clone()).collect();
+    let train_samples: Vec<_> = order[n_val..].iter().map(|&i| all_samples[i].clone()).collect();
+    let (_, rep) = train_litetree_samples(
+        &train_samples,
+        &val_samples,
+        Some(&embeds),
+        cfg.hidden_size,
+        &opts,
+        &a.out,
+        Some(&out_cfg),
+    )?;
+    Ok(serde_json::to_value(&rep)?)
 }
 
 pub fn run_solospec_compress_cli(a: GlimmerSolospecCompressCli) -> Result<Value> {
