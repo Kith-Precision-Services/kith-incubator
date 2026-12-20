@@ -21,7 +21,9 @@
 //! `~51.9 GiB` in RAM; norms and LoRA parameters stay in `f32` (`f64` math inside forward/backward
 //! for rock-solid numerical stability and exact finite-difference gradient parity).
 
+use std::ops::Deref;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use half::bf16;
@@ -54,6 +56,63 @@ impl<'a> GlimmerBackend<'a> {
             GlimmerBackend::Vulkan(v) => v.clear_weight_cache(),
         }
     }
+
+    /// Migrate a draft body's BF16 linear weights into resident backend slabs
+    /// (`DEVICE_LOCAL | HOST_VISIBLE` on Vulkan, one slab per layer + one for `lm_head`),
+    /// dropping the CPU `Vec<u16>` copies as each layer migrates so peak RAM stays ~1x.
+    /// No-op on CPU and Metal.
+    pub fn adopt_draft_body(&self, draft: &mut crate::glimmer::solospec::GlimmerDraftBody) -> Result<()> {
+        match self {
+            GlimmerBackend::Vulkan(v) => v.adopt_draft_body(draft),
+            _ => Ok(()),
+        }
+    }
+
+    /// Migrate a full body's BF16 linear weights into resident backend slabs (no-op on CPU/Metal).
+    pub fn adopt_body(&self, body: &mut GlimmerBody) -> Result<()> {
+        match self {
+            GlimmerBackend::Vulkan(v) => v.adopt_layers_and_head(&mut body.layers, &mut body.lm_head),
+            _ => Ok(()),
+        }
+    }
+
+    /// Migrate a tail model's BF16 linear weights into resident backend slabs (no-op on CPU/Metal).
+    pub fn adopt_tail(&self, tail: &mut crate::glimmer::cache::GlimmerTail) -> Result<()> {
+        match self {
+            GlimmerBackend::Vulkan(v) => v.adopt_layers_and_head(&mut tail.layers, &mut tail.lm_head),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Shared read-only BF16 weight backing (e.g. a resident `DEVICE_LOCAL | HOST_VISIBLE` Vulkan slab).
+pub trait Bf16Backing: Send + Sync + std::fmt::Debug {
+    fn as_slice(&self) -> &[u16];
+}
+
+/// BF16 matrix storage: owned CPU `Vec<u16>` or shared backend-resident mapped allocation.
+#[derive(Clone, Debug)]
+pub enum Bf16Storage {
+    Owned(Vec<u16>),
+    Shared(Arc<dyn Bf16Backing>),
+}
+
+impl Deref for Bf16Storage {
+    type Target = [u16];
+    #[inline]
+    fn deref(&self) -> &[u16] {
+        match self {
+            Bf16Storage::Owned(v) => v.as_slice(),
+            Bf16Storage::Shared(b) => b.as_slice(),
+        }
+    }
+}
+
+impl From<Vec<u16>> for Bf16Storage {
+    #[inline]
+    fn from(v: Vec<u16>) -> Self {
+        Bf16Storage::Owned(v)
+    }
 }
 
 /// Dense weight matrix stored compactly in BF16 (`[out_dim, in_dim]` row-major).
@@ -61,7 +120,7 @@ impl<'a> GlimmerBackend<'a> {
 pub struct Bf16Mat {
     pub out_dim: usize,
     pub in_dim: usize,
-    pub data: Vec<u16>,
+    pub data: Bf16Storage,
 }
 
 impl Bf16Mat {
@@ -70,7 +129,16 @@ impl Bf16Mat {
         Self {
             out_dim,
             in_dim,
-            data,
+            data: Bf16Storage::Owned(data),
+        }
+    }
+
+    pub fn from_shared(out_dim: usize, in_dim: usize, backing: Arc<dyn Bf16Backing>) -> Self {
+        assert_eq!(backing.as_slice().len(), out_dim * in_dim);
+        Self {
+            out_dim,
+            in_dim,
+            data: Bf16Storage::Shared(backing),
         }
     }
 
@@ -79,7 +147,7 @@ impl Bf16Mat {
         Self {
             out_dim,
             in_dim,
-            data: data.iter().map(|&v| bf16::from_f32(v).to_bits()).collect(),
+            data: Bf16Storage::Owned(data.iter().map(|&v| bf16::from_f32(v).to_bits()).collect()),
         }
     }
 
@@ -122,7 +190,7 @@ impl Bf16Mat {
         let chunk = self.out_dim.div_ceil(n_workers);
         let in_dim = self.in_dim;
         let out_dim = self.out_dim;
-        let data = &self.data;
+        let data: &[u16] = &self.data;
         let partials: Vec<(usize, Vec<f64>)> = std::thread::scope(|sc| {
             let mut handles = Vec::new();
             let mut o0 = 0usize;
@@ -191,7 +259,7 @@ impl Bf16Mat {
         let chunk = self.in_dim.div_ceil(n_workers);
         let in_dim = self.in_dim;
         let out_dim = self.out_dim;
-        let data = &self.data;
+        let data: &[u16] = &self.data;
         let partials: Vec<(usize, Vec<f64>)> = std::thread::scope(|sc| {
             let mut handles = Vec::new();
             let mut c0 = 0usize;
@@ -275,6 +343,21 @@ pub struct GlimmerLayer {
     pub ff_gate_proj: Bf16Mat,
     pub ff_up_proj: Bf16Mat,
     pub ff_down_proj: Bf16Mat,
+}
+
+impl GlimmerLayer {
+    pub(crate) fn linear_mats_mut(&mut self) -> [&mut Bf16Mat; 8] {
+        [
+            &mut self.q_proj,
+            &mut self.k_proj,
+            &mut self.v_proj,
+            &mut self.gate_proj,
+            &mut self.o_proj,
+            &mut self.ff_gate_proj,
+            &mut self.ff_up_proj,
+            &mut self.ff_down_proj,
+        ]
+    }
 }
 
 /// Complete dense Muse Glimmer 1.5 text backbone.

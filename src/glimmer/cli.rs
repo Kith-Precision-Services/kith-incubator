@@ -515,7 +515,8 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
         let mut train_idx_vec = train_idx.to_vec();
         let _ = &mut train_idx;
         let held_slice: Vec<_> = held_idx.iter().map(|&i| cached_rows[i].clone()).collect();
-        let tail = GlimmerTail::load_from_dir(&a.model_dir, cfg.clone(), split_layer)?;
+        let mut tail = GlimmerTail::load_from_dir(&a.model_dir, cfg.clone(), split_layer)?;
+        backend.as_ref().adopt_tail(&mut tail)?;
 
         if !held_slice.is_empty() {
             let h0 = eval_tail_loss(&tail, &held_slice, &lora, keep_lora.as_ref(), backend.as_ref())?;
@@ -568,7 +569,8 @@ pub fn run_sft_cli(a: GlimmerSftCli) -> Result<Value> {
             bail!("no rows in {}", rows_path.display());
         }
         n_rows = rows.len();
-        let body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
+        let mut body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
+        backend.as_ref().adopt_body(&mut body)?;
         for epoch in 0..a.epochs {
             for chunk in rows.chunks(a.grad_accum) {
                 let loss = if keep_lora.is_some() || orth_sub.is_some() || backend.name() != "cpu" {
@@ -801,7 +803,8 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
             }
             draft_layers
         };
-        let draft = GlimmerDraftBody::load_from_dir(&a.model_dir, cfg.clone(), &active_layers)?;
+        let mut draft = GlimmerDraftBody::load_from_dir(&a.model_dir, cfg.clone(), &active_layers)?;
+        backend.as_ref().adopt_draft_body(&mut draft)?;
         let n_rows = tcache.meta.rows.len();
         let mut indices: Vec<usize> = (0..n_rows).collect();
         deterministic_shuffle(&mut indices, a.seed);
@@ -844,7 +847,8 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         let (val_idx, train_idx) = indices.split_at(n_val);
         let val_rows: Vec<_> = val_idx.iter().map(|&i| rows[i].clone()).collect();
         let train_rows: Vec<_> = train_idx.iter().map(|&i| rows[i].clone()).collect();
-        let body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
+        let mut body = GlimmerBody::load_from_dir(&a.model_dir, cfg.clone())?;
+        backend.as_ref().adopt_body(&mut body)?;
         let (_, _, rep) = run_live_solospec_sit(
             &body,
             &train_rows,
@@ -894,12 +898,13 @@ pub fn run_solospec_probe_cli(a: GlimmerSolospecProbeCli) -> Result<Value> {
             );
         }
     }
-    let draft = GlimmerDraftBody::load_from_dir(&a.model_dir, cfg.clone(), &draft_layers)?;
+    let mut draft = GlimmerDraftBody::load_from_dir(&a.model_dir, cfg.clone(), &draft_layers)?;
     let keep_lora = match a.keep_lora.as_deref() {
         Some(p) => Some(load_lora_safetensors(p, &cfg, a.keep_alpha)?),
         None => None,
     };
     let backend = OwnedBackend::open(&a.device)?;
+    backend.as_ref().adopt_draft_body(&mut draft)?;
     let n_rows = tcache.meta.rows.len();
     let mut indices: Vec<usize> = (0..n_rows).collect();
     deterministic_shuffle(&mut indices, a.seed);

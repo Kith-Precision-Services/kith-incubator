@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #version 450
-// Clean-room tiled BF16 matmul for Muse Glimmer 1.5 (`t > 16`):
+// Clean-room tiled BF16 matmul for Muse Glimmer 1.5 (`t > 64`):
 //   y[t, out_dim] = x[t, in_dim] @ W[out_dim, in_dim]^T
 //
-// Tile: BM x 64 outputs per 16 x 16 workgroup (`BM = 32` for `17 <= t <= 32`,
-// `BM = 64` for `t > 32`), BK = 16. W is read through a u32 buffer with `w_elem_offset`
-// so no 16-bit storage extension is required and 2-byte-aligned host imports work cleanly.
-// Shared tiles are padded by +1.
+// Tile: BM x 64 outputs per 16 x 16 workgroup (`BM = 32` or `BM = 64`), BK = 32.
+// Uses paired 32-bit `u32` loads on the fast path (even `w_elem_offset` and even `in_dim`).
+// Exact 16,384 B shared memory for portability.
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -21,15 +20,16 @@ layout(push_constant) uniform Push {
     uint out_dim;
     uint in_dim;
     uint w_elem_offset;
+    uint split_k;
 } p;
 
 const uint BN = 64u;
-const uint BK = 16u;
+const uint BK = 32u;
 const uint TT_M = BM / 16u;
 const uint TT_N = 4u;
 
-shared float sx[BK][65u];
-shared float sw[BK][BN + 1u];
+shared float sx[BK][64u];
+shared float sw[BK][BN];
 
 float load_bf16(uint elem_idx) {
     uint packed = data_w_u32[elem_idx >> 1];
@@ -43,6 +43,8 @@ void main() {
     const uint tid = ty * 16u + tx;
     const uint row0 = gl_WorkGroupID.y * BM;
     const uint col0 = gl_WorkGroupID.x * BN;
+    const bool even_pair = (((p.w_elem_offset | p.in_dim) & 1u) == 0u);
+    const uint stride_u32 = p.in_dim >> 1;
 
     float acc[4][TT_N];
     for (uint i = 0u; i < TT_M; ++i) {
@@ -52,20 +54,55 @@ void main() {
     }
 
     for (uint k0 = 0u; k0 < p.in_dim; k0 += BK) {
-        for (uint e = tid; e < BM * BK; e += 256u) {
-            const uint r = e / BK;
-            const uint kk = e % BK;
-            const uint gk = k0 + kk;
-            const uint gm = row0 + r;
-            sx[kk][r] = (gm < p.t && gk < p.in_dim) ? data_x[gm * p.in_dim + gk] : 0.0;
-        }
-        for (uint s = 0u; s < (BN * BK) / 256u; ++s) {
-            const uint e = tid + 256u * s;
-            const uint r = e / BK;
-            const uint kk = e % BK;
-            const uint gk = k0 + kk;
-            const uint gn = col0 + r;
-            sw[kk][r] = (gn < p.out_dim && gk < p.in_dim) ? load_bf16(p.w_elem_offset + gn * p.in_dim + gk) : 0.0;
+        if (even_pair && (k0 + BK <= p.in_dim)) {
+            const uint x_pairs = (BM * BK) >> 1;
+            for (uint e = tid; e < x_pairs; e += 256u) {
+                const uint r = e >> 4;
+                const uint ku = e & 15u;
+                const uint gm = row0 + r;
+                const uint gk = k0 + (ku << 1);
+                const uint kk = ku << 1;
+                if (gm < p.t) {
+                    const uint base_x = gm * p.in_dim + gk;
+                    sx[kk][r] = data_x[base_x];
+                    sx[kk + 1u][r] = data_x[base_x + 1u];
+                } else {
+                    sx[kk][r] = 0.0;
+                    sx[kk + 1u][r] = 0.0;
+                }
+            }
+            const uint w_base_u32 = p.w_elem_offset >> 1;
+            const uint k0_u32 = k0 >> 1;
+            for (uint s = 0u; s < 4u; ++s) {
+                const uint e = tid + 256u * s;
+                const uint n = e >> 4;
+                const uint ku = e & 15u;
+                const uint gn = col0 + n;
+                const uint kk = ku << 1;
+                if (gn < p.out_dim) {
+                    const uint packed = data_w_u32[w_base_u32 + gn * stride_u32 + k0_u32 + ku];
+                    sw[kk][n] = uintBitsToFloat(packed << 16);
+                    sw[kk + 1u][n] = uintBitsToFloat(packed & 0xFFFF0000u);
+                } else {
+                    sw[kk][n] = 0.0;
+                    sw[kk + 1u][n] = 0.0;
+                }
+            }
+        } else {
+            for (uint e = tid; e < BM * BK; e += 256u) {
+                const uint r = e / BK;
+                const uint kk = e % BK;
+                const uint gm = row0 + r;
+                const uint gk = k0 + kk;
+                sx[kk][r] = (gm < p.t && gk < p.in_dim) ? data_x[gm * p.in_dim + gk] : 0.0;
+            }
+            for (uint e = tid; e < BN * BK; e += 256u) {
+                const uint n = e / BK;
+                const uint kk = e % BK;
+                const uint gn = col0 + n;
+                const uint gk = k0 + kk;
+                sw[kk][n] = (gn < p.out_dim && gk < p.in_dim) ? load_bf16(p.w_elem_offset + gn * p.in_dim + gk) : 0.0;
+            }
         }
         barrier();
 

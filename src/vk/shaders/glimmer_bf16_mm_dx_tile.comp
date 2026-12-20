@@ -4,8 +4,9 @@
 //   dx[t, in_dim] += dy[t, out_dim] @ W[out_dim, in_dim]
 //
 // Tile: BM x 64 outputs per 16 x 16 workgroup (`BM = 32` for `17 <= t <= 32`,
-// `BM = 64` for `t > 32`), BK = 16. W is staged coalesced along `in_dim` (columns).
-// Shared tiles are padded by +1.
+// `BM = 64` for `t > 32`), BK = 32. Uses paired `u32` loads coalesced along `in_dim`
+// (32 lanes x u32 = 128 B exact cache line per row) and optional `split_k` across
+// `gl_WorkGroupID.z` so narrow `in_dim` shapes saturate all compute units.
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -13,22 +14,23 @@ layout(constant_id = 0) const uint BM = 64u;
 
 layout(binding = 0) readonly buffer DY { float data_dy[]; };
 layout(binding = 1) readonly buffer W { uint data_w_u32[]; };
-layout(binding = 2) buffer DX { float data_dx[]; };
+layout(binding = 2) buffer OUT { float data_out[]; };
 
 layout(push_constant) uniform Push {
     uint t;
     uint out_dim;
     uint in_dim;
     uint w_elem_offset;
+    uint split_k;
 } p;
 
 const uint BN = 64u;
-const uint BK = 16u;
+const uint BK = 32u;
 const uint TT_M = BM / 16u;
 const uint TT_N = 4u;
 
-shared float sdy[BK][65u];
-shared float sw[BK][BN + 1u];
+shared float sdy[BK][64u];
+shared float sw[BK][BN];
 
 float load_bf16(uint elem_idx) {
     uint packed = data_w_u32[elem_idx >> 1];
@@ -42,6 +44,12 @@ void main() {
     const uint tid = ty * 16u + tx;
     const uint row0 = gl_WorkGroupID.y * BM;
     const uint col0 = gl_WorkGroupID.x * BN;
+    const uint ks = gl_WorkGroupID.z;
+    const uint k_chunk = (p.out_dim + p.split_k - 1u) / p.split_k;
+    const uint k_start = ks * k_chunk;
+    const uint k_end = min(p.out_dim, k_start + k_chunk);
+    const bool even_pair = (((p.w_elem_offset | p.in_dim) & 1u) == 0u);
+    const uint stride_u32 = p.in_dim >> 1;
 
     float acc[4][TT_N];
     for (uint i = 0u; i < TT_M; ++i) {
@@ -50,25 +58,60 @@ void main() {
         }
     }
 
-    for (uint k0 = 0u; k0 < p.out_dim; k0 += BK) {
-        for (uint e = tid; e < BM * BK; e += 256u) {
-            const uint r = e / BK;
-            const uint kk = e % BK;
-            const uint gm = row0 + r;
-            const uint gk = k0 + kk;
-            sdy[kk][r] = (gm < p.t && gk < p.out_dim) ? data_dy[gm * p.out_dim + gk] : 0.0;
-        }
-        for (uint s = 0u; s < (BK * BN) / 256u; ++s) {
-            const uint e = tid + 256u * s;
-            const uint kk = e / BN;
-            const uint c = e % BN;
-            const uint gk = k0 + kk;
-            const uint gn = col0 + c;
-            sw[kk][c] = (gk < p.out_dim && gn < p.in_dim) ? load_bf16(p.w_elem_offset + gk * p.in_dim + gn) : 0.0;
+    for (uint k0 = k_start; k0 < k_end; k0 += BK) {
+        const uint kn = min(BK, k_end - k0);
+        if (even_pair && (col0 + BN <= p.in_dim)) {
+            const uint x_pairs = (BM * BK) >> 1;
+            for (uint e = tid; e < x_pairs; e += 256u) {
+                const uint r = e >> 4;
+                const uint ku = e & 15u;
+                const uint gm = row0 + r;
+                const uint kk = ku << 1;
+                const uint gk = k0 + kk;
+                if (gm < p.t && gk + 1u < k_end) {
+                    const uint base = gm * p.out_dim + gk;
+                    sdy[kk][r] = data_dy[base];
+                    sdy[kk + 1u][r] = data_dy[base + 1u];
+                } else {
+                    sdy[kk][r] = (gm < p.t && gk < k_end) ? data_dy[gm * p.out_dim + gk] : 0.0;
+                    sdy[kk + 1u][r] = (gm < p.t && gk + 1u < k_end) ? data_dy[gm * p.out_dim + gk + 1u] : 0.0;
+                }
+            }
+            // Stage W via paired u32 loads (32 lanes x u32 = 64 cols = 128 B cache line per row).
+            const uint w_base_u32 = (p.w_elem_offset + col0) >> 1;
+            for (uint s = 0u; s < 4u; ++s) {
+                const uint e = tid + 256u * s;
+                const uint kk = e >> 5;
+                const uint cu = e & 31u;
+                const uint c = cu << 1;
+                const uint gk = k0 + kk;
+                if (gk < k_end) {
+                    const uint packed = data_w_u32[w_base_u32 + gk * stride_u32 + cu];
+                    sw[kk][c] = uintBitsToFloat(packed << 16);
+                    sw[kk][c + 1u] = uintBitsToFloat(packed & 0xFFFF0000u);
+                } else {
+                    sw[kk][c] = 0.0;
+                    sw[kk][c + 1u] = 0.0;
+                }
+            }
+        } else {
+            for (uint e = tid; e < BM * BK; e += 256u) {
+                const uint r = e / BK;
+                const uint kk = e % BK;
+                const uint gm = row0 + r;
+                const uint gk = k0 + kk;
+                sdy[kk][r] = (gm < p.t && gk < k_end) ? data_dy[gm * p.out_dim + gk] : 0.0;
+            }
+            for (uint e = tid; e < BK * BN; e += 256u) {
+                const uint kk = e / BN;
+                const uint c = e % BN;
+                const uint gk = k0 + kk;
+                const uint gn = col0 + c;
+                sw[kk][c] = (gk < k_end && gn < p.in_dim) ? load_bf16(p.w_elem_offset + gk * p.in_dim + gn) : 0.0;
+            }
         }
         barrier();
 
-        const uint kn = min(BK, p.out_dim - k0);
         for (uint kk = 0u; kk < kn; ++kk) {
             float gv[4];
             float wv[TT_N];
@@ -87,13 +130,19 @@ void main() {
         barrier();
     }
 
+    const uint slice_base = ks * p.t * p.in_dim;
     for (uint i = 0u; i < TT_M; ++i) {
         const uint gm = row0 + ty + 16u * i;
         if (gm < p.t) {
             for (uint j = 0u; j < TT_N; ++j) {
                 const uint gn = col0 + tx + 16u * j;
                 if (gn < p.in_dim) {
-                    data_dx[gm * p.in_dim + gn] += acc[i][j];
+                    const uint dst = gm * p.in_dim + gn;
+                    if (p.split_k == 1u) {
+                        data_out[dst] += acc[i][j];
+                    } else {
+                        data_out[slice_base + dst] = acc[i][j];
+                    }
                 }
             }
         }
