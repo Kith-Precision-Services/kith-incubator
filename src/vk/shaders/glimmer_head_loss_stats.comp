@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+// Per-row softmax statistics, sparse-verifier Total Variation (TV), Cross-Entropy (CE),
+// and TV gradient mean `mean_g = sum_v q_v * 0.5 * sign(q_v - p_v)` over softcapped `[T, vocab]`.
+// Assumes sparse verifier `(token_id, prob)` entries are already merged (unique token IDs).
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf {
+    float logits[];
+};
+
+// 4 uints per active row: [abs_row, sp_offset, sp_len, argmax_p]
+layout(std430, binding = 1) readonly buffer RowMetaBuf {
+    uint row_meta[];
+};
+
+layout(std430, binding = 2) readonly buffer SpIdsBuf {
+    uint sp_ids[];
+};
+
+layout(std430, binding = 3) readonly buffer SpProbsBuf {
+    float sp_probs[];
+};
+
+// 6 floats per active row: [tv, ce, mean_g, max_v, log_z, inv_sum]
+layout(std430, binding = 4) writeonly buffer RowStatsBuf {
+    float row_stats[];
+};
+
+layout(push_constant) uniform Params {
+    uint sum_n_act;
+    uint vocab;
+    uint ce_mode; // 0 = HardArgmax, 1 = SoftDist
+} p;
+
+shared float s_a[256];
+shared float s_b[256];
+shared float s_c[256];
+
+void main() {
+    uint ai = gl_WorkGroupID.x;
+    if (ai >= p.sum_n_act) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint abs_row = row_meta[ai * 4u + 0u];
+    uint sp_off = row_meta[ai * 4u + 1u];
+    uint sp_len = row_meta[ai * 4u + 2u];
+    uint argmax_p = row_meta[ai * 4u + 3u];
+    uint base = abs_row * p.vocab;
+
+    float local_max = -3.402823466e+38;
+    for (uint c = tid; c < p.vocab; c += 256u) {
+        local_max = max(local_max, logits[base + c]);
+    }
+    s_a[tid] = local_max;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_a[tid] = max(s_a[tid], s_a[tid + stride]);
+        }
+        barrier();
+    }
+    float max_v = s_a[0];
+    barrier();
+
+    float local_sum = 0.0;
+    for (uint c = tid; c < p.vocab; c += 256u) {
+        local_sum += exp(logits[base + c] - max_v);
+    }
+    s_a[tid] = local_sum;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_a[tid] += s_a[tid + stride];
+        }
+        barrier();
+    }
+    float sum_e = s_a[0];
+    float inv_sum = 1.0 / sum_e;
+    float log_z = max_v + log(sum_e);
+    barrier();
+
+    float d_l1 = 0.0;
+    float d_mg = 0.0;
+    float d_ce = 0.0;
+    for (uint k = tid; k < sp_len; k += 256u) {
+        uint tok = sp_ids[sp_off + k];
+        float pv = sp_probs[sp_off + k];
+        float zv = logits[base + tok];
+        float qv = exp(zv - max_v) * inv_sum;
+        d_l1 += abs(pv - qv) - qv;
+        float s = (qv > pv) ? 0.5 : ((qv < pv) ? -0.5 : 0.0);
+        d_mg += qv * (s - 0.5);
+        if (p.ce_mode == 1u) {
+            d_ce += -pv * (zv - log_z);
+        }
+    }
+    s_a[tid] = d_l1;
+    s_b[tid] = d_mg;
+    s_c[tid] = d_ce;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_a[tid] += s_a[tid + stride];
+            s_b[tid] += s_b[tid + stride];
+            s_c[tid] += s_c[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float tv = 0.5 * max(0.0, 1.0 + s_a[0]);
+        float mean_g = 0.5 + s_b[0];
+        float ce = (p.ce_mode == 0u) ? -(logits[base + argmax_p] - log_z) : s_c[0];
+        uint ob = ai * 6u;
+        row_stats[ob + 0u] = tv;
+        row_stats[ob + 1u] = ce;
+        row_stats[ob + 2u] = mean_g;
+        row_stats[ob + 3u] = max_v;
+        row_stats[ob + 4u] = log_z;
+        row_stats[ob + 5u] = inv_sum;
+    }
+}

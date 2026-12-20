@@ -803,8 +803,12 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
             }
             draft_layers
         };
-        let mut draft = GlimmerDraftBody::load_from_dir(&a.model_dir, cfg.clone(), &active_layers)?;
-        backend.as_ref().adopt_draft_body(&mut draft)?;
+        let draft = GlimmerDraftBody::load_from_dir_on(
+            &a.model_dir,
+            cfg.clone(),
+            &active_layers,
+            backend.as_ref(),
+        )?;
         let n_rows = tcache.meta.rows.len();
         let mut indices: Vec<usize> = (0..n_rows).collect();
         deterministic_shuffle(&mut indices, a.seed);
@@ -898,13 +902,17 @@ pub fn run_solospec_probe_cli(a: GlimmerSolospecProbeCli) -> Result<Value> {
             );
         }
     }
-    let mut draft = GlimmerDraftBody::load_from_dir(&a.model_dir, cfg.clone(), &draft_layers)?;
+    let backend = OwnedBackend::open(&a.device)?;
+    let draft = GlimmerDraftBody::load_from_dir_on(
+        &a.model_dir,
+        cfg.clone(),
+        &draft_layers,
+        backend.as_ref(),
+    )?;
     let keep_lora = match a.keep_lora.as_deref() {
         Some(p) => Some(load_lora_safetensors(p, &cfg, a.keep_alpha)?),
         None => None,
     };
-    let backend = OwnedBackend::open(&a.device)?;
-    backend.as_ref().adopt_draft_body(&mut draft)?;
     let n_rows = tcache.meta.rows.len();
     let mut indices: Vec<usize> = (0..n_rows).collect();
     deterministic_shuffle(&mut indices, a.seed);

@@ -214,7 +214,6 @@ fn argmax_index(p: &[f64]) -> usize {
 fn accumulate_row_grad(
     p: &[f64],
     q: &[f64],
-    log_q: &[f64],
     ce_mode: SoloSpecCeMode,
     tv_weight: f64,
     ce_weight: f64,
@@ -241,7 +240,6 @@ fn accumulate_row_grad(
         SoloSpecCeMode::HardArgmax => Some(argmax_index(p)),
         SoloSpecCeMode::SoftDist => None,
     };
-    let _ = log_q;
 
     for (u, ((&pv, &qv), dst)) in p.iter().zip(q.iter()).zip(d_row.iter_mut()).enumerate() {
         let mut grad = 0.0f64;
@@ -264,6 +262,336 @@ fn accumulate_row_grad(
         }
         *dst = grad;
     }
+}
+
+/// Shared objective reduction from per-active-position TV values to `(expected_length, mean_tv, tv_component, tv_weights)`.
+pub fn compute_solospec_tv_weights(
+    tvs: &[f64],
+    active_positions: &[usize],
+    cfg: &SoloSpecLossConfig,
+) -> (f64, f64, f64, Vec<f64>) {
+    let m = tvs.len();
+    let accept: Vec<f64> = tvs.iter().map(|&tv| (1.0 - tv).clamp(0.0, 1.0)).collect();
+    let mut prefix_prod = Vec::with_capacity(m);
+    let mut running = 1.0f64;
+    for &a in &accept {
+        running *= a;
+        prefix_prod.push(running);
+    }
+    let expected_length: f64 = prefix_prod.iter().sum();
+    let mean_tv = tvs.iter().sum::<f64>() / (m as f64);
+
+    let (tv_component, tv_weights): (f64, Vec<f64>) = match cfg.kind {
+        SoloSpecLossKind::TvCe => {
+            let mut tv_sum = 0.0f64;
+            let mut wts = Vec::with_capacity(m);
+            for (&j, &tv) in active_positions.iter().zip(tvs.iter()) {
+                let disc = (-cfg.gamma * j as f64).exp();
+                tv_sum += disc * tv;
+                wts.push(cfg.lambda_tv * disc);
+            }
+            (tv_sum, wts)
+        }
+        SoloSpecLossKind::ElCe => {
+            // R_{m-1} = 1; R_k = 1 + a_{k+1} * R_{k+1}
+            let mut suffix = vec![1.0f64; m];
+            for k in (0..m.saturating_sub(1)).rev() {
+                suffix[k] = 1.0 + accept[k + 1] * suffix[k + 1];
+            }
+            // dL_EL / dTV_k = (1 / |A|) * P_{k-1} * R_k (with P_{-1} = 1)
+            let inv_m = 1.0 / (m as f64);
+            let mut wts = Vec::with_capacity(m);
+            for k in 0..m {
+                let prev_p = if k == 0 { 1.0 } else { prefix_prod[k - 1] };
+                wts.push(cfg.lambda_tv * inv_m * prev_p * suffix[k]);
+            }
+            let l_el = 1.0 - expected_length * inv_m;
+            (l_el, wts)
+        }
+    };
+    (expected_length, mean_tv, tv_component, tv_weights)
+}
+
+/// Merge and validate sparse verifier `(token_id, prob)` pairs into sorted unique `(usize, f64)` entries.
+pub fn normalize_sparse_verifier_row(
+    entries: &[(u32, f64)],
+    vocab: usize,
+) -> Result<(Vec<(usize, f64)>, usize), LossError> {
+    let mut merged: Vec<(usize, f64)> = Vec::with_capacity(entries.len());
+    for &(tid, prob) in entries {
+        let idx = tid as usize;
+        if idx >= vocab {
+            return Err(LossError::Id { id: tid, vocab });
+        }
+        if !prob.is_finite() || prob < 0.0 {
+            return Err(LossError::NonFinite("verifier probability"));
+        }
+        if prob > 0.0 {
+            merged.push((idx, prob));
+        }
+    }
+    merged.sort_unstable_by_key(|&(id, _)| id);
+    let mut unique: Vec<(usize, f64)> = Vec::with_capacity(merged.len());
+    for (id, p) in merged {
+        if let Some(last) = unique.last_mut() {
+            if last.0 == id {
+                last.1 += p;
+                continue;
+            }
+        }
+        unique.push((id, p));
+    }
+    let p_sum: f64 = unique.iter().map(|&(_, p)| p).sum();
+    if (p_sum - 1.0).abs() > 1e-3 {
+        return Err(LossError::Shape(format!(
+            "sparse verifier row sums to {p_sum}, expected ~1.0"
+        )));
+    }
+    let mut best_i = 0usize;
+    let mut best_p = -1.0f64;
+    for &(id, p) in &unique {
+        if p > best_p || (p == best_p && id < best_i) {
+            best_p = p;
+            best_i = id;
+        }
+    }
+    Ok((unique, best_i))
+}
+
+/// Sparse-verifier SoloSpec draft loss (`L_TV_CE` or `L_EL_CE`) avoiding dense `[block_len, vocab]`
+/// verifier probability allocation and `log_q` buffers. Writes softmax probabilities directly into
+/// `d_logits` and converts them to exact analytical gradients in place.
+///
+/// `sparse_rows[idx]` corresponds to `active_positions[idx]`.
+pub fn solospec_loss_and_grad_sparse(
+    draft_logits: &[f64],
+    sparse_rows: &[&[(u32, f64)]],
+    block_len: usize,
+    vocab: usize,
+    active_positions: &[usize],
+    cfg: &SoloSpecLossConfig,
+) -> Result<SoloSpecLossOut, LossError> {
+    cfg.validate()?;
+    if block_len == 0 || vocab == 0 {
+        return Err(LossError::Shape(format!(
+            "block_len ({block_len}) and vocab ({vocab}) must both be >= 1"
+        )));
+    }
+    let expected = block_len * vocab;
+    if draft_logits.len() != expected {
+        return Err(LossError::Shape(format!(
+            "expected {expected} draft logits ([{block_len}, {vocab}]), got {}",
+            draft_logits.len()
+        )));
+    }
+    if sparse_rows.len() != active_positions.len() {
+        return Err(LossError::Shape(format!(
+            "sparse_rows len {} != active_positions len {}",
+            sparse_rows.len(),
+            active_positions.len()
+        )));
+    }
+    for (idx, &pos) in active_positions.iter().enumerate() {
+        if pos >= block_len {
+            return Err(LossError::Shape(format!(
+                "active position {pos} out of bounds for block_len {block_len}"
+            )));
+        }
+        if idx > 0 && pos <= active_positions[idx - 1] {
+            return Err(LossError::Shape(
+                "active_positions must be strictly increasing and unique".into(),
+            ));
+        }
+    }
+
+    let mut d_logits = vec![0.0f64; expected];
+    let m = active_positions.len();
+    if m == 0 {
+        return Ok(SoloSpecLossOut {
+            loss: 0.0,
+            tv_component: 0.0,
+            ce_component: 0.0,
+            expected_length: 0.0,
+            mean_tv: 0.0,
+            active_count: 0,
+            d_logits,
+        });
+    }
+
+    let mut unique_rows = Vec::with_capacity(m);
+    let mut argmax_ps = Vec::with_capacity(m);
+    for row in sparse_rows {
+        let (u, am) = normalize_sparse_verifier_row(row, vocab)?;
+        unique_rows.push(u);
+        argmax_ps.push(am);
+    }
+
+    let mut tvs = vec![0.0f64; m];
+    let mut mean_gs = vec![0.0f64; m];
+    let mut ces = vec![0.0f64; m];
+    let mut d_rows_mut: Vec<&mut [f64]> = Vec::with_capacity(m);
+    {
+        let mut rem = d_logits.as_mut_slice();
+        let mut cur_start = 0usize;
+        for &j in active_positions {
+            let skip = (j - cur_start) * vocab;
+            let (_, after_skip) = rem.split_at_mut(skip);
+            let (row_s, tail) = after_skip.split_at_mut(vocab);
+            d_rows_mut.push(row_s);
+            rem = tail;
+            cur_start = j + 1;
+        }
+    }
+
+    let run_fwd = |idx: usize, d_row: &mut [f64]| -> Result<(f64, f64, f64), LossError> {
+        let j = active_positions[idx];
+        let z_row = &draft_logits[j * vocab..(j + 1) * vocab];
+        let mut max_v = f64::NEG_INFINITY;
+        for &x in z_row {
+            if !x.is_finite() {
+                return Err(LossError::NonFinite("draft logit"));
+            }
+            if x > max_v {
+                max_v = x;
+            }
+        }
+        let mut sum = 0.0f64;
+        for (dst, &x) in d_row.iter_mut().zip(z_row.iter()) {
+            let e = (x - max_v).exp();
+            *dst = e;
+            sum += e;
+        }
+        let inv_sum = 1.0 / sum;
+        let log_z = max_v + sum.ln();
+        let mut q_sum = 0.0f64;
+        for dst in d_row.iter_mut() {
+            let qv = *dst * inv_sum;
+            *dst = qv;
+            q_sum += qv;
+        }
+        let mut l1 = q_sum;
+        let mut mean_g = 0.5 * q_sum;
+        for &(tok, pv) in &unique_rows[idx] {
+            let qv = d_row[tok];
+            l1 += (pv - qv).abs() - qv;
+            let s = if qv > pv {
+                0.5
+            } else if qv < pv {
+                -0.5
+            } else {
+                0.0
+            };
+            mean_g += qv * (s - 0.5);
+        }
+        let tv = 0.5 * l1.max(0.0);
+        let ce = match cfg.ce_mode {
+            SoloSpecCeMode::HardArgmax => -(z_row[argmax_ps[idx]] - log_z),
+            SoloSpecCeMode::SoftDist => unique_rows[idx]
+                .iter()
+                .map(|&(tok, pv)| -pv * (z_row[tok] - log_z))
+                .sum::<f64>(),
+        };
+        Ok((tv, mean_g, ce))
+    };
+
+    let parallel = m > 1 && vocab >= 8192;
+    if !parallel {
+        for (idx, d_row) in d_rows_mut.iter_mut().enumerate() {
+            let (tv, mg, ce) = run_fwd(idx, d_row)?;
+            tvs[idx] = tv;
+            mean_gs[idx] = mg;
+            ces[idx] = ce;
+        }
+    } else {
+        let res: Vec<Result<(f64, f64, f64), LossError>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = d_rows_mut
+                .iter_mut()
+                .enumerate()
+                .map(|(idx, d_row)| sc.spawn(move || run_fwd(idx, d_row)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (idx, r) in res.into_iter().enumerate() {
+            let (tv, mg, ce) = r?;
+            tvs[idx] = tv;
+            mean_gs[idx] = mg;
+            ces[idx] = ce;
+        }
+    }
+
+    let mut ce_sum = 0.0f64;
+    for (&j, &ce) in active_positions.iter().zip(ces.iter()) {
+        ce_sum += (-cfg.gamma * j as f64).exp() * ce;
+    }
+    let (expected_length, mean_tv, tv_component, tv_weights) =
+        compute_solospec_tv_weights(&tvs, active_positions, cfg);
+    let loss = cfg.lambda_tv * tv_component + cfg.lambda_ce * ce_sum;
+
+    let run_bwd = |idx: usize, d_row: &mut [f64]| {
+        let j = active_positions[idx];
+        let tv_w = tv_weights[idx];
+        let ce_w = cfg.lambda_ce * (-cfg.gamma * j as f64).exp();
+        let mean_g = mean_gs[idx];
+        let base_coeff = tv_w * (0.5 - mean_g) + ce_w;
+        let q_overrides: Vec<(usize, f64, f64)> = unique_rows[idx]
+            .iter()
+            .map(|&(tok, pv)| (tok, pv, d_row[tok]))
+            .collect();
+        for dst in d_row.iter_mut() {
+            *dst *= base_coeff;
+        }
+        for &(tok, pv, qv) in &q_overrides {
+            let mut grad = 0.0f64;
+            if tv_w != 0.0 {
+                let s = if qv > pv {
+                    0.5
+                } else if qv < pv {
+                    -0.5
+                } else {
+                    0.0
+                };
+                grad += tv_w * qv * (s - mean_g);
+            }
+            if ce_w != 0.0 {
+                let d_ce = match cfg.ce_mode {
+                    SoloSpecCeMode::HardArgmax => {
+                        qv - if tok == argmax_ps[idx] { 1.0 } else { 0.0 }
+                    }
+                    SoloSpecCeMode::SoftDist => qv - pv,
+                };
+                grad += ce_w * d_ce;
+            }
+            d_row[tok] = grad;
+        }
+        if matches!(cfg.ce_mode, SoloSpecCeMode::HardArgmax) && ce_w != 0.0 {
+            let am = argmax_ps[idx];
+            if q_overrides.binary_search_by_key(&am, |x| x.0).is_err() {
+                d_row[am] -= ce_w;
+            }
+        }
+    };
+
+    if !parallel {
+        for (idx, d_row) in d_rows_mut.iter_mut().enumerate() {
+            run_bwd(idx, d_row);
+        }
+    } else {
+        std::thread::scope(|sc| {
+            for (idx, d_row) in d_rows_mut.iter_mut().enumerate() {
+                sc.spawn(move || run_bwd(idx, d_row));
+            }
+        });
+    }
+
+    Ok(SoloSpecLossOut {
+        loss,
+        tv_component,
+        ce_component: ce_sum,
+        expected_length,
+        mean_tv,
+        active_count: m,
+        d_logits,
+    })
 }
 
 /// Compute SoloSpec draft loss (`L_TV_CE` or `L_EL_CE`) and exact analytical gradient
@@ -322,9 +650,8 @@ pub fn solospec_loss_and_grad(
         });
     }
 
-    // Forward pass on active positions only: compute q_j, log q_j, TV_j, and CE_j.
+    // Forward pass on active positions only: compute q_j, TV_j, and CE_j (no log_q allocation).
     let mut qs: Vec<Vec<f64>> = Vec::with_capacity(m);
-    let mut log_qs: Vec<Vec<f64>> = Vec::with_capacity(m);
     let mut tvs: Vec<f64> = Vec::with_capacity(m);
     let mut ce_sum = 0.0f64;
 
@@ -343,67 +670,47 @@ pub fn solospec_loss_and_grad(
             )));
         }
         let z_row = &draft_logits[j * vocab..(j + 1) * vocab];
-        let (q_row, log_q_row) = softmax_and_log_softmax(z_row)?;
+        let mut max_v = f64::NEG_INFINITY;
+        for &x in z_row {
+            if !x.is_finite() {
+                return Err(LossError::NonFinite("draft logit"));
+            }
+            if x > max_v {
+                max_v = x;
+            }
+        }
+        let mut q_row = Vec::with_capacity(vocab);
+        let mut sum = 0.0f64;
+        for &x in z_row {
+            let e = (x - max_v).exp();
+            q_row.push(e);
+            sum += e;
+        }
+        let inv_sum = 1.0 / sum;
+        let log_z = max_v + sum.ln();
+        for qv in &mut q_row {
+            *qv *= inv_sum;
+        }
         let tv = total_variation(p_row, &q_row);
         let ce = match cfg.ce_mode {
             SoloSpecCeMode::HardArgmax => {
                 let t = argmax_index(p_row);
-                -log_q_row[t]
+                -(z_row[t] - log_z)
             }
             SoloSpecCeMode::SoftDist => -p_row
                 .iter()
-                .zip(log_q_row.iter())
-                .map(|(&pv, &lqv)| if pv > 0.0 { pv * lqv } else { 0.0 })
+                .zip(z_row.iter())
+                .map(|(&pv, &zv)| if pv > 0.0 { pv * (zv - log_z) } else { 0.0 })
                 .sum::<f64>(),
         };
         let disc = (-cfg.gamma * j as f64).exp();
         ce_sum += disc * ce;
         tvs.push(tv);
         qs.push(q_row);
-        log_qs.push(log_q_row);
     }
 
-    // Compute cumulative acceptance products P_i = prod_{k <= i} (1 - TV_k)
-    // and division-free suffix sums R_k = 1 + a_{k+1} * R_{k+1} for EL gradient.
-    let accept: Vec<f64> = tvs.iter().map(|&tv| (1.0 - tv).clamp(0.0, 1.0)).collect();
-    let mut prefix_prod = Vec::with_capacity(m);
-    let mut running = 1.0f64;
-    for &a in &accept {
-        running *= a;
-        prefix_prod.push(running);
-    }
-    let expected_length: f64 = prefix_prod.iter().sum();
-    let mean_tv = tvs.iter().sum::<f64>() / (m as f64);
-
-    let (tv_component, tv_weights): (f64, Vec<f64>) = match cfg.kind {
-        SoloSpecLossKind::TvCe => {
-            let mut tv_sum = 0.0f64;
-            let mut wts = Vec::with_capacity(m);
-            for (&j, &tv) in active_positions.iter().zip(tvs.iter()) {
-                let disc = (-cfg.gamma * j as f64).exp();
-                tv_sum += disc * tv;
-                wts.push(cfg.lambda_tv * disc);
-            }
-            (tv_sum, wts)
-        }
-        SoloSpecLossKind::ElCe => {
-            // R_{m-1} = 1; R_k = 1 + a_{k+1} * R_{k+1}
-            let mut suffix = vec![1.0f64; m];
-            for k in (0..m.saturating_sub(1)).rev() {
-                suffix[k] = 1.0 + accept[k + 1] * suffix[k + 1];
-            }
-            // dL_EL / dTV_k = (1 / |A|) * P_{k-1} * R_k (with P_{-1} = 1)
-            let inv_m = 1.0 / (m as f64);
-            let mut wts = Vec::with_capacity(m);
-            for k in 0..m {
-                let prev_p = if k == 0 { 1.0 } else { prefix_prod[k - 1] };
-                wts.push(cfg.lambda_tv * inv_m * prev_p * suffix[k]);
-            }
-            let l_el = 1.0 - expected_length * inv_m;
-            (l_el, wts)
-        }
-    };
-
+    let (expected_length, mean_tv, tv_component, tv_weights) =
+        compute_solospec_tv_weights(&tvs, active_positions, cfg);
     let loss = cfg.lambda_tv * tv_component + cfg.lambda_ce * ce_sum;
 
     for (idx, &j) in active_positions.iter().enumerate() {
@@ -413,7 +720,6 @@ pub fn solospec_loss_and_grad(
         accumulate_row_grad(
             p_row,
             &qs[idx],
-            &log_qs[idx],
             cfg.ce_mode,
             tv_weights[idx],
             ce_weight,
@@ -753,6 +1059,53 @@ mod tests {
             let num = (lp - lm) / (2.0 * eps);
             let err = (dh[i] - num).abs();
             assert!(err < 1e-5, "hidden grad mismatch at {i}: analytical={} numerical={} err={err}", dh[i], num);
+        }
+    }
+
+    #[test]
+    fn solospec_loss_and_grad_sparse_matches_dense_all_modes() {
+        let (b, v) = (4usize, 64usize);
+        let draft = det_vec(b * v, 1313, 2.5);
+        // Include duplicate token IDs in sparse rows to verify deduplication.
+        let sp0: Vec<(u32, f64)> = vec![(5, 0.35), (12, 0.25), (5, 0.10), (47, 0.30)];
+        let sp1: Vec<(u32, f64)> = vec![(0, 0.50), (63, 0.50)];
+        let sp2: Vec<(u32, f64)> = vec![(19, 1.0)];
+        let sparse_rows: [&[(u32, f64)]; 3] = [&sp0, &sp1, &sp2];
+        let active = [0usize, 1, 2];
+
+        let mut dense = vec![0.0f64; b * v];
+        for (idx, &j) in active.iter().enumerate() {
+            for &(tok, p) in sparse_rows[idx] {
+                dense[j * v + tok as usize] += p;
+            }
+        }
+        for j in 3..b {
+            dense[j * v] = 1.0;
+        }
+
+        for kind in [SoloSpecLossKind::TvCe, SoloSpecLossKind::ElCe] {
+            for ce_mode in [SoloSpecCeMode::HardArgmax, SoloSpecCeMode::SoftDist] {
+                let cfg = SoloSpecLossConfig {
+                    kind,
+                    lambda_tv: 2.7,
+                    lambda_ce: 0.3,
+                    gamma: 0.043,
+                    ce_mode,
+                };
+                let d_out = solospec_loss_and_grad(&draft, &dense, b, v, &active, &cfg).unwrap();
+                let s_out = solospec_loss_and_grad_sparse(&draft, &sparse_rows, b, v, &active, &cfg).unwrap();
+                assert!((d_out.loss - s_out.loss).abs() < 1e-12, "{kind:?}/{ce_mode:?} loss");
+                assert!((d_out.tv_component - s_out.tv_component).abs() < 1e-12);
+                assert!((d_out.ce_component - s_out.ce_component).abs() < 1e-12);
+                assert!((d_out.expected_length - s_out.expected_length).abs() < 1e-12);
+                let max_g = d_out
+                    .d_logits
+                    .iter()
+                    .zip(&s_out.d_logits)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f64, f64::max);
+                assert!(max_g < 1e-12, "{kind:?}/{ce_mode:?} grad max_err={max_g:.3e}");
+            }
         }
     }
 }

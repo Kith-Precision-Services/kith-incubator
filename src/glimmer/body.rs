@@ -21,9 +21,10 @@
 //! `~51.9 GiB` in RAM; norms and LoRA parameters stay in `f32` (`f64` math inside forward/backward
 //! for rock-solid numerical stability and exact finite-difference gradient parity).
 
+use std::cell::Cell;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use anyhow::{bail, Result};
 use half::bf16;
@@ -54,6 +55,33 @@ impl<'a> GlimmerBackend<'a> {
             #[cfg(target_os = "macos")]
             GlimmerBackend::Metal(m) => m.clear_weight_cache(),
             GlimmerBackend::Vulkan(v) => v.clear_weight_cache(),
+        }
+    }
+
+    /// Return whether the backend can adopt `needed_bytes` into resident device-local slabs
+    /// with headroom (always `false` on CPU and Metal).
+    pub fn can_adopt_bytes(&self, needed_bytes: usize) -> bool {
+        match self {
+            GlimmerBackend::Vulkan(v) => v.can_adopt_bytes(needed_bytes),
+            _ => false,
+        }
+    }
+
+    /// Adopt one transformer layer's 8 BF16 projections into a single resident slab, dropping
+    /// its CPU `Vec<u16>` copies immediately. Returns `Ok(None)` when unsupported or full.
+    pub fn adopt_layer_slab(&self, layer: &mut GlimmerLayer) -> Result<Option<usize>> {
+        match self {
+            GlimmerBackend::Vulkan(v) => v.adopt_layer_slab(layer),
+            _ => Ok(None),
+        }
+    }
+
+    /// Adopt a single BF16 matrix (e.g. `lm_head`) into a resident slab, dropping its CPU
+    /// `Vec<u16>` copy immediately. Returns `Ok(None)` when unsupported or full.
+    pub fn adopt_mat_slab(&self, mat: &mut Bf16Mat) -> Result<Option<usize>> {
+        match self {
+            GlimmerBackend::Vulkan(v) => v.adopt_mat_slab(mat),
+            _ => Ok(None),
         }
     }
 
@@ -1477,26 +1505,52 @@ impl GlimmerLoraMat {
     }
 
     pub fn add_forward(&self, x: &[f64], t: usize, y: &mut [f64]) {
-        for i in 0..t {
-            let xr = &x[i * self.in_dim..(i + 1) * self.in_dim];
-            let yr = &mut y[i * self.out_dim..(i + 1) * self.out_dim];
-            let mut z = vec![0.0f64; self.rank];
-            for r in 0..self.rank {
-                let ar = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
-                let mut acc = 0.0f64;
-                for c in 0..self.in_dim {
-                    acc += xr[c] * ar[c] as f64;
+        if t == 0 || self.rank == 0 || self.out_dim == 0 {
+            return;
+        }
+        let in_dim = self.in_dim;
+        let out_dim = self.out_dim;
+        let rank = self.rank;
+        let scale = self.scale;
+        let a = self.a.as_slice();
+        let b = self.b.as_slice();
+        let work = t.saturating_mul(rank).saturating_mul(in_dim + out_dim);
+        let n_workers = parallel_workers(work, t, 262_144);
+        let run_rows = |x_ch: &[f64], y_ch: &mut [f64]| {
+            let rows = x_ch.len() / in_dim;
+            let mut z = vec![0.0f64; rows * rank];
+            for i in 0..rows {
+                let xr = &x_ch[i * in_dim..(i + 1) * in_dim];
+                let zr = &mut z[i * rank..(i + 1) * rank];
+                for r in 0..rank {
+                    zr[r] = dot_f64_f32(xr, &a[r * in_dim..(r + 1) * in_dim]) * scale;
                 }
-                z[r] = acc * self.scale;
             }
-            for o in 0..self.out_dim {
-                let br = &self.b[o * self.rank..(o + 1) * self.rank];
-                let mut acc = 0.0f64;
-                for r in 0..self.rank {
-                    acc += z[r] * br[r] as f64;
+            for i in 0..rows {
+                let zr = &z[i * rank..(i + 1) * rank];
+                let yr = &mut y_ch[i * out_dim..(i + 1) * out_dim];
+                for o in 0..out_dim {
+                    yr[o] += dot_f64_f32(zr, &b[o * rank..(o + 1) * rank]);
                 }
-                yr[o] += acc;
             }
+        };
+        if n_workers <= 1 {
+            run_rows(&x[..t * in_dim], &mut y[..t * out_dim]);
+        } else {
+            let rows_per = t.div_ceil(n_workers);
+            let y_ptr = y.as_mut_ptr() as usize;
+            par_for(t.div_ceil(rows_per), |wi| {
+                let r0 = wi * rows_per;
+                let r1 = (r0 + rows_per).min(t);
+                let x_ch = &x[r0 * in_dim..r1 * in_dim];
+                let y_ch = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (y_ptr as *mut f64).add(r0 * out_dim),
+                        (r1 - r0) * out_dim,
+                    )
+                };
+                run_rows(x_ch, y_ch);
+            });
         }
     }
 
@@ -1508,42 +1562,161 @@ impl GlimmerLoraMat {
         dx: &mut [f64],
         grad: &mut GlimmerLoraMatGrad,
     ) {
-        for i in 0..t {
-            let xr = &x[i * self.in_dim..(i + 1) * self.in_dim];
-            let dyr = &dy[i * self.out_dim..(i + 1) * self.out_dim];
-            let dxr = &mut dx[i * self.in_dim..(i + 1) * self.in_dim];
-            let mut z = vec![0.0f64; self.rank];
-            for r in 0..self.rank {
-                let ar = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
-                let mut acc = 0.0f64;
-                for c in 0..self.in_dim {
-                    acc += xr[c] * ar[c] as f64;
+        if t == 0 || self.rank == 0 || self.out_dim == 0 {
+            return;
+        }
+        let in_dim = self.in_dim;
+        let out_dim = self.out_dim;
+        let rank = self.rank;
+        let scale = self.scale;
+        let a = self.a.as_slice();
+        let b = self.b.as_slice();
+        let work = t.saturating_mul(rank).saturating_mul(in_dim + out_dim);
+        let workers_t = parallel_workers(work, t, 262_144);
+        if workers_t <= 1 && parallel_workers(work, out_dim, 262_144) <= 1 {
+            let mut z = vec![0.0f64; rank];
+            let mut dz = vec![0.0f64; rank];
+            for i in 0..t {
+                let xr = &x[i * in_dim..(i + 1) * in_dim];
+                let dyr = &dy[i * out_dim..(i + 1) * out_dim];
+                let dxr = &mut dx[i * in_dim..(i + 1) * in_dim];
+                for r in 0..rank {
+                    z[r] = dot_f64_f32(xr, &a[r * in_dim..(r + 1) * in_dim]) * scale;
                 }
-                z[r] = acc * self.scale;
+                dz.fill(0.0);
+                for o in 0..out_dim {
+                    let g = dyr[o];
+                    if g == 0.0 {
+                        continue;
+                    }
+                    let br = &b[o * rank..(o + 1) * rank];
+                    let gbr = &mut grad.b[o * rank..(o + 1) * rank];
+                    for r in 0..rank {
+                        gbr[r] += g * z[r];
+                        dz[r] += g * br[r] as f64;
+                    }
+                }
+                for r in 0..rank {
+                    let dza = dz[r] * scale;
+                    let ar = &a[r * in_dim..(r + 1) * in_dim];
+                    let gar = &mut grad.a[r * in_dim..(r + 1) * in_dim];
+                    for c in 0..in_dim {
+                        gar[c] += dza * xr[c];
+                        dxr[c] += dza * ar[c] as f64;
+                    }
+                }
             }
-            let mut dz = vec![0.0f64; self.rank];
-            for o in 0..self.out_dim {
-                let g = dyr[o];
-                if g == 0.0 {
-                    continue;
+            return;
+        }
+
+        // 1. Compute z[t, r] = (x @ A^T) * scale across disjoint token rows.
+        let mut z = vec![0.0f64; t * rank];
+        {
+            let rows_per = t.div_ceil(workers_t);
+            let n_ch = t.div_ceil(rows_per);
+            let z_ptr = z.as_mut_ptr() as usize;
+            par_for(n_ch, |wi| {
+                let r0 = wi * rows_per;
+                let r1 = (r0 + rows_per).min(t);
+                for i in r0..r1 {
+                    let xr = &x[i * in_dim..(i + 1) * in_dim];
+                    let zr = unsafe {
+                        std::slice::from_raw_parts_mut((z_ptr as *mut f64).add(i * rank), rank)
+                    };
+                    for r in 0..rank {
+                        zr[r] = dot_f64_f32(xr, &a[r * in_dim..(r + 1) * in_dim]) * scale;
+                    }
                 }
-                let br = &self.b[o * self.rank..(o + 1) * self.rank];
-                let gbr = &mut grad.b[o * self.rank..(o + 1) * self.rank];
-                for r in 0..self.rank {
-                    gbr[r] += g * z[r];
-                    dz[r] += g * br[r] as f64;
+            });
+        }
+
+        // 2. Compute grad.b[out_dim, rank] and partial dz[t, rank] across disjoint output rows.
+        let workers_o = parallel_workers(t.saturating_mul(out_dim).saturating_mul(rank), out_dim, 262_144);
+        let o_per = out_dim.div_ceil(workers_o);
+        let n_o_ch = out_dim.div_ceil(o_per);
+        let mut dz_partials: Vec<f64> = vec![0.0f64; n_o_ch * t * rank];
+        let gb_ptr = grad.b.as_mut_ptr() as usize;
+        let dzp_ptr = dz_partials.as_mut_ptr() as usize;
+        par_for(n_o_ch, |wi| {
+            let o0 = wi * o_per;
+            let o1 = (o0 + o_per).min(out_dim);
+            let dz_loc = unsafe {
+                std::slice::from_raw_parts_mut((dzp_ptr as *mut f64).add(wi * t * rank), t * rank)
+            };
+            for o in o0..o1 {
+                let br = &b[o * rank..(o + 1) * rank];
+                let gbr = unsafe {
+                    std::slice::from_raw_parts_mut((gb_ptr as *mut f64).add(o * rank), rank)
+                };
+                for i in 0..t {
+                    let g = dy[i * out_dim + o];
+                    if g == 0.0 {
+                        continue;
+                    }
+                    let zr = &z[i * rank..(i + 1) * rank];
+                    let dzr = &mut dz_loc[i * rank..(i + 1) * rank];
+                    for r in 0..rank {
+                        gbr[r] += g * zr[r];
+                        dzr[r] += g * br[r] as f64;
+                    }
                 }
             }
-            for r in 0..self.rank {
-                let dza = dz[r] * self.scale;
-                let ar = &self.a[r * self.in_dim..(r + 1) * self.in_dim];
-                let gar = &mut grad.a[r * self.in_dim..(r + 1) * self.in_dim];
-                for c in 0..self.in_dim {
-                    gar[c] += dza * xr[c];
-                    dxr[c] += dza * ar[c] as f64;
-                }
+        });
+        let mut dza = vec![0.0f64; t * rank];
+        for wi in 0..n_o_ch {
+            let p = &dz_partials[wi * t * rank..(wi + 1) * t * rank];
+            for (dst, &src) in dza.iter_mut().zip(p.iter()) {
+                *dst += src;
             }
         }
+        for v in &mut dza {
+            *v *= scale;
+        }
+
+        // 3. Accumulate grad.a[rank, in_dim] (disjoint rank rows) and dx[t, in_dim] (disjoint token rows)
+        //    in a single pool dispatch.
+        let workers_r = parallel_workers(t.saturating_mul(rank).saturating_mul(in_dim), rank, 262_144);
+        let r_per = rank.div_ceil(workers_r);
+        let n_r_ch = rank.div_ceil(r_per);
+        let d_rows_per = t.div_ceil(workers_t);
+        let n_i_ch = t.div_ceil(d_rows_per);
+        let ga_ptr = grad.a.as_mut_ptr() as usize;
+        let dx_ptr = dx.as_mut_ptr() as usize;
+        par_for(n_r_ch + n_i_ch, |task| {
+            if task < n_r_ch {
+                let r0 = task * r_per;
+                let r1 = (r0 + r_per).min(rank);
+                for r in r0..r1 {
+                    let gar = unsafe {
+                        std::slice::from_raw_parts_mut((ga_ptr as *mut f64).add(r * in_dim), in_dim)
+                    };
+                    for i in 0..t {
+                        let d = dza[i * rank + r];
+                        if d == 0.0 {
+                            continue;
+                        }
+                        axpy_f64_f64(gar, &x[i * in_dim..(i + 1) * in_dim], d);
+                    }
+                }
+            } else {
+                let wi = task - n_r_ch;
+                let i0 = wi * d_rows_per;
+                let i1 = (i0 + d_rows_per).min(t);
+                for i in i0..i1 {
+                    let dxr = unsafe {
+                        std::slice::from_raw_parts_mut((dx_ptr as *mut f64).add(i * in_dim), in_dim)
+                    };
+                    let dzar = &dza[i * rank..(i + 1) * rank];
+                    for r in 0..rank {
+                        let d = dzar[r];
+                        if d == 0.0 {
+                            continue;
+                        }
+                        axpy_f64_f32(dxr, &a[r * in_dim..(r + 1) * in_dim], d);
+                    }
+                }
+            }
+        });
     }
 
     pub fn zero_grad(&self) -> GlimmerLoraMatGrad {
@@ -1766,7 +1939,17 @@ impl GlimmerLoraGrads {
     }
 
     pub fn add_scaled(&mut self, other: &GlimmerLoraGrads, scale: f64) {
-        for (dst, src) in self.layers.iter_mut().zip(&other.layers) {
+        let work: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                [&l.q, &l.k, &l.v, &l.gate, &l.o, &l.ff_gate, &l.ff_up, &l.ff_down]
+                    .into_iter()
+                    .filter_map(|o| o.as_ref().map(|g| g.a.len() + g.b.len()))
+                    .sum::<usize>()
+            })
+            .sum();
+        let update_layer = |dst: &mut LayerLoraGrads, src: &LayerLoraGrads| {
             for (dm, sm) in [
                 (&mut dst.q, &src.q),
                 (&mut dst.k, &src.k),
@@ -1778,15 +1961,233 @@ impl GlimmerLoraGrads {
                 (&mut dst.ff_down, &src.ff_down),
             ] {
                 if let (Some(dg), Some(sg)) = (dm, sm) {
-                    for (a, b) in dg.a.iter_mut().zip(&sg.a) {
-                        *a += b * scale;
-                    }
-                    for (a, b) in dg.b.iter_mut().zip(&sg.b) {
-                        *a += b * scale;
-                    }
+                    axpy_f64_f64(&mut dg.a, &sg.a, scale);
+                    axpy_f64_f64(&mut dg.b, &sg.b, scale);
                 }
             }
+        };
+        let n_workers = parallel_workers(work, self.layers.len(), 262_144);
+        if n_workers <= 1 {
+            for (dst, src) in self.layers.iter_mut().zip(&other.layers) {
+                update_layer(dst, src);
+            }
+        } else {
+            let chunk = self.layers.len().div_ceil(n_workers);
+            let dst_ptr = self.layers.as_mut_ptr() as usize;
+            let src_ref = &other.layers;
+            par_for(self.layers.len().div_ceil(chunk), |wi| {
+                let l0 = wi * chunk;
+                let l1 = (l0 + chunk).min(src_ref.len());
+                let dc = unsafe {
+                    std::slice::from_raw_parts_mut((dst_ptr as *mut LayerLoraGrads).add(l0), l1 - l0)
+                };
+                for (dst, src) in dc.iter_mut().zip(&src_ref[l0..l1]) {
+                    update_layer(dst, src);
+                }
+            });
         }
+    }
+}
+
+thread_local! {
+    static IN_GLIMMER_POOL: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PoolState {
+    gen: u64,
+    next: usize,
+    total: usize,
+    remaining: usize,
+    func: Option<fn(*const (), usize)>,
+    ctx: usize,
+    panicked: bool,
+}
+
+struct GlimmerPool {
+    lock: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+fn call_job<F: Fn(usize) + Sync>(ctx: *const (), idx: usize) {
+    // Soundness: caller blocks until `remaining == 0`, so `ctx` outlives every invocation.
+    let f = unsafe { &*(ctx as *const F) };
+    f(idx);
+}
+
+fn global_pool() -> &'static Arc<GlimmerPool> {
+    static POOL: OnceLock<Arc<GlimmerPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 32);
+        let pool = Arc::new(GlimmerPool {
+            lock: Mutex::new(PoolState {
+                gen: 0,
+                next: 0,
+                total: 0,
+                remaining: 0,
+                func: None,
+                ctx: 0,
+                panicked: false,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        for _ in 1..n_threads {
+            let p = Arc::clone(&pool);
+            std::thread::Builder::new()
+                .name("glimmer-par".into())
+                .spawn(move || {
+                    IN_GLIMMER_POOL.with(|f| f.set(true));
+                    let mut seen_gen = 0u64;
+                    loop {
+                        let (func, ctx, idx) = {
+                            let mut st = p.lock.lock().unwrap();
+                            loop {
+                                if st.gen != seen_gen && st.next < st.total {
+                                    let idx = st.next;
+                                    st.next += 1;
+                                    break (st.func.unwrap(), st.ctx, idx);
+                                }
+                                seen_gen = st.gen;
+                                st = p.work_cv.wait(st).unwrap();
+                            }
+                        };
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            func(ctx as *const (), idx);
+                        }));
+                        let mut st = p.lock.lock().unwrap();
+                        if res.is_err() {
+                            st.panicked = true;
+                        }
+                        st.remaining -= 1;
+                        if st.remaining == 0 {
+                            p.done_cv.notify_all();
+                        }
+                    }
+                })
+                .expect("spawn glimmer-par worker");
+        }
+        pool
+    })
+}
+
+/// Run `f(0..tasks)` across the persistent process-wide worker pool (caller participates).
+/// Re-entrant calls fall back cleanly to inline serial execution without deadlocking.
+pub(crate) fn par_for<F: Fn(usize) + Sync>(tasks: usize, f: F) {
+    if tasks <= 1 || IN_GLIMMER_POOL.with(Cell::get) {
+        for i in 0..tasks {
+            f(i);
+        }
+        return;
+    }
+    let pool = global_pool();
+    // Serialize concurrent external callers via `in_use` (remaining == 0 implies idle).
+    let mut st = pool.lock.lock().unwrap();
+    while st.remaining > 0 {
+        st = pool.done_cv.wait(st).unwrap();
+    }
+    IN_GLIMMER_POOL.with(|flag| flag.set(true));
+    st.gen = st.gen.wrapping_add(1);
+    st.next = 0;
+    st.total = tasks;
+    st.remaining = tasks;
+    st.func = Some(call_job::<F>);
+    st.ctx = (&f as *const F) as usize;
+    st.panicked = false;
+    pool.work_cv.notify_all();
+    drop(st);
+
+    let mut caller_panic = false;
+    loop {
+        let idx = {
+            let mut st = pool.lock.lock().unwrap();
+            if st.next < st.total {
+                let i = st.next;
+                st.next += 1;
+                Some(i)
+            } else {
+                None
+            }
+        };
+        let Some(i) = idx else { break };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(i))).is_err() {
+            caller_panic = true;
+        }
+        let mut st = pool.lock.lock().unwrap();
+        if caller_panic {
+            st.panicked = true;
+        }
+        st.remaining -= 1;
+        if st.remaining == 0 {
+            pool.done_cv.notify_all();
+        }
+    }
+
+    let mut st = pool.lock.lock().unwrap();
+    while st.remaining > 0 {
+        st = pool.done_cv.wait(st).unwrap();
+    }
+    let panicked = st.panicked;
+    st.func = None;
+    st.ctx = 0;
+    drop(st);
+    IN_GLIMMER_POOL.with(|flag| flag.set(false));
+    if panicked {
+        panic!("glimmer parallel worker panicked");
+    }
+}
+
+/// Choose worker count for `items` independent units doing `work` total scalar operations.
+#[inline]
+pub(crate) fn parallel_workers(work: usize, items: usize, min_work: usize) -> usize {
+    if work < min_work || items <= 1 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(items)
+        .max(1)
+}
+
+#[inline]
+fn dot_f64_f32(x: &[f64], w: &[f32]) -> f64 {
+    debug_assert_eq!(x.len(), w.len());
+    let n = x.len();
+    let mut a0 = 0.0f64;
+    let mut a1 = 0.0f64;
+    let mut a2 = 0.0f64;
+    let mut a3 = 0.0f64;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        a0 += x[i] * w[i] as f64;
+        a1 += x[i + 1] * w[i + 1] as f64;
+        a2 += x[i + 2] * w[i + 2] as f64;
+        a3 += x[i + 3] * w[i + 3] as f64;
+        i += 4;
+    }
+    let mut acc = (a0 + a1) + (a2 + a3);
+    while i < n {
+        acc += x[i] * w[i] as f64;
+        i += 1;
+    }
+    acc
+}
+
+#[inline]
+fn axpy_f64_f64(dst: &mut [f64], src: &[f64], alpha: f64) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d += alpha * s;
+    }
+}
+
+#[inline]
+fn axpy_f64_f32(dst: &mut [f64], src: &[f32], alpha: f64) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d += alpha * s as f64;
     }
 }
 
@@ -1802,25 +2203,43 @@ pub(crate) fn sigmoid(x: f64) -> f64 {
 }
 
 pub(crate) fn rms_norm_forward(x: &[f64], weight: Option<&[f32]>, eps: f64, rows: usize, dim: usize) -> Vec<f64> {
-    let mut y = vec![0.0f64; rows * dim];
-    for r in 0..rows {
-        let xr = &x[r * dim..(r + 1) * dim];
-        let yr = &mut y[r * dim..(r + 1) * dim];
-        let ms = xr.iter().map(|&v| v * v).sum::<f64>() / (dim as f64);
-        let inv = 1.0 / (ms + eps).sqrt();
-        match weight {
-            Some(w) => {
-                for d in 0..dim {
-                    yr[d] = xr[d] * inv * w[d] as f64;
+    let n = rows * dim;
+    let mut y = Vec::<f64>::with_capacity(n);
+    let y_ptr = y.spare_capacity_mut().as_mut_ptr() as usize;
+    let inv_d = 1.0 / (dim as f64);
+    let run_range = |r0: usize, r1: usize| {
+        for r in r0..r1 {
+            let xr = &x[r * dim..(r + 1) * dim];
+            let yr = unsafe {
+                std::slice::from_raw_parts_mut((y_ptr as *mut f64).add(r * dim), dim)
+            };
+            let ms = xr.iter().map(|&v| v * v).sum::<f64>() * inv_d;
+            let inv = 1.0 / (ms + eps).sqrt();
+            match weight {
+                Some(w) => {
+                    for d in 0..dim {
+                        yr[d] = xr[d] * inv * w[d] as f64;
+                    }
                 }
-            }
-            None => {
-                for d in 0..dim {
-                    yr[d] = xr[d] * inv;
+                None => {
+                    for d in 0..dim {
+                        yr[d] = xr[d] * inv;
+                    }
                 }
             }
         }
+    };
+    let n_workers = parallel_workers(n, rows, 65_536);
+    if n_workers <= 1 {
+        run_range(0, rows);
+    } else {
+        let per = rows.div_ceil(n_workers);
+        par_for(rows.div_ceil(per), |wi| {
+            let r0 = wi * per;
+            run_range(r0, (r0 + per).min(rows));
+        });
     }
+    unsafe { y.set_len(n) };
     y
 }
 
@@ -1834,22 +2253,49 @@ pub(crate) fn rms_norm_backward(
     dx: &mut [f64],
 ) {
     let inv_d = 1.0 / (dim as f64);
-    for r in 0..rows {
-        let xr = &x[r * dim..(r + 1) * dim];
-        let dyr = &dy[r * dim..(r + 1) * dim];
-        let dxr = &mut dx[r * dim..(r + 1) * dim];
-        let ms = xr.iter().map(|&v| v * v).sum::<f64>() * inv_d;
-        let inv = 1.0 / (ms + eps).sqrt();
-        let inv3 = inv * inv * inv;
-        let mut dot = 0.0f64;
-        for d in 0..dim {
-            let w = weight.map(|ws| ws[d] as f64).unwrap_or(1.0);
-            dot += dyr[d] * w * xr[d];
+    let dx_ptr = dx.as_mut_ptr() as usize;
+    let run_range = |r0: usize, r1: usize| {
+        for r in r0..r1 {
+            let xr = &x[r * dim..(r + 1) * dim];
+            let dyr = &dy[r * dim..(r + 1) * dim];
+            let dxr = unsafe {
+                std::slice::from_raw_parts_mut((dx_ptr as *mut f64).add(r * dim), dim)
+            };
+            let ms = xr.iter().map(|&v| v * v).sum::<f64>() * inv_d;
+            let inv = 1.0 / (ms + eps).sqrt();
+            let inv3 = inv * inv * inv;
+            let mut dot = 0.0f64;
+            match weight {
+                Some(ws) => {
+                    for d in 0..dim {
+                        dot += dyr[d] * ws[d] as f64 * xr[d];
+                    }
+                    let coeff = inv_d * inv3 * dot;
+                    for d in 0..dim {
+                        dxr[d] += dyr[d] * ws[d] as f64 * inv - xr[d] * coeff;
+                    }
+                }
+                None => {
+                    for d in 0..dim {
+                        dot += dyr[d] * xr[d];
+                    }
+                    let coeff = inv_d * inv3 * dot;
+                    for d in 0..dim {
+                        dxr[d] += dyr[d] * inv - xr[d] * coeff;
+                    }
+                }
+            }
         }
-        for d in 0..dim {
-            let w = weight.map(|ws| ws[d] as f64).unwrap_or(1.0);
-            dxr[d] += dyr[d] * w * inv - xr[d] * inv_d * inv3 * dot;
-        }
+    };
+    let n_workers = parallel_workers(rows.saturating_mul(dim), rows, 65_536);
+    if n_workers <= 1 {
+        run_range(0, rows);
+    } else {
+        let per = rows.div_ceil(n_workers);
+        par_for(rows.div_ceil(per), |wi| {
+            let r0 = wi * per;
+            run_range(r0, (r0 + per).min(rows));
+        });
     }
 }
 
@@ -1866,12 +2312,13 @@ pub(crate) fn apply_rotate_half_rope_with_offset(
 ) {
     let half = head_dim / 2;
     let stride_t = n_heads * head_dim;
+    let inv_freqs: Vec<f64> = (0..half)
+        .map(|j| theta.powf(-((2 * j) as f64) / (head_dim as f64)))
+        .collect();
     for pos in 0..t {
-        let abs_pos = pos_offset + pos;
-        for j in 0..half {
-            let inv_freq = theta.powf(-((2 * j) as f64) / (head_dim as f64));
-            let angle = (abs_pos as f64) * inv_freq;
-            let (s_raw, c) = angle.sin_cos();
+        let abs_pos = (pos_offset + pos) as f64;
+        for (j, &inv_freq) in inv_freqs.iter().enumerate() {
+            let (s_raw, c) = (abs_pos * inv_freq).sin_cos();
             let s = if inverse { -s_raw } else { s_raw };
             for hd in 0..n_heads {
                 let base = pos * stride_t + hd * head_dim;

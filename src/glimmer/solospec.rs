@@ -31,22 +31,23 @@ use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
 use crate::glimmer::body::{
-    apply_rotate_half_rope_with_offset, forward_embed_norm, rms_norm_backward, rms_norm_forward,
-    sigmoid, Bf16Mat, GlimmerBackend, GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads,
-    GlimmerLoraMat, GlimmerLoraTargets, LayerLora,
+    apply_rotate_half_rope_with_offset, forward_embed_norm, par_for, parallel_workers,
+    rms_norm_backward, rms_norm_forward, sigmoid, Bf16Mat, GlimmerBackend, GlimmerBody,
+    GlimmerLayer, GlimmerLora, GlimmerLoraGrads, GlimmerLoraMat, GlimmerLoraTargets, LayerLora,
 };
 use crate::glimmer::cache::load_single_layer;
 use crate::glimmer::config::GlimmerConfig;
 use crate::glimmer::load::ShardedSafetensors;
 use crate::glimmer::orth::load_lora_safetensors;
 use crate::glimmer::sit::{save_lora_safetensors, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
+use crate::glimmer::vk_mm::GlimmerVkHeadLogits;
 use crate::lora::gguf::{self, TypedTensor, Value, TYPE_F32};
 use crate::lora::peft::{PeftAdapter, PeftConfig};
 use crate::lora::Mat;
 use crate::loss::{
     accepted_prefix_len, active_positions_from_accepted, softmax_and_log_softmax,
-    solospec_loss_and_grad, SoloSpecCeMode, SoloSpecLossConfig, SoloSpecLossKind,
-    DEFAULT_LAMBDA_CE, DEFAULT_LAMBDA_TV,
+    solospec_loss_and_grad, solospec_loss_and_grad_sparse, SoloSpecCeMode, SoloSpecLossConfig,
+    SoloSpecLossKind, DEFAULT_LAMBDA_CE, DEFAULT_LAMBDA_TV,
 };
 use crate::round::adamw::lr_at;
 
@@ -430,6 +431,18 @@ pub struct GlimmerDraftBody {
 
 impl GlimmerDraftBody {
     pub fn load_from_dir(dir: &Path, cfg: GlimmerConfig, draft_layer_ids: &[usize]) -> Result<Self> {
+        Self::load_from_dir_on(dir, cfg, draft_layer_ids, GlimmerBackend::Cpu)
+    }
+
+    /// Load a draft body and stream each layer (plus `lm_head`) straight into resident backend
+    /// slabs when supported with headroom, dropping CPU `Vec<u16>` copies immediately so peak
+    /// load RAM stays ~1x instead of spiking to ~2x during post-load migration.
+    pub fn load_from_dir_on(
+        dir: &Path,
+        cfg: GlimmerConfig,
+        draft_layer_ids: &[usize],
+        backend: GlimmerBackend<'_>,
+    ) -> Result<Self> {
         cfg.validate()?;
         validate_draft_layer_ids(draft_layer_ids, cfg.num_hidden_layers)?;
         let active_ids = if draft_layer_ids.is_empty() {
@@ -439,18 +452,72 @@ impl GlimmerDraftBody {
         };
         let mut st = ShardedSafetensors::open_dir(dir)?;
         let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let qd = cfg.q_dim();
+        let kvd = cfg.kv_dim();
         let v = cfg.vocab_size;
+
+        let lm_head_elems = v.saturating_mul(h);
+        let layer_elems = qd.saturating_mul(h)
+            .saturating_add(kvd.saturating_mul(h))
+            .saturating_add(kvd.saturating_mul(h))
+            .saturating_add(qd.saturating_mul(h))
+            .saturating_add(h.saturating_mul(qd))
+            .saturating_add(inter.saturating_mul(h))
+            .saturating_add(inter.saturating_mul(h))
+            .saturating_add(h.saturating_mul(inter));
+        let needed_bytes = lm_head_elems
+            .saturating_add(layer_elems.saturating_mul(active_ids.len()))
+            .saturating_mul(2);
+        let mut stream_adopt = backend.can_adopt_bytes(needed_bytes);
+        let mut adopted_bytes = 0usize;
+        let mut slabs = 0usize;
+
         let embed_tokens = Bf16Mat::from_bf16(
             v,
             h,
             st.read_bf16("model.language_model.embed_tokens.weight", &[v, h])?,
         );
-        let lm_head = Bf16Mat::from_bf16(v, h, st.read_bf16("lm_head.weight", &[v, h])?);
+        let mut lm_head = Bf16Mat::from_bf16(v, h, st.read_bf16("lm_head.weight", &[v, h])?);
+        if stream_adopt {
+            match backend.adopt_mat_slab(&mut lm_head)? {
+                Some(b) if b > 0 => {
+                    adopted_bytes += b;
+                    slabs += 1;
+                }
+                Some(_) => {}
+                None => stream_adopt = false,
+            }
+        }
         let output_norm =
             st.read_f32_with_shift("model.language_model.norm.weight", &[h], true)?;
         let mut layers = Vec::with_capacity(active_ids.len());
         for &l in &active_ids {
-            layers.push(load_single_layer(&mut st, &cfg, l)?);
+            let mut layer = load_single_layer(&mut st, &cfg, l)?;
+            if stream_adopt {
+                match backend.adopt_layer_slab(&mut layer)? {
+                    Some(b) if b > 0 => {
+                        adopted_bytes += b;
+                        slabs += 1;
+                    }
+                    Some(_) => {}
+                    None => {
+                        eprintln!(
+                            "GlimmerVulkan: stopped stream slab adoption at slab {slabs} ({:.2} GiB adopted); remaining layers use LRU copy cache",
+                            adopted_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                        );
+                        stream_adopt = false;
+                    }
+                }
+            }
+            layers.push(layer);
+        }
+        if slabs > 0 {
+            eprintln!(
+                "GlimmerVulkan: stream-loaded {} layers + lm_head ({:.2} GiB) into {slabs} resident DEVICE_LOCAL slabs",
+                layers.len(),
+                adopted_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
         }
         Ok(Self {
             cfg,
@@ -738,7 +805,196 @@ pub struct DraftForwardCache {
     mask_mode: BlockMaskMode,
     pre_out_norm: Vec<f64>,
     capped_logits: Vec<f64>,
+    vk_head: Option<GlimmerVkHeadLogits>,
     layers: Vec<DraftLayerCache>,
+}
+
+fn par_map_vec<T: Copy + Send + Sync, U: Copy + Send>(
+    src: &[T],
+    min_work: usize,
+    f: impl Fn(T) -> U + Sync,
+) -> Vec<U> {
+    let n = src.len();
+    let workers = parallel_workers(n, n, min_work);
+    if workers <= 1 {
+        return src.iter().map(|&v| f(v)).collect();
+    }
+    let chunk = n.div_ceil(workers);
+    let mut out = Vec::<U>::with_capacity(n);
+    let out_ptr = out.spare_capacity_mut().as_mut_ptr() as usize;
+    par_for(n.div_ceil(chunk), |wi| {
+        let s0 = wi * chunk;
+        let s1 = (s0 + chunk).min(n);
+        let d_ch = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut U).add(s0), s1 - s0) };
+        for (d, &s) in d_ch.iter_mut().zip(&src[s0..s1]) {
+            *d = f(s);
+        }
+    });
+    // Every slot in 0..n was initialized above.
+    unsafe { out.set_len(n) };
+    out
+}
+
+fn par_gate_gated_fwd(attn_out: &[f64], gate_pre: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let n = gate_pre.len();
+    let mut gate = Vec::<f64>::with_capacity(n);
+    let mut gated = Vec::<f64>::with_capacity(n);
+    let g_ptr = gate.spare_capacity_mut().as_mut_ptr() as usize;
+    let gt_ptr = gated.spare_capacity_mut().as_mut_ptr() as usize;
+    let workers = parallel_workers(n, n, 65_536);
+    if workers <= 1 {
+        let gs = unsafe { std::slice::from_raw_parts_mut(g_ptr as *mut f64, n) };
+        let gts = unsafe { std::slice::from_raw_parts_mut(gt_ptr as *mut f64, n) };
+        for i in 0..n {
+            let g = sigmoid(gate_pre[i]);
+            gs[i] = g;
+            gts[i] = attn_out[i] * g;
+        }
+    } else {
+        let chunk = n.div_ceil(workers);
+        par_for(n.div_ceil(chunk), |wi| {
+            let s0 = wi * chunk;
+            let s1 = (s0 + chunk).min(n);
+            let gs = unsafe { std::slice::from_raw_parts_mut((g_ptr as *mut f64).add(s0), s1 - s0) };
+            let gts = unsafe { std::slice::from_raw_parts_mut((gt_ptr as *mut f64).add(s0), s1 - s0) };
+            for i in 0..(s1 - s0) {
+                let s = sigmoid(gate_pre[s0 + i]);
+                gs[i] = s;
+                gts[i] = attn_out[s0 + i] * s;
+            }
+        });
+    }
+    unsafe {
+        gate.set_len(n);
+        gated.set_len(n);
+    }
+    (gate, gated)
+}
+
+fn par_gate_bwd(gate: &[f64], attn_out: &[f64], d_gated: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let n = gate.len();
+    let mut d_attn_out = Vec::<f64>::with_capacity(n);
+    let mut d_gate_pre = Vec::<f64>::with_capacity(n);
+    let dao_ptr = d_attn_out.spare_capacity_mut().as_mut_ptr() as usize;
+    let dgp_ptr = d_gate_pre.spare_capacity_mut().as_mut_ptr() as usize;
+    let workers = parallel_workers(n, n, 65_536);
+    if workers <= 1 {
+        let daos = unsafe { std::slice::from_raw_parts_mut(dao_ptr as *mut f64, n) };
+        let dgps = unsafe { std::slice::from_raw_parts_mut(dgp_ptr as *mut f64, n) };
+        for i in 0..n {
+            let g = gate[i];
+            daos[i] = d_gated[i] * g;
+            dgps[i] = d_gated[i] * attn_out[i] * g * (1.0 - g);
+        }
+    } else {
+        let chunk = n.div_ceil(workers);
+        par_for(n.div_ceil(chunk), |wi| {
+            let s0 = wi * chunk;
+            let s1 = (s0 + chunk).min(n);
+            let daos = unsafe { std::slice::from_raw_parts_mut((dao_ptr as *mut f64).add(s0), s1 - s0) };
+            let dgps = unsafe { std::slice::from_raw_parts_mut((dgp_ptr as *mut f64).add(s0), s1 - s0) };
+            for i in 0..(s1 - s0) {
+                let gi = gate[s0 + i];
+                daos[i] = d_gated[s0 + i] * gi;
+                dgps[i] = d_gated[s0 + i] * attn_out[s0 + i] * gi * (1.0 - gi);
+            }
+        });
+    }
+    unsafe {
+        d_attn_out.set_len(n);
+        d_gate_pre.set_len(n);
+    }
+    (d_attn_out, d_gate_pre)
+}
+
+fn par_swiglu_fwd(fg: &[f64], fu: &[f64]) -> Vec<f64> {
+    let n = fg.len();
+    let mut fm = Vec::<f64>::with_capacity(n);
+    let fm_ptr = fm.spare_capacity_mut().as_mut_ptr() as usize;
+    let workers = parallel_workers(n, n, 65_536);
+    if workers <= 1 {
+        let dst = unsafe { std::slice::from_raw_parts_mut(fm_ptr as *mut f64, n) };
+        for i in 0..n {
+            dst[i] = fg[i] * sigmoid(fg[i]) * fu[i];
+        }
+    } else {
+        let chunk = n.div_ceil(workers);
+        par_for(n.div_ceil(chunk), |wi| {
+            let s0 = wi * chunk;
+            let s1 = (s0 + chunk).min(n);
+            let dst = unsafe { std::slice::from_raw_parts_mut((fm_ptr as *mut f64).add(s0), s1 - s0) };
+            for i in 0..(s1 - s0) {
+                let g = fg[s0 + i];
+                dst[i] = g * sigmoid(g) * fu[s0 + i];
+            }
+        });
+    }
+    unsafe { fm.set_len(n) };
+    fm
+}
+
+fn par_swiglu_bwd(fg: &[f64], fu: &[f64], d_fm: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let n = fg.len();
+    let mut d_fg = Vec::<f64>::with_capacity(n);
+    let mut d_fu = Vec::<f64>::with_capacity(n);
+    let dfg_ptr = d_fg.spare_capacity_mut().as_mut_ptr() as usize;
+    let dfu_ptr = d_fu.spare_capacity_mut().as_mut_ptr() as usize;
+    let workers = parallel_workers(n, n, 65_536);
+    if workers <= 1 {
+        let dg = unsafe { std::slice::from_raw_parts_mut(dfg_ptr as *mut f64, n) };
+        let du = unsafe { std::slice::from_raw_parts_mut(dfu_ptr as *mut f64, n) };
+        for i in 0..n {
+            let g = fg[i];
+            let s = sigmoid(g);
+            du[i] = d_fm[i] * g * s;
+            dg[i] = d_fm[i] * fu[i] * s * (1.0 + g * (1.0 - s));
+        }
+    } else {
+        let chunk = n.div_ceil(workers);
+        par_for(n.div_ceil(chunk), |wi| {
+            let s0 = wi * chunk;
+            let s1 = (s0 + chunk).min(n);
+            let dg = unsafe { std::slice::from_raw_parts_mut((dfg_ptr as *mut f64).add(s0), s1 - s0) };
+            let du = unsafe { std::slice::from_raw_parts_mut((dfu_ptr as *mut f64).add(s0), s1 - s0) };
+            for i in 0..(s1 - s0) {
+                let g = fg[s0 + i];
+                let s = sigmoid(g);
+                let dm = d_fm[s0 + i];
+                du[i] = dm * g * s;
+                dg[i] = dm * fu[s0 + i] * s * (1.0 + g * (1.0 - s));
+            }
+        });
+    }
+    unsafe {
+        d_fg.set_len(n);
+        d_fu.set_len(n);
+    }
+    (d_fg, d_fu)
+}
+
+fn par_add_vec(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let n = a.len();
+    let mut out = Vec::<f64>::with_capacity(n);
+    let o_ptr = out.spare_capacity_mut().as_mut_ptr() as usize;
+    let workers = parallel_workers(n, n, 65_536);
+    if workers <= 1 {
+        let dst = unsafe { std::slice::from_raw_parts_mut(o_ptr as *mut f64, n) };
+        for i in 0..n {
+            dst[i] = a[i] + b[i];
+        }
+    } else {
+        let chunk = n.div_ceil(workers);
+        par_for(n.div_ceil(chunk), |wi| {
+            let s0 = wi * chunk;
+            let s1 = (s0 + chunk).min(n);
+            let dst = unsafe { std::slice::from_raw_parts_mut((o_ptr as *mut f64).add(s0), s1 - s0) };
+            for i in 0..(s1 - s0) {
+                dst[i] = a[s0 + i] + b[s0 + i];
+            }
+        });
+    }
+    unsafe { out.set_len(n) };
+    out
 }
 
 impl DraftForwardCache {
@@ -793,7 +1049,7 @@ pub fn forward_solospec_draft_batch(
     keep_lora: Option<&GlimmerLora>,
     backend: GlimmerBackend<'_>,
 ) -> Result<DraftForwardCache> {
-    forward_solospec_draft_batch_inner(draft, items, mask_mode, lora, keep_lora, backend, true)
+    forward_solospec_draft_batch_inner(draft, items, mask_mode, lora, keep_lora, backend, true, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -805,6 +1061,7 @@ fn forward_solospec_draft_batch_inner(
     keep_lora: Option<&GlimmerLora>,
     backend: GlimmerBackend<'_>,
     keep_bwd_cache: bool,
+    resident_head: bool,
 ) -> Result<DraftForwardCache> {
     let cfg = &draft.cfg;
     let h = cfg.hidden_size;
@@ -835,7 +1092,6 @@ fn forward_solospec_draft_batch_inner(
     let n_heads = cfg.num_attention_heads;
     let n_kv = cfg.num_key_value_heads;
     let hd = cfg.head_dim;
-    let inter = cfg.intermediate_size;
     let g_size = cfg.kv_group_size();
     let attn_scale = 1.0 / (hd as f64).sqrt();
     let n_items = items.len();
@@ -1010,10 +1266,7 @@ fn forward_solospec_draft_batch_inner(
             });
         }
 
-        let gate: Vec<f64> = gate_pre.iter().map(|&z| sigmoid(z)).collect();
-        let gated: Vec<f64> = (0..total_t * qd)
-            .map(|idx| attn_out[idx] * gate[idx])
-            .collect();
+        let (gate, gated) = par_gate_gated_fwd(&attn_out, &gate_pre);
         let mut ao = layer.o_proj.matmul_t_on(&gated, total_t, backend)?;
         for src in [ll, kl].into_iter().flatten() {
             if let Some(m) = &src.o {
@@ -1021,17 +1274,15 @@ fn forward_solospec_draft_batch_inner(
             }
         }
         let ao_norm = rms_norm_forward(&ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, total_t, h);
-        let ffn_inp: Vec<f64> = (0..total_t * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
+        let ffn_inp = par_add_vec(&inp_sa, &ao_norm);
 
         let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, total_t, h);
         let fg = layer.ff_gate_proj.matmul_t_on(&fn_in, total_t, backend)?;
         let fu = layer.ff_up_proj.matmul_t_on(&fn_in, total_t, backend)?;
-        let fm: Vec<f64> = (0..total_t * inter)
-            .map(|idx| fg[idx] * sigmoid(fg[idx]) * fu[idx])
-            .collect();
+        let fm = par_swiglu_fwd(&fg, &fu);
         let fo = layer.ff_down_proj.matmul_t_on(&fm, total_t, backend)?;
         let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, total_t, h);
-        x = (0..total_t * h).map(|idx| ffn_inp[idx] + fo_norm[idx]).collect();
+        x = par_add_vec(&ffn_inp, &fo_norm);
 
         if keep_bwd_cache {
             layer_caches.push(DraftLayerCache {
@@ -1056,20 +1307,34 @@ fn forward_solospec_draft_batch_inner(
     }
 
     let out_normed = rms_norm_forward(&x, Some(&draft.output_norm), cfg.rms_norm_eps, total_t, h);
-    let raw_logits = draft.lm_head.matmul_t_on(&out_normed, total_t, backend)?;
     let om = cfg.output_multiplier;
     let cap = cfg.final_logit_softcapping;
-    let capped_logits: Vec<f64> = raw_logits
-        .iter()
-        .map(|&l| {
-            let z = l * om;
-            if cap > 0.0 {
-                cap * (z / cap).tanh()
-            } else {
-                z
-            }
-        })
-        .collect();
+    let (capped_logits, vk_head) = match (resident_head, backend) {
+        (true, GlimmerBackend::Vulkan(vk)) => {
+            let head = vk.head_forward_softcap_argmax(
+                &out_normed,
+                &draft.lm_head.data,
+                total_t,
+                cfg.vocab_size,
+                h,
+                om,
+                cap,
+            )?;
+            (Vec::new(), Some(head))
+        }
+        _ => {
+            let raw_logits = draft.lm_head.matmul_t_on(&out_normed, total_t, backend)?;
+            let capped = par_map_vec(&raw_logits, 65_536, |l| {
+                let z = l * om;
+                if cap > 0.0 {
+                    cap * (z / cap).tanh()
+                } else {
+                    z
+                }
+            });
+            (capped, None)
+        }
+    };
 
     Ok(DraftForwardCache {
         prefix_lens,
@@ -1080,6 +1345,7 @@ fn forward_solospec_draft_batch_inner(
         mask_mode,
         pre_out_norm: x,
         capped_logits,
+        vk_head,
         layers: layer_caches,
     })
 }
@@ -1128,28 +1394,42 @@ pub fn backward_solospec_draft_batch(
             active_positions.len()
         );
     }
-    let total_t = cache.total_t;
     let v = cfg.vocab_size;
     let h = cfg.hidden_size;
-    let mut grads = GlimmerLoraGrads::zeros_like(lora);
     let sum_n_act: usize = active_positions.iter().map(|a| a.len()).sum();
     if sum_n_act == 0 {
-        return Ok(grads);
+        return Ok(GlimmerLoraGrads::zeros_like(lora));
     }
 
     let om = cfg.output_multiplier;
     let cap = cfg.final_logit_softcapping;
-    let mut d_act_logits = vec![0.0f64; sum_n_act * v];
     let mut act_dst_rows = Vec::with_capacity(sum_n_act);
-    let mut ai = 0usize;
-    for gi in 0..n_items {
+    for (gi, &pos_list) in active_positions.iter().enumerate() {
         let base_t = cache.offsets[gi];
-        let src_item = d_capped_logits[gi];
-        for &pos in active_positions[gi] {
-            let abs_row = base_t + pos;
-            let src = &src_item[pos * v..(pos + 1) * v];
-            let cap_row = &cache.capped_logits[abs_row * v..(abs_row + 1) * v];
-            let dst = &mut d_act_logits[ai * v..(ai + 1) * v];
+        for &pos in pos_list {
+            act_dst_rows.push(base_t + pos);
+        }
+    }
+    let mut d_act_logits = vec![0.0f64; sum_n_act * v];
+    {
+        let mut pairs = Vec::with_capacity(sum_n_act);
+        let mut rem = d_act_logits.as_mut_slice();
+        for (gi, &pos_list) in active_positions.iter().enumerate() {
+            let base_t = cache.offsets[gi];
+            let src_item = d_capped_logits[gi];
+            for &pos in pos_list {
+                let abs_row = base_t + pos;
+                let (dst, tail) = rem.split_at_mut(v);
+                rem = tail;
+                pairs.push((
+                    &src_item[pos * v..(pos + 1) * v],
+                    &cache.capped_logits[abs_row * v..(abs_row + 1) * v],
+                    dst,
+                ));
+            }
+        }
+        let workers = parallel_workers(sum_n_act.saturating_mul(v), pairs.len(), 65_536);
+        let run_row = |(src, cap_row, dst): (&[f64], &[f64], &mut [f64])| {
             for j in 0..v {
                 let mut g = src[j];
                 if g == 0.0 {
@@ -1161,12 +1441,57 @@ pub fn backward_solospec_draft_batch(
                 }
                 dst[j] = g * om;
             }
-            act_dst_rows.push(abs_row);
-            ai += 1;
+        };
+        if workers <= 1 {
+            for p in pairs {
+                run_row(p);
+            }
+        } else {
+            let per = pairs.len().div_ceil(workers);
+            std::thread::scope(|sc| {
+                for ch in pairs.chunks_mut(per) {
+                    sc.spawn(move || {
+                        for (src, cap_row, dst) in ch.iter_mut() {
+                            for j in 0..v {
+                                let mut g = src[j];
+                                if g == 0.0 {
+                                    continue;
+                                }
+                                if cap > 0.0 {
+                                    let s = cap_row[j] / cap;
+                                    g *= 1.0 - s * s;
+                                }
+                                dst[j] = g * om;
+                            }
+                        }
+                    });
+                }
+            });
         }
     }
     let mut d_act_h = vec![0.0f64; sum_n_act * h];
     draft.lm_head.matmul_add_dx_on(&d_act_logits, sum_n_act, &mut d_act_h, backend)?;
+    backward_solospec_draft_from_dh(draft, cache, &act_dst_rows, &d_act_h, lora, keep_lora, backend)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backward_solospec_draft_from_dh(
+    draft: &GlimmerDraftBody,
+    cache: &DraftForwardCache,
+    act_dst_rows: &[usize],
+    d_act_h: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<GlimmerLoraGrads> {
+    let cfg = &draft.cfg;
+    let total_t = cache.total_t;
+    let n_items = cache.block_lens.len();
+    let h = cfg.hidden_size;
+    let mut grads = GlimmerLoraGrads::zeros_like(lora);
+    if act_dst_rows.is_empty() {
+        return Ok(grads);
+    }
     let mut d_h = vec![0.0f64; total_t * h];
     for (ai_idx, &abs_row) in act_dst_rows.iter().enumerate() {
         d_h[abs_row * h..(abs_row + 1) * h].copy_from_slice(&d_act_h[ai_idx * h..(ai_idx + 1) * h]);
@@ -1220,15 +1545,7 @@ pub fn backward_solospec_draft_batch(
         let mut d_fm = vec![0.0f64; total_t * inter];
         layer.ff_down_proj.matmul_add_dx_on(&d_fo, total_t, &mut d_fm, backend)?;
 
-        let mut d_fg = vec![0.0f64; total_t * inter];
-        let mut d_fu = vec![0.0f64; total_t * inter];
-        for i in 0..total_t * inter {
-            let s = sigmoid(lc.fg[i]);
-            let silu_g = lc.fg[i] * s;
-            let d_silu = s * (1.0 + lc.fg[i] * (1.0 - s));
-            d_fu[i] = d_fm[i] * silu_g;
-            d_fg[i] = d_fm[i] * lc.fu[i] * d_silu;
-        }
+        let (d_fg, d_fu) = par_swiglu_bwd(&lc.fg, &lc.fu, &d_fm);
 
         let mut d_fn_in = vec![0.0f64; total_t * h];
         layer.ff_gate_proj.matmul_add_dx_on(&d_fg, total_t, &mut d_fn_in, backend)?;
@@ -1248,13 +1565,7 @@ pub fn backward_solospec_draft_batch(
             backward_dx_only(a, &lc.gated, &d_ao, &mut d_gated);
         }
 
-        let mut d_attn_out = vec![0.0f64; total_t * qd];
-        let mut d_gate_pre = vec![0.0f64; total_t * qd];
-        for i in 0..total_t * qd {
-            let g = lc.gate[i];
-            d_attn_out[i] = d_gated[i] * g;
-            d_gate_pre[i] = d_gated[i] * lc.attn_out[i] * g * (1.0 - g);
-        }
+        let (d_attn_out, d_gate_pre) = par_gate_bwd(&lc.gate, &lc.attn_out, &d_gated);
 
         let window = cfg.is_sliding(phys_l).then_some(cfg.sliding_window);
         let theta = cfg.rope_theta(phys_l);
@@ -1628,7 +1939,6 @@ pub fn build_solospec_teacher_cache(
     let n_heads = cfg.num_attention_heads;
     let n_kv = cfg.num_key_value_heads;
     let hd = cfg.head_dim;
-    let inter = cfg.intermediate_size;
     let g_size = cfg.kv_group_size();
     let attn_scale = 1.0 / (hd as f64).sqrt();
 
@@ -1803,21 +2113,17 @@ pub fn build_solospec_teacher_cache(
                 }
             }
 
-            let gated: Vec<f64> = (0..total_t * qd)
-                .map(|idx| attn_out[idx] * sigmoid(gate_pre[idx]))
-                .collect();
+            let (_, gated) = par_gate_gated_fwd(&attn_out, &gate_pre);
             let mut ao = layer.o_proj.matmul_t_on(&gated, total_t, backend)?;
             if let Some(m) = kl.and_then(|s| s.o.as_ref()) {
                 m.add_forward(&gated, total_t, &mut ao);
             }
             let ao_norm = rms_norm_forward(&ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, total_t, h);
-            let ffn_inp: Vec<f64> = (0..total_t * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
+            let ffn_inp = par_add_vec(&inp_sa, &ao_norm);
             let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, total_t, h);
             let fg = layer.ff_gate_proj.matmul_t_on(&fn_in, total_t, backend)?;
             let fu = layer.ff_up_proj.matmul_t_on(&fn_in, total_t, backend)?;
-            let fm: Vec<f64> = (0..total_t * inter)
-                .map(|idx| fg[idx] * sigmoid(fg[idx]) * fu[idx])
-                .collect();
+            let fm = par_swiglu_fwd(&fg, &fu);
             let fo = layer.ff_down_proj.matmul_t_on(&fm, total_t, backend)?;
             let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, total_t, h);
 
@@ -2873,6 +3179,7 @@ pub fn run_cached_solospec_sit(
                         block_len: b,
                     })
                     .collect();
+                let use_vk_head = matches!(backend, GlimmerBackend::Vulkan(_));
                 let fcache = forward_solospec_draft_batch_inner(
                     draft,
                     &items,
@@ -2881,58 +3188,80 @@ pub fn run_cached_solospec_sit(
                     keep_lora,
                     backend,
                     need_bwd,
+                    use_vk_head,
                 )?;
 
-                let mut d_logits_list: Vec<Vec<f64>> = Vec::with_capacity(if need_bwd { active_g.len() } else { 0 });
                 let mut active_lists: Vec<Vec<usize>> = Vec::with_capacity(if need_bwd { active_g.len() } else { 0 });
+                let mut sparse_per_item: Vec<Vec<Vec<(u32, f64)>>> =
+                    Vec::with_capacity(if need_bwd { active_g.len() } else { 0 });
+                let mut base_rows: Vec<usize> = Vec::with_capacity(if need_bwd { active_g.len() } else { 0 });
+
+                let cpu_draft_tokens: Vec<u32> = if fcache.vk_head.is_none() {
+                    let tot = fcache.total_t;
+                    let logits_all = fcache.capped_logits();
+                    let workers = parallel_workers(tot.saturating_mul(v), tot, 65_536);
+                    if workers <= 1 {
+                        (0..tot).map(|r| argmax_f64(&logits_all[r * v..(r + 1) * v]) as u32).collect()
+                    } else {
+                        let per = tot.div_ceil(workers);
+                        std::thread::scope(|sc| {
+                            let handles: Vec<_> = (0..tot)
+                                .step_by(per)
+                                .map(|r0| {
+                                    let r1 = (r0 + per).min(tot);
+                                    sc.spawn(move || {
+                                        (r0..r1)
+                                            .map(|r| argmax_f64(&logits_all[r * v..(r + 1) * v]) as u32)
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+                        })
+                    }
+                } else {
+                    Vec::new()
+                };
+                let all_draft_tokens: &[u32] = match &fcache.vk_head {
+                    Some(vh) => &vh.draft_tokens,
+                    None => &cpu_draft_tokens,
+                };
 
                 for (bi, &g) in active_g.iter().enumerate() {
                     let pr = &mut prompts[g];
-                    let logits_g = fcache.item_capped_logits(bi);
+                    let row_off = fcache.offsets[bi];
                     let rem = pr.end_pos - pr.pos;
                     let eval_b = rem.min(b);
-                    let draft_tokens: Vec<u32> = (0..eval_b)
-                        .map(|j| argmax_f64(&logits_g[j * v..(j + 1) * v]) as u32)
-                        .collect();
-                    let mut teacher_tokens = Vec::with_capacity(eval_b);
-                    let mut verifier_probs = vec![0.0f64; b * v];
-                    for j in 0..b {
-                        if j < eval_b {
+                    let draft_tokens = &all_draft_tokens[row_off..row_off + eval_b];
+                    let teacher_tokens: Vec<u32> = (0..eval_b)
+                        .map(|j| {
                             let t_idx = (pr.pos - pr.rmeta.p0) + j;
-                            let id_slice = &pr.topk_ids[t_idx * k_top..(t_idx + 1) * k_top];
-                            let pr_slice = &pr.topk_probs[t_idx * k_top..(t_idx + 1) * k_top];
-                            teacher_tokens.push(id_slice[0]);
-                            for (&tid, &prob) in id_slice.iter().zip(pr_slice) {
-                                verifier_probs[j * v + tid as usize] += prob as f64;
-                            }
-                        } else {
-                            verifier_probs[j * v] = 1.0;
-                        }
-                    }
-                    let raw_acc = accepted_prefix_len(&draft_tokens, &teacher_tokens)
+                            pr.topk_ids[t_idx * k_top]
+                        })
+                        .collect();
+                    let raw_acc = accepted_prefix_len(draft_tokens, &teacher_tokens)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let active_cap = match opts.active_mode {
                         SoloSpecActiveMode::Prefix => (raw_acc + 1).min(eval_b),
                         SoloSpecActiveMode::All => eval_b,
                     };
                     let active: Vec<usize> = (0..active_cap).collect();
-                    let loss_out = solospec_loss_and_grad(
-                        logits_g,
-                        &verifier_probs,
-                        b,
-                        v,
-                        &active,
-                        &opts.loss_cfg,
-                    )
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                     if need_bwd {
-                        d_logits_list.push(loss_out.d_logits);
+                        let srows: Vec<Vec<(u32, f64)>> = active
+                            .iter()
+                            .map(|&j| {
+                                let t_idx = (pr.pos - pr.rmeta.p0) + j;
+                                pr.topk_ids[t_idx * k_top..(t_idx + 1) * k_top]
+                                    .iter()
+                                    .zip(pr.topk_probs[t_idx * k_top..(t_idx + 1) * k_top].iter())
+                                    .map(|(&tid, &prob)| (tid, prob as f64))
+                                    .collect()
+                            })
+                            .collect();
+                        base_rows.push(row_off);
                         active_lists.push(active);
+                        sparse_per_item.push(srows);
                     }
-                    sum_loss += loss_out.loss;
-                    sum_tv += loss_out.tv_component;
-                    sum_ce += loss_out.ce_component;
-                    sum_el += loss_out.expected_length;
                     sum_acc += raw_acc as f64;
                     n_blk += 1;
 
@@ -2960,17 +3289,73 @@ pub fn run_cached_solospec_sit(
                 }
 
                 if let Some(ref mut acc) = acc_grads {
-                    let dl_refs: Vec<&[f64]> = d_logits_list.iter().map(Vec::as_slice).collect();
                     let act_refs: Vec<&[usize]> = active_lists.iter().map(Vec::as_slice).collect();
-                    let grads = backward_solospec_draft_batch(
-                        draft,
-                        &fcache,
-                        &dl_refs,
-                        &act_refs,
-                        lora_cur,
-                        keep_lora,
-                        backend,
-                    )?;
+                    let grads = match (&fcache.vk_head, backend) {
+                        (Some(vk_head), GlimmerBackend::Vulkan(vk)) => {
+                            let sp_inner: Vec<Vec<&[(u32, f64)]>> = sparse_per_item
+                                .iter()
+                                .map(|rows| rows.iter().map(Vec::as_slice).collect())
+                                .collect();
+                            let sp_refs: Vec<&[&[(u32, f64)]]> =
+                                sp_inner.iter().map(Vec::as_slice).collect();
+                            let (summaries, act_abs_rows, d_act_h) = vk.head_solospec_loss_and_dx(
+                                vk_head,
+                                &draft.lm_head.data,
+                                draft.cfg.hidden_size,
+                                &base_rows,
+                                &act_refs,
+                                &sp_refs,
+                                &opts.loss_cfg,
+                            )?;
+                            for s in summaries {
+                                sum_loss += s.loss;
+                                sum_tv += s.tv_component;
+                                sum_ce += s.ce_component;
+                                sum_el += s.expected_length;
+                            }
+                            backward_solospec_draft_from_dh(
+                                draft,
+                                &fcache,
+                                &act_abs_rows,
+                                &d_act_h,
+                                lora_cur,
+                                keep_lora,
+                                backend,
+                            )?
+                        }
+                        _ => {
+                            let mut d_logits_list = Vec::with_capacity(active_g.len());
+                            for bi in 0..active_g.len() {
+                                let sp_refs: Vec<&[(u32, f64)]> =
+                                    sparse_per_item[bi].iter().map(Vec::as_slice).collect();
+                                let loss_out = solospec_loss_and_grad_sparse(
+                                    fcache.item_capped_logits(bi),
+                                    &sp_refs,
+                                    b,
+                                    v,
+                                    &active_lists[bi],
+                                    &opts.loss_cfg,
+                                )
+                                .map_err(|e| anyhow::anyhow!("{e}"))?;
+                                sum_loss += loss_out.loss;
+                                sum_tv += loss_out.tv_component;
+                                sum_ce += loss_out.ce_component;
+                                sum_el += loss_out.expected_length;
+                                d_logits_list.push(loss_out.d_logits);
+                            }
+                            let dl_refs: Vec<&[f64]> =
+                                d_logits_list.iter().map(Vec::as_slice).collect();
+                            backward_solospec_draft_batch(
+                                draft,
+                                &fcache,
+                                &dl_refs,
+                                &act_refs,
+                                lora_cur,
+                                keep_lora,
+                                backend,
+                            )?
+                        }
+                    };
                     acc.add_scaled(&grads, row_weight);
                 }
             }
@@ -4248,5 +4633,176 @@ mod tests {
         vk.clear_weight_cache();
         let mgv = max_grad_diff(&ref_grads, &bgv);
         assert!(mgv < 1e-4, "vk batch grad diff: {mgv:.3e}");
+    }
+
+    #[test]
+    #[ignore = "real-shape CPU hotspot benchmark for SoloSpec 52L T=64"]
+    fn cpu_solospec_hotspot_bench() {
+        use std::time::Instant;
+        let t = 64usize;
+        let b = 8usize;
+        let g = 8usize;
+        let h = 6656usize;
+        let qd = 4096usize;
+        let inter = 19_968usize;
+        let v = 262_144usize;
+        let r = 64usize;
+        let n_layers = 52usize;
+        let ticks = 4usize;
+
+        let x_h: Vec<f64> = (0..t * h).map(|i| ((i % 97) as f64 - 48.0) * 0.01).collect();
+        let x_qd: Vec<f64> = (0..t * qd).map(|i| ((i % 89) as f64 - 44.0) * 0.01).collect();
+        let dy_qd: Vec<f64> = (0..t * qd).map(|i| ((i % 73) as f64 - 36.0) * 0.001).collect();
+        let dy_h: Vec<f64> = (0..t * h).map(|i| ((i % 67) as f64 - 33.0) * 0.001).collect();
+        let fg: Vec<f64> = (0..t * inter).map(|i| ((i % 101) as f64 - 50.0) * 0.03).collect();
+        let fu: Vec<f64> = (0..t * inter).map(|i| ((i % 83) as f64 - 41.0) * 0.02).collect();
+        let d_fm: Vec<f64> = (0..t * inter).map(|i| ((i % 59) as f64 - 29.0) * 0.001).collect();
+        let norm_w = vec![1.0f32; h];
+        let raw_logits: Vec<f64> = (0..t * v).map(|i| ((i % 127) as f64 - 63.0) * 0.1).collect();
+        let mut rng = ChaCha8Rng::seed_from_u64(123);
+        let lora_q = GlimmerLoraMat::new(h, qd, r, 64.0, &mut rng);
+        let mut lora_q_g = lora_q.zero_grad();
+        let mut y_qd = vec![0.0f64; t * qd];
+        let mut dx_h = vec![0.0f64; t * h];
+
+        // Warm up persistent pool once outside timings (matches steady-state training).
+        par_for(15, |_| {});
+
+        // 1. rms_norm fwd + bwd (per layer: 4x hidden norms)
+        let t0 = Instant::now();
+        let yn = rms_norm_forward(&x_h, Some(&norm_w), 1e-5, t, h);
+        let t_rn_fwd = t0.elapsed().as_secs_f64() * 1000.0;
+        let t0 = Instant::now();
+        rms_norm_backward(&x_h, Some(&norm_w), 1e-5, t, h, &dy_h, &mut dx_h);
+        let t_rn_bwd = t0.elapsed().as_secs_f64() * 1000.0;
+        let _ = yn;
+
+        // 2. SwiGLU fwd + bwd (production parallel helpers)
+        let t0 = Instant::now();
+        let fm = par_swiglu_fwd(&fg, &fu);
+        let t_swi_fwd = t0.elapsed().as_secs_f64() * 1000.0;
+        let t0 = Instant::now();
+        let (d_fg, d_fu) = par_swiglu_bwd(&fg, &fu, &d_fm);
+        let t_swi_bwd = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut sink = yn[0] + fm[0] + d_fg[0] + d_fu[0] + dx_h[0];
+
+        // 3. LoRA fwd + bwd (q-sized [6656 -> 4096], scale proxy for 5 sites)
+        let t0 = Instant::now();
+        lora_q.add_forward(&x_h, t, &mut y_qd);
+        let t_lora_fwd = t0.elapsed().as_secs_f64() * 1000.0;
+        let t0 = Instant::now();
+        lora_q.backward(&x_h, &dy_qd, t, &mut dx_h, &mut lora_q_g);
+        let t_lora_bwd = t0.elapsed().as_secs_f64() * 1000.0;
+        sink += y_qd[0] + dx_h[0] + lora_q_g.a[0] + lora_q_g.b[0];
+        let _ = x_qd;
+
+        // 4. final_logit_softcapping (tanh) + d_act_logits
+        let om = 0.196_116_135_138_184_04f64;
+        let cap = 20.0f64;
+        let t0 = Instant::now();
+        let capped = par_map_vec(&raw_logits, 65_536, |l| cap * ((l * om) / cap).tanh());
+        let t_softcap = t0.elapsed().as_secs_f64() * 1000.0;
+        let t0 = Instant::now();
+        let mut d_act = vec![0.0f64; t * v];
+        let workers = parallel_workers(t * v, t, 65_536);
+        let per = t.div_ceil(workers);
+        std::thread::scope(|sc| {
+            for (c_ch, d_ch) in capped.chunks(per * v).zip(d_act.chunks_mut(per * v)) {
+                sc.spawn(move || {
+                    for (dst, &cv) in d_ch.iter_mut().zip(c_ch) {
+                        let s = cv / cap;
+                        *dst = 1e-4 * (1.0 - s * s) * om;
+                    }
+                });
+            }
+        });
+        let t_dact = t0.elapsed().as_secs_f64() * 1000.0;
+        sink += std::hint::black_box(d_act[0] + d_act[t * v - 1]);
+
+        // 5. Sparse solospec_loss_and_grad_sparse across 8 prompts (CPU/Metal path)
+        let active: Vec<usize> = (0..b).collect();
+        let loss_cfg = SoloSpecLossConfig::tv_ce();
+        let sparse_row: Vec<(u32, f64)> = (0..64usize).map(|kk| ((kk * 3001) as u32, 1.0 / 64.0)).collect();
+        let sparse_refs: Vec<&[(u32, f64)]> = (0..b).map(|_| sparse_row.as_slice()).collect();
+        let t0 = Instant::now();
+        for gi in 0..g {
+            let lg = &capped[gi * b * v..(gi + 1) * b * v];
+            let out = solospec_loss_and_grad_sparse(lg, &sparse_refs, b, v, &active, &loss_cfg).unwrap();
+            sink += out.loss;
+        }
+        let t_loss_sparse = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // 6. Parallel argmax_f64 over 64 rows
+        let t0 = Instant::now();
+        let per_am = t.div_ceil(parallel_workers(t * v, t, 65_536));
+        let am_sink: usize = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..t)
+                .step_by(per_am)
+                .map(|r0| {
+                    let r1 = (r0 + per_am).min(t);
+                    let capped_ref = &capped;
+                    sc.spawn(move || (r0..r1).map(|ri| argmax_f64(&capped_ref[ri * v..(ri + 1) * v])).sum::<usize>())
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        let t_argmax = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let step_ms = |ms: f64, mult: f64| ms * mult * ticks as f64;
+        let lora_site_mult = (46080.0 / 10752.0) * n_layers as f64;
+        println!(
+            "HOTSPOT(PAR) T=64 H=6656 qd=4096 inter=19968 V=262144 r=64 (sink={sink:.3} am={am_sink})"
+        );
+        println!(
+            "  rms_norm_fwd  1 call={t_rn_fwd:7.2} ms | step(4*52L*4t)={:7.2} s",
+            step_ms(t_rn_fwd, 4.0 * n_layers as f64) / 1000.0
+        );
+        println!(
+            "  rms_norm_bwd  1 call={t_rn_bwd:7.2} ms | step(4*52L*4t)={:7.2} s",
+            step_ms(t_rn_bwd, 4.0 * n_layers as f64) / 1000.0
+        );
+        println!(
+            "  swiglu_fwd    1 call={t_swi_fwd:7.2} ms | step(52L*4t)  ={:7.2} s",
+            step_ms(t_swi_fwd, n_layers as f64) / 1000.0
+        );
+        println!(
+            "  swiglu_bwd    1 call={t_swi_bwd:7.2} ms | step(52L*4t)  ={:7.2} s",
+            step_ms(t_swi_bwd, n_layers as f64) / 1000.0
+        );
+        println!(
+            "  lora_fwd(q)   1 call={t_lora_fwd:7.2} ms | step(5s*52L*4t)={:7.2} s",
+            step_ms(t_lora_fwd, lora_site_mult) / 1000.0
+        );
+        println!(
+            "  lora_bwd(q)   1 call={t_lora_bwd:7.2} ms | step(5s*52L*4t)={:7.2} s",
+            step_ms(t_lora_bwd, lora_site_mult) / 1000.0
+        );
+        println!(
+            "  softcap_fwd   1 tick={t_softcap:7.2} ms | step(4t)      ={:7.2} s",
+            step_ms(t_softcap, 1.0) / 1000.0
+        );
+        println!(
+            "  d_act_logits  1 tick={t_dact:7.2} ms | step(4t)      ={:7.2} s",
+            step_ms(t_dact, 1.0) / 1000.0
+        );
+        println!(
+            "  argmax_64     1 tick={t_argmax:7.2} ms | step(4t)      ={:7.2} s",
+            step_ms(t_argmax, 1.0) / 1000.0
+        );
+        println!(
+            "  loss_sparse8  1 tick={t_loss_sparse:7.2} ms | step(4t)      ={:7.2} s",
+            step_ms(t_loss_sparse, 1.0) / 1000.0
+        );
+        let body_total = step_ms(t_rn_fwd + t_rn_bwd, 4.0 * n_layers as f64)
+            + step_ms(t_swi_fwd + t_swi_bwd, n_layers as f64)
+            + step_ms(t_lora_fwd + t_lora_bwd, lora_site_mult);
+        let head_total = step_ms(t_softcap + t_dact + t_argmax + t_loss_sparse, 1.0);
+        println!(
+            "  PROJECTED CPU TOTAL: body={:.2} s + cpu_head={:.2} s = {:.2} s/step (with GPU head: ~{:.2} s/step)",
+            body_total / 1000.0,
+            head_total / 1000.0,
+            (body_total + head_total) / 1000.0,
+            body_total / 1000.0
+        );
     }
 }

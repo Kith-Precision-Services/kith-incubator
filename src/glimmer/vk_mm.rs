@@ -25,6 +25,9 @@ use ash::vk;
 
 use crate::glimmer::body::{Bf16Backing, Bf16Mat, Bf16Storage, GlimmerLayer};
 use crate::glimmer::solospec::GlimmerDraftBody;
+use crate::loss::solospec::{
+    compute_solospec_tv_weights, normalize_sparse_verifier_row, SoloSpecCeMode, SoloSpecLossConfig,
+};
 use crate::vk::device::Gpu;
 use crate::vk::spv;
 
@@ -47,6 +50,85 @@ struct MatmulParams {
 struct ReduceParams {
     n_elems: u32,
     split_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HeadSoftcapParams {
+    t: u32,
+    vocab: u32,
+    output_multiplier: f32,
+    cap: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HeadStatsParams {
+    sum_n_act: u32,
+    vocab: u32,
+    ce_mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HeadGradParams {
+    sum_n_act: u32,
+    vocab: u32,
+    ce_mode: u32,
+    output_multiplier: f32,
+    cap: f32,
+}
+
+/// Handle to softcapped `[total_t, vocab]` logits kept resident on GPU in `GlimmerVulkan`.
+#[derive(Clone, Debug)]
+pub struct GlimmerVkHeadLogits {
+    pub total_t: usize,
+    pub vocab: usize,
+    pub gen: u64,
+    pub output_multiplier: f64,
+    pub cap: f64,
+    pub draft_tokens: Vec<u32>,
+}
+
+/// Per-item scalar loss summary returned by `GlimmerVulkan::head_solospec_loss_and_dx`.
+#[derive(Clone, Copy, Debug)]
+pub struct VkHeadLossSummary {
+    pub loss: f64,
+    pub tv_component: f64,
+    pub ce_component: f64,
+    pub expected_length: f64,
+}
+
+#[derive(Default)]
+struct HeadScratch {
+    logits: Option<OwnedVkBuf>,
+    dlogits: Option<OwnedVkBuf>,
+    argmax: Option<OwnedVkBuf>,
+    meta: Option<OwnedVkBuf>,
+    sp_ids: Option<OwnedVkBuf>,
+    sp_probs: Option<OwnedVkBuf>,
+    stats: Option<OwnedVkBuf>,
+    weights: Option<OwnedVkBuf>,
+    gen: u64,
+}
+
+impl HeadScratch {
+    fn destroy(mut self, device: &ash::Device) {
+        for slot in [
+            &mut self.logits,
+            &mut self.dlogits,
+            &mut self.argmax,
+            &mut self.meta,
+            &mut self.sp_ids,
+            &mut self.sp_probs,
+            &mut self.stats,
+            &mut self.weights,
+        ] {
+            if let Some(b) = slot.take() {
+                b.destroy(device);
+            }
+        }
+    }
 }
 
 struct OwnedVkBuf {
@@ -139,6 +221,7 @@ struct VkState {
     scratch_in: Option<OwnedVkBuf>,
     scratch_out: Option<OwnedVkBuf>,
     scratch_partials: Option<OwnedVkBuf>,
+    head: HeadScratch,
     last_bound: Option<(vk::Buffer, vk::Buffer, vk::Buffer)>,
     last_bound_reduce: Option<(vk::Buffer, vk::Buffer)>,
 }
@@ -154,11 +237,20 @@ pub struct GlimmerVulkan {
     pipe_layout: vk::PipelineLayout,
     set_layout_reduce: vk::DescriptorSetLayout,
     pipe_layout_reduce: vk::PipelineLayout,
+    set_layout_head_softcap: vk::DescriptorSetLayout,
+    pipe_layout_head_softcap: vk::PipelineLayout,
+    set_layout_head_stats: vk::DescriptorSetLayout,
+    pipe_layout_head_stats: vk::PipelineLayout,
+    set_layout_head_grad: vk::DescriptorSetLayout,
+    pipe_layout_head_grad: vk::PipelineLayout,
     mod_mm_t_skinny: vk::ShaderModule,
     mod_mm_dx_skinny: vk::ShaderModule,
     mod_mm_dx_reduce: vk::ShaderModule,
     mod_mm_t_tile: vk::ShaderModule,
     mod_mm_dx_tile: vk::ShaderModule,
+    mod_head_softcap: vk::ShaderModule,
+    mod_head_stats: vk::ShaderModule,
+    mod_head_grad: vk::ShaderModule,
     pipe_mm_t_skinny_t8: vk::Pipeline,
     pipe_mm_t_skinny_t16: vk::Pipeline,
     pipe_mm_dx_skinny_t8: vk::Pipeline,
@@ -168,9 +260,15 @@ pub struct GlimmerVulkan {
     pipe_mm_t_tile: vk::Pipeline,
     pipe_mm_dx_tile_m32: vk::Pipeline,
     pipe_mm_dx_tile: vk::Pipeline,
+    pipe_head_softcap: vk::Pipeline,
+    pipe_head_stats: vk::Pipeline,
+    pipe_head_grad: vk::Pipeline,
     desc_pool: vk::DescriptorPool,
     desc_set: vk::DescriptorSet,
     desc_set_reduce: vk::DescriptorSet,
+    desc_set_head_softcap: vk::DescriptorSet,
+    desc_set_head_stats: vk::DescriptorSet,
+    desc_set_head_grad: vk::DescriptorSet,
     cmd_pool: vk::CommandPool,
     cmd_buf: vk::CommandBuffer,
     fence: vk::Fence,
@@ -359,6 +457,157 @@ fn split_1d_grid(total_wg: u32, max_x: u32, max_y: u32) -> Result<(u32, u32)> {
     Ok((gx, gy))
 }
 
+fn create_storage_set_and_pipe_layout(
+    d: &ash::Device,
+    n_bindings: usize,
+    push_bytes: usize,
+    label: &str,
+) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout)> {
+    let binds: Vec<vk::DescriptorSetLayoutBinding<'_>> = (0..n_bindings as u32)
+        .map(|b| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(b)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        })
+        .collect();
+    let set_layout = unsafe {
+        d.create_descriptor_set_layout(
+            &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds),
+            None,
+        )
+    }
+    .map_err(|e| anyhow::anyhow!("create_descriptor_set_layout({label}): {e:?}"))?;
+    let set_layouts = [set_layout];
+    let push_ranges = [vk::PushConstantRange {
+        stage_flags: vk::ShaderStageFlags::COMPUTE,
+        offset: 0,
+        size: push_bytes as u32,
+    }];
+    let pipe_layout = unsafe {
+        d.create_pipeline_layout(
+            &vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&set_layouts)
+                .push_constant_ranges(&push_ranges),
+            None,
+        )
+    }
+    .map_err(|e| {
+        unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
+        anyhow::anyhow!("create_pipeline_layout({label}): {e:?}")
+    })?;
+    Ok((set_layout, pipe_layout))
+}
+
+fn update_storage_desc_set(d: &ash::Device, set: vk::DescriptorSet, bufs: &[vk::Buffer]) {
+    let infos: Vec<[vk::DescriptorBufferInfo; 1]> = bufs
+        .iter()
+        .map(|&b| [vk::DescriptorBufferInfo::default().buffer(b).offset(0).range(vk::WHOLE_SIZE)])
+        .collect();
+    let writes: Vec<vk::WriteDescriptorSet<'_>> = infos
+        .iter()
+        .enumerate()
+        .map(|(i, info)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(info)
+        })
+        .collect();
+    unsafe { d.update_descriptor_sets(&writes, &[]) };
+}
+
+fn alloc_mapped_buf_on(
+    gpu: &Gpu,
+    bytes: usize,
+    prefer_order: &[vk::MemoryPropertyFlags],
+) -> Result<OwnedVkBuf> {
+    let alloc_bytes = bytes.max(64).next_multiple_of(16);
+    let max_range = gpu.limits().max_storage_buffer_range as u64;
+    if alloc_bytes as u64 > max_range {
+        bail!("buffer size {alloc_bytes} exceeds maxStorageBufferRange ({max_range})");
+    }
+    if gpu.max_memory_allocation > 0 && alloc_bytes as u64 > gpu.max_memory_allocation {
+        bail!(
+            "buffer size {alloc_bytes} exceeds maxMemoryAllocationSize ({})",
+            gpu.max_memory_allocation
+        );
+    }
+    let d = &gpu.device;
+    let buf = unsafe {
+        d.create_buffer(
+            &vk::BufferCreateInfo::default()
+                .size(alloc_bytes as u64)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE),
+            None,
+        )
+    }
+    .map_err(|e| anyhow::anyhow!("create_buffer({alloc_bytes}): {e:?}"))?;
+    let req = unsafe { d.get_buffer_memory_requirements(buf) };
+    let Some(ti) = pick_mem_type(gpu, req.memory_type_bits, prefer_order) else {
+        unsafe { d.destroy_buffer(buf, None) };
+        bail!("no suitable host-visible Vulkan memory type for {alloc_bytes} bytes");
+    };
+    let mem = match unsafe {
+        d.allocate_memory(
+            &vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(ti),
+            None,
+        )
+    } {
+        Ok(m) => m,
+        Err(e) => {
+            unsafe { d.destroy_buffer(buf, None) };
+            bail!("allocate_memory({}): {e:?}", req.size);
+        }
+    };
+    if let Err(e) = unsafe { d.bind_buffer_memory(buf, mem, 0) } {
+        unsafe {
+            d.destroy_buffer(buf, None);
+            d.free_memory(mem, None);
+        }
+        bail!("bind_buffer_memory: {e:?}");
+    }
+    let ptr = match unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+        Ok(p) => p as *mut u8,
+        Err(e) => {
+            unsafe {
+                d.destroy_buffer(buf, None);
+                d.free_memory(mem, None);
+            }
+            bail!("map_memory: {e:?}");
+        }
+    };
+    Ok(OwnedVkBuf {
+        buf,
+        mem,
+        ptr,
+        bytes: alloc_bytes,
+        elem_offset: 0,
+        is_host_import: false,
+        last_used: 0,
+    })
+}
+
+fn ensure_head_buf<'a>(
+    gpu: &Gpu,
+    slot: &'a mut Option<OwnedVkBuf>,
+    bytes: usize,
+    prefer_order: &[vk::MemoryPropertyFlags],
+) -> Result<&'a OwnedVkBuf> {
+    if slot.as_ref().is_none_or(|b| b.bytes < bytes) {
+        if let Some(old) = slot.take() {
+            old.destroy(&gpu.device);
+        }
+        *slot = Some(alloc_mapped_buf_on(gpu, bytes, prefer_order)?);
+    }
+    Ok(slot.as_ref().unwrap())
+}
+
 fn pick_mem_type(
     gpu: &Gpu,
     type_bits: u32,
@@ -405,74 +654,63 @@ impl GlimmerVulkan {
         let cache_cap = default_cache_cap_bytes(&gpu);
 
         let d = &gpu.device;
-        let binds: [vk::DescriptorSetLayoutBinding<'_>; 3] = [0u32, 1, 2].map(|b| {
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(b)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::COMPUTE)
-        });
-        let set_layout = unsafe {
-            d.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds),
-                None,
-            )
-        }
-        .map_err(|e| anyhow::anyhow!("create_descriptor_set_layout: {e:?}"))?;
-
-        let set_layouts = [set_layout];
-        let push_ranges = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::COMPUTE,
-            offset: 0,
-            size: std::mem::size_of::<MatmulParams>() as u32,
-        }];
-        let pipe_layout = unsafe {
-            d.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&set_layouts)
-                    .push_constant_ranges(&push_ranges),
-                None,
-            )
-        }
-        .map_err(|e| {
-            unsafe { d.destroy_descriptor_set_layout(set_layout, None) };
-            anyhow::anyhow!("create_pipeline_layout: {e:?}")
+        let (set_layout, pipe_layout) = create_storage_set_and_pipe_layout(
+            d,
+            3,
+            std::mem::size_of::<MatmulParams>(),
+            "matmul",
+        )?;
+        let (set_layout_reduce, pipe_layout_reduce) = create_storage_set_and_pipe_layout(
+            d,
+            2,
+            std::mem::size_of::<ReduceParams>(),
+            "reduce",
+        )
+        .inspect_err(|_| unsafe {
+            d.destroy_pipeline_layout(pipe_layout, None);
+            d.destroy_descriptor_set_layout(set_layout, None);
         })?;
-
-        let set_layout_reduce = unsafe {
-            d.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds[..2]),
-                None,
-            )
-        }
-        .map_err(|e| {
-            unsafe {
-                d.destroy_pipeline_layout(pipe_layout, None);
-                d.destroy_descriptor_set_layout(set_layout, None);
-            }
-            anyhow::anyhow!("create_descriptor_set_layout(reduce): {e:?}")
+        let (set_layout_head_softcap, pipe_layout_head_softcap) = create_storage_set_and_pipe_layout(
+            d,
+            2,
+            std::mem::size_of::<HeadSoftcapParams>(),
+            "head_softcap",
+        )
+        .inspect_err(|_| unsafe {
+            d.destroy_pipeline_layout(pipe_layout_reduce, None);
+            d.destroy_descriptor_set_layout(set_layout_reduce, None);
+            d.destroy_pipeline_layout(pipe_layout, None);
+            d.destroy_descriptor_set_layout(set_layout, None);
         })?;
-        let reduce_set_layouts = [set_layout_reduce];
-        let reduce_push_ranges = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::COMPUTE,
-            offset: 0,
-            size: std::mem::size_of::<ReduceParams>() as u32,
-        }];
-        let pipe_layout_reduce = unsafe {
-            d.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(&reduce_set_layouts)
-                    .push_constant_ranges(&reduce_push_ranges),
-                None,
-            )
-        }
-        .map_err(|e| {
-            unsafe {
-                d.destroy_descriptor_set_layout(set_layout_reduce, None);
-                d.destroy_pipeline_layout(pipe_layout, None);
-                d.destroy_descriptor_set_layout(set_layout, None);
-            }
-            anyhow::anyhow!("create_pipeline_layout(reduce): {e:?}")
+        let (set_layout_head_stats, pipe_layout_head_stats) = create_storage_set_and_pipe_layout(
+            d,
+            5,
+            std::mem::size_of::<HeadStatsParams>(),
+            "head_stats",
+        )
+        .inspect_err(|_| unsafe {
+            d.destroy_pipeline_layout(pipe_layout_head_softcap, None);
+            d.destroy_descriptor_set_layout(set_layout_head_softcap, None);
+            d.destroy_pipeline_layout(pipe_layout_reduce, None);
+            d.destroy_descriptor_set_layout(set_layout_reduce, None);
+            d.destroy_pipeline_layout(pipe_layout, None);
+            d.destroy_descriptor_set_layout(set_layout, None);
+        })?;
+        let (set_layout_head_grad, pipe_layout_head_grad) = create_storage_set_and_pipe_layout(
+            d,
+            7,
+            std::mem::size_of::<HeadGradParams>(),
+            "head_grad",
+        )
+        .inspect_err(|_| unsafe {
+            d.destroy_pipeline_layout(pipe_layout_head_stats, None);
+            d.destroy_descriptor_set_layout(set_layout_head_stats, None);
+            d.destroy_pipeline_layout(pipe_layout_head_softcap, None);
+            d.destroy_descriptor_set_layout(set_layout_head_softcap, None);
+            d.destroy_pipeline_layout(pipe_layout_reduce, None);
+            d.destroy_descriptor_set_layout(set_layout_reduce, None);
+            d.destroy_pipeline_layout(pipe_layout, None);
+            d.destroy_descriptor_set_layout(set_layout, None);
         })?;
 
         let mut mod_mm_t_skinny = vk::ShaderModule::null();
@@ -480,6 +718,9 @@ impl GlimmerVulkan {
         let mut mod_mm_dx_reduce = vk::ShaderModule::null();
         let mut mod_mm_t_tile = vk::ShaderModule::null();
         let mut mod_mm_dx_tile = vk::ShaderModule::null();
+        let mut mod_head_softcap = vk::ShaderModule::null();
+        let mut mod_head_stats = vk::ShaderModule::null();
+        let mut mod_head_grad = vk::ShaderModule::null();
         let mut pipe_mm_t_skinny_t8 = vk::Pipeline::null();
         let mut pipe_mm_t_skinny_t16 = vk::Pipeline::null();
         let mut pipe_mm_dx_skinny_t8 = vk::Pipeline::null();
@@ -489,16 +730,22 @@ impl GlimmerVulkan {
         let mut pipe_mm_t_tile = vk::Pipeline::null();
         let mut pipe_mm_dx_tile_m32 = vk::Pipeline::null();
         let mut pipe_mm_dx_tile = vk::Pipeline::null();
+        let mut pipe_head_softcap = vk::Pipeline::null();
+        let mut pipe_head_stats = vk::Pipeline::null();
+        let mut pipe_head_grad = vk::Pipeline::null();
         let mut desc_pool = vk::DescriptorPool::null();
         let mut cmd_pool = vk::CommandPool::null();
         let mut fence = vk::Fence::null();
 
-        let init = (|| -> Result<(vk::DescriptorSet, vk::DescriptorSet)> {
+        let init = (|| -> Result<Vec<vk::DescriptorSet>> {
             mod_mm_t_skinny = create_shader_module(d, spv::GLIMMER_BF16_MM_T_SKINNY, "mm_t_skinny")?;
             mod_mm_dx_skinny = create_shader_module(d, spv::GLIMMER_BF16_MM_DX_SKINNY, "mm_dx_skinny")?;
             mod_mm_dx_reduce = create_shader_module(d, spv::GLIMMER_BF16_MM_DX_REDUCE, "mm_dx_reduce")?;
             mod_mm_t_tile = create_shader_module(d, spv::GLIMMER_BF16_MM_T_TILE, "mm_t_tile")?;
             mod_mm_dx_tile = create_shader_module(d, spv::GLIMMER_BF16_MM_DX_TILE, "mm_dx_tile")?;
+            mod_head_softcap = create_shader_module(d, spv::GLIMMER_HEAD_SOFTCAP_ARGMAX, "head_softcap")?;
+            mod_head_stats = create_shader_module(d, spv::GLIMMER_HEAD_LOSS_STATS, "head_stats")?;
+            mod_head_grad = create_shader_module(d, spv::GLIMMER_HEAD_LOSS_GRAD, "head_grad")?;
 
             pipe_mm_t_skinny_t8 = create_compute_pipeline(d, pipe_layout, mod_mm_t_skinny, Some(8), "mm_t_skinny_t8")?;
             pipe_mm_t_skinny_t16 = create_compute_pipeline(d, pipe_layout, mod_mm_t_skinny, Some(16), "mm_t_skinny_t16")?;
@@ -509,26 +756,35 @@ impl GlimmerVulkan {
             pipe_mm_t_tile = create_compute_pipeline(d, pipe_layout, mod_mm_t_tile, Some(64), "mm_t_tile_m64")?;
             pipe_mm_dx_tile_m32 = create_compute_pipeline(d, pipe_layout, mod_mm_dx_tile, Some(32), "mm_dx_tile_m32")?;
             pipe_mm_dx_tile = create_compute_pipeline(d, pipe_layout, mod_mm_dx_tile, Some(64), "mm_dx_tile_m64")?;
+            pipe_head_softcap = create_compute_pipeline(d, pipe_layout_head_softcap, mod_head_softcap, None, "head_softcap")?;
+            pipe_head_stats = create_compute_pipeline(d, pipe_layout_head_stats, mod_head_stats, None, "head_stats")?;
+            pipe_head_grad = create_compute_pipeline(d, pipe_layout_head_grad, mod_head_grad, None, "head_grad")?;
 
             let sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 5,
+                descriptor_count: 3 + 2 + 2 + 5 + 7,
             }];
             desc_pool = unsafe {
                 d.create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets(2)
+                        .max_sets(5)
                         .pool_sizes(&sizes),
                     None,
                 )
             }
             .map_err(|e| anyhow::anyhow!("create_descriptor_pool: {e:?}"))?;
-            let both_layouts = [set_layout, set_layout_reduce];
+            let all_layouts = [
+                set_layout,
+                set_layout_reduce,
+                set_layout_head_softcap,
+                set_layout_head_stats,
+                set_layout_head_grad,
+            ];
             let sets = unsafe {
                 d.allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(desc_pool)
-                        .set_layouts(&both_layouts),
+                        .set_layouts(&all_layouts),
                 )
             }
             .map_err(|e| anyhow::anyhow!("allocate_descriptor_sets: {e:?}"))?;
@@ -544,34 +800,52 @@ impl GlimmerVulkan {
             .map_err(|e| anyhow::anyhow!("create_command_pool: {e:?}"))?;
             fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None) }
                 .map_err(|e| anyhow::anyhow!("create_fence: {e:?}"))?;
-            Ok((sets[0], sets[1]))
+            Ok(sets)
         })();
 
-        let (desc_set, desc_set_reduce) = match init {
+        let cleanup = || unsafe {
+            if fence != vk::Fence::null() { d.destroy_fence(fence, None); }
+            if cmd_pool != vk::CommandPool::null() { d.destroy_command_pool(cmd_pool, None); }
+            if desc_pool != vk::DescriptorPool::null() { d.destroy_descriptor_pool(desc_pool, None); }
+            for p in [
+                pipe_mm_t_skinny_t8, pipe_mm_t_skinny_t16,
+                pipe_mm_dx_skinny_t8, pipe_mm_dx_skinny_t16,
+                pipe_mm_dx_reduce, pipe_mm_t_tile_m32, pipe_mm_t_tile,
+                pipe_mm_dx_tile_m32, pipe_mm_dx_tile,
+                pipe_head_softcap, pipe_head_stats, pipe_head_grad,
+            ] {
+                if p != vk::Pipeline::null() { d.destroy_pipeline(p, None); }
+            }
+            for m in [
+                mod_mm_t_skinny, mod_mm_dx_skinny, mod_mm_dx_reduce,
+                mod_mm_t_tile, mod_mm_dx_tile,
+                mod_head_softcap, mod_head_stats, mod_head_grad,
+            ] {
+                if m != vk::ShaderModule::null() { d.destroy_shader_module(m, None); }
+            }
+            for pl in [
+                pipe_layout_head_grad, pipe_layout_head_stats, pipe_layout_head_softcap,
+                pipe_layout_reduce, pipe_layout,
+            ] {
+                d.destroy_pipeline_layout(pl, None);
+            }
+            for sl in [
+                set_layout_head_grad, set_layout_head_stats, set_layout_head_softcap,
+                set_layout_reduce, set_layout,
+            ] {
+                d.destroy_descriptor_set_layout(sl, None);
+            }
+        };
+
+        let sets = match init {
             Ok(ds) => ds,
             Err(e) => {
-                unsafe {
-                    if fence != vk::Fence::null() { d.destroy_fence(fence, None); }
-                    if cmd_pool != vk::CommandPool::null() { d.destroy_command_pool(cmd_pool, None); }
-                    if desc_pool != vk::DescriptorPool::null() { d.destroy_descriptor_pool(desc_pool, None); }
-                    for p in [
-                        pipe_mm_t_skinny_t8, pipe_mm_t_skinny_t16,
-                        pipe_mm_dx_skinny_t8, pipe_mm_dx_skinny_t16,
-                        pipe_mm_dx_reduce, pipe_mm_t_tile_m32, pipe_mm_t_tile, pipe_mm_dx_tile_m32, pipe_mm_dx_tile,
-                    ] {
-                        if p != vk::Pipeline::null() { d.destroy_pipeline(p, None); }
-                    }
-                    for m in [mod_mm_t_skinny, mod_mm_dx_skinny, mod_mm_dx_reduce, mod_mm_t_tile, mod_mm_dx_tile] {
-                        if m != vk::ShaderModule::null() { d.destroy_shader_module(m, None); }
-                    }
-                    d.destroy_pipeline_layout(pipe_layout_reduce, None);
-                    d.destroy_descriptor_set_layout(set_layout_reduce, None);
-                    d.destroy_pipeline_layout(pipe_layout, None);
-                    d.destroy_descriptor_set_layout(set_layout, None);
-                }
+                cleanup();
                 return Err(e);
             }
         };
+        let [desc_set, desc_set_reduce, desc_set_head_softcap, desc_set_head_stats, desc_set_head_grad] =
+            [sets[0], sets[1], sets[2], sets[3], sets[4]];
 
         let cmd_buf = unsafe {
             d.allocate_command_buffers(
@@ -582,25 +856,7 @@ impl GlimmerVulkan {
             )
         }
         .map_err(|e| {
-            unsafe {
-                d.destroy_fence(fence, None);
-                d.destroy_command_pool(cmd_pool, None);
-                d.destroy_descriptor_pool(desc_pool, None);
-                for p in [
-                    pipe_mm_t_skinny_t8, pipe_mm_t_skinny_t16,
-                    pipe_mm_dx_skinny_t8, pipe_mm_dx_skinny_t16,
-                    pipe_mm_dx_reduce, pipe_mm_t_tile_m32, pipe_mm_t_tile, pipe_mm_dx_tile_m32, pipe_mm_dx_tile,
-                ] {
-                    d.destroy_pipeline(p, None);
-                }
-                for m in [mod_mm_t_skinny, mod_mm_dx_skinny, mod_mm_dx_reduce, mod_mm_t_tile, mod_mm_dx_tile] {
-                    d.destroy_shader_module(m, None);
-                }
-                d.destroy_pipeline_layout(pipe_layout_reduce, None);
-                d.destroy_descriptor_set_layout(set_layout_reduce, None);
-                d.destroy_pipeline_layout(pipe_layout, None);
-                d.destroy_descriptor_set_layout(set_layout, None);
-            }
+            cleanup();
             anyhow::anyhow!("allocate_command_buffers: {e:?}")
         })?[0];
 
@@ -614,11 +870,20 @@ impl GlimmerVulkan {
             pipe_layout,
             set_layout_reduce,
             pipe_layout_reduce,
+            set_layout_head_softcap,
+            pipe_layout_head_softcap,
+            set_layout_head_stats,
+            pipe_layout_head_stats,
+            set_layout_head_grad,
+            pipe_layout_head_grad,
             mod_mm_t_skinny,
             mod_mm_dx_skinny,
             mod_mm_dx_reduce,
             mod_mm_t_tile,
             mod_mm_dx_tile,
+            mod_head_softcap,
+            mod_head_stats,
+            mod_head_grad,
             pipe_mm_t_skinny_t8,
             pipe_mm_t_skinny_t16,
             pipe_mm_dx_skinny_t8,
@@ -628,9 +893,15 @@ impl GlimmerVulkan {
             pipe_mm_t_tile,
             pipe_mm_dx_tile_m32,
             pipe_mm_dx_tile,
+            pipe_head_softcap,
+            pipe_head_stats,
+            pipe_head_grad,
             desc_pool,
             desc_set,
             desc_set_reduce,
+            desc_set_head_softcap,
+            desc_set_head_stats,
+            desc_set_head_grad,
             cmd_pool,
             cmd_buf,
             fence,
@@ -643,6 +914,7 @@ impl GlimmerVulkan {
                 scratch_in: None,
                 scratch_out: None,
                 scratch_partials: None,
+                head: HeadScratch::default(),
                 last_bound: None,
                 last_bound_reduce: None,
             }),
@@ -843,6 +1115,36 @@ impl GlimmerVulkan {
         Ok(Some(slab_bytes))
     }
 
+    /// Check whether `needed_bytes` fits inside the device's `DEVICE_LOCAL | HOST_VISIBLE` heap
+    /// with 4 GiB headroom for scratch buffers and live allocations.
+    pub fn can_adopt_bytes(&self, needed_bytes: usize) -> bool {
+        let heap_bytes = self.device_local_host_visible_heap_bytes();
+        if heap_bytes == 0 {
+            return false;
+        }
+        let headroom = 4u64 << 30;
+        if (needed_bytes as u64).saturating_add(headroom) > heap_bytes {
+            eprintln!(
+                "GlimmerVulkan: skipping resident slab adoption (need {:.2} GiB + 4 GiB headroom > heap {:.2} GiB); using LRU copy cache",
+                needed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                heap_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Adopt one transformer layer's 8 BF16 projections into a single resident slab.
+    pub fn adopt_layer_slab(&self, layer: &mut GlimmerLayer) -> Result<Option<usize>> {
+        let mut mats = layer.linear_mats_mut();
+        self.adopt_mats_slab(&mut mats)
+    }
+
+    /// Adopt a single BF16 matrix (e.g. `lm_head`) into a resident slab.
+    pub fn adopt_mat_slab(&self, mat: &mut Bf16Mat) -> Result<Option<usize>> {
+        self.adopt_mats_slab(&mut [mat])
+    }
+
     /// Migrate a draft body's transformer layers and `lm_head` into resident
     /// `DEVICE_LOCAL | HOST_VISIBLE` slabs (1 slab/layer + 1 for `lm_head`).
     /// Keeps `embed_tokens` in CPU RAM since token lookup runs on CPU.
@@ -857,10 +1159,6 @@ impl GlimmerVulkan {
         layers: &mut [GlimmerLayer],
         lm_head: &mut Bf16Mat,
     ) -> Result<()> {
-        let heap_bytes = self.device_local_host_visible_heap_bytes();
-        if heap_bytes == 0 {
-            return Ok(());
-        }
         let mut needed_bytes = lm_head.data.len().saturating_mul(2);
         for l in layers.iter() {
             for m in [
@@ -876,21 +1174,13 @@ impl GlimmerVulkan {
                 needed_bytes = needed_bytes.saturating_add(m.data.len().saturating_mul(2));
             }
         }
-        // Leave headroom on the heap for scratch/partials and live allocations.
-        let headroom = 4u64 << 30;
-        if (needed_bytes as u64).saturating_add(headroom) > heap_bytes {
-            eprintln!(
-                "GlimmerVulkan: skipping resident slab adoption (need {:.2} GiB + 4 GiB headroom > heap {:.2} GiB); using LRU copy cache",
-                needed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                heap_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-            );
+        if !self.can_adopt_bytes(needed_bytes) {
             return Ok(());
         }
         let mut total_adopted = 0usize;
         let mut slabs = 0usize;
         for layer in layers.iter_mut() {
-            let mut mats = layer.linear_mats_mut();
-            match self.adopt_mats_slab(&mut mats)? {
+            match self.adopt_layer_slab(layer)? {
                 Some(b) if b > 0 => {
                     total_adopted += b;
                     slabs += 1;
@@ -905,7 +1195,7 @@ impl GlimmerVulkan {
                 }
             }
         }
-        if let Some(b) = self.adopt_mats_slab(&mut [lm_head])? {
+        if let Some(b) = self.adopt_mat_slab(lm_head)? {
             if b > 0 {
                 total_adopted += b;
                 slabs += 1;
@@ -937,73 +1227,7 @@ impl GlimmerVulkan {
     }
 
     fn alloc_mapped_buf(&self, bytes: usize, prefer_order: &[vk::MemoryPropertyFlags]) -> Result<OwnedVkBuf> {
-        let alloc_bytes = bytes.max(64).next_multiple_of(16);
-        let max_range = self.gpu.limits().max_storage_buffer_range as u64;
-        if alloc_bytes as u64 > max_range {
-            bail!("buffer size {alloc_bytes} exceeds maxStorageBufferRange ({max_range})");
-        }
-        if self.gpu.max_memory_allocation > 0 && alloc_bytes as u64 > self.gpu.max_memory_allocation {
-            bail!(
-                "buffer size {alloc_bytes} exceeds maxMemoryAllocationSize ({})",
-                self.gpu.max_memory_allocation
-            );
-        }
-        let d = &self.gpu.device;
-        let buf = unsafe {
-            d.create_buffer(
-                &vk::BufferCreateInfo::default()
-                    .size(alloc_bytes as u64)
-                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
-                None,
-            )
-        }
-        .map_err(|e| anyhow::anyhow!("create_buffer({alloc_bytes}): {e:?}"))?;
-        let req = unsafe { d.get_buffer_memory_requirements(buf) };
-        let Some(ti) = pick_mem_type(&self.gpu, req.memory_type_bits, prefer_order) else {
-            unsafe { d.destroy_buffer(buf, None) };
-            bail!("no suitable host-visible Vulkan memory type for {alloc_bytes} bytes");
-        };
-        let mem = match unsafe {
-            d.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(ti),
-                None,
-            )
-        } {
-            Ok(m) => m,
-            Err(e) => {
-                unsafe { d.destroy_buffer(buf, None) };
-                bail!("allocate_memory({}): {e:?}", req.size);
-            }
-        };
-        if let Err(e) = unsafe { d.bind_buffer_memory(buf, mem, 0) } {
-            unsafe {
-                d.destroy_buffer(buf, None);
-                d.free_memory(mem, None);
-            }
-            bail!("bind_buffer_memory: {e:?}");
-        }
-        let ptr = match unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
-            Ok(p) => p as *mut u8,
-            Err(e) => {
-                unsafe {
-                    d.destroy_buffer(buf, None);
-                    d.free_memory(mem, None);
-                }
-                bail!("map_memory: {e:?}");
-            }
-        };
-        Ok(OwnedVkBuf {
-            buf,
-            mem,
-            ptr,
-            bytes: alloc_bytes,
-            elem_offset: 0,
-            is_host_import: false,
-            last_used: 0,
-        })
+        alloc_mapped_buf_on(&self.gpu, bytes, prefer_order)
     }
 
     fn try_import_host_weight(&self, w_bf16: &[u16]) -> Option<OwnedVkBuf> {
@@ -1206,7 +1430,7 @@ impl GlimmerVulkan {
             st.scratch_in = Some(self.alloc_mapped_buf(bytes_in, &prefer_scratch)?);
             st.last_bound = None;
         }
-        if st.scratch_out.as_ref().is_none_or(|b| b.bytes < bytes_out) {
+        if bytes_out > 0 && st.scratch_out.as_ref().is_none_or(|b| b.bytes < bytes_out) {
             if let Some(old) = st.scratch_out.take() {
                 old.destroy(&self.gpu.device);
             }
@@ -1216,8 +1440,8 @@ impl GlimmerVulkan {
         }
 
         let bi = st.scratch_in.as_ref().unwrap();
-        let bo = st.scratch_out.as_ref().unwrap();
-        Ok((bi.buf, bw_buf, bw_off, bo.buf, transient_owned, key))
+        let bo_buf = st.scratch_out.as_ref().map_or(vk::Buffer::null(), |b| b.buf);
+        Ok((bi.buf, bw_buf, bw_off, bo_buf, transient_owned, key))
     }
 
     fn ensure_partials(&self, st: &mut VkState, bytes: usize) -> Result<vk::Buffer> {
@@ -1276,29 +1500,7 @@ impl GlimmerVulkan {
         if st.last_bound == Some(bound) {
             return;
         }
-        let infos = [
-            [vk::DescriptorBufferInfo::default().buffer(b0).offset(0).range(vk::WHOLE_SIZE)],
-            [vk::DescriptorBufferInfo::default().buffer(b1).offset(0).range(vk::WHOLE_SIZE)],
-            [vk::DescriptorBufferInfo::default().buffer(b2).offset(0).range(vk::WHOLE_SIZE)],
-        ];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&infos[0]),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&infos[1]),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&infos[2]),
-        ];
-        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        update_storage_desc_set(&self.gpu.device, self.desc_set, &[b0, b1, b2]);
         st.last_bound = Some(bound);
     }
 
@@ -1307,24 +1509,63 @@ impl GlimmerVulkan {
         if st.last_bound_reduce == Some(bound) {
             return;
         }
-        let infos = [
-            [vk::DescriptorBufferInfo::default().buffer(partials).offset(0).range(vk::WHOLE_SIZE)],
-            [vk::DescriptorBufferInfo::default().buffer(dx).offset(0).range(vk::WHOLE_SIZE)],
-        ];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set_reduce)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&infos[0]),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set_reduce)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&infos[1]),
-        ];
-        unsafe { self.gpu.device.update_descriptor_sets(&writes, &[]) };
+        update_storage_desc_set(&self.gpu.device, self.desc_set_reduce, &[partials, dx]);
         st.last_bound_reduce = Some(bound);
+    }
+
+    fn select_mm_t_pipe(&self, t: usize, out_dim: usize) -> Result<(vk::Pipeline, u32, u32)> {
+        let max_wg = self.gpu.limits().max_compute_work_group_count;
+        if t <= 8 {
+            let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(4), max_wg[0], max_wg[1])?;
+            Ok((self.pipe_mm_t_skinny_t8, gx, gy))
+        } else if t <= 16 {
+            let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(4), max_wg[0], max_wg[1])?;
+            Ok((self.pipe_mm_t_skinny_t16, gx, gy))
+        } else if t <= 32 {
+            Ok((self.pipe_mm_t_tile_m32, (out_dim as u32).div_ceil(64), 1))
+        } else {
+            Ok((
+                self.pipe_mm_t_tile,
+                (out_dim as u32).div_ceil(64),
+                (t as u32).div_ceil(64),
+            ))
+        }
+    }
+
+    fn select_mm_dx_pipe(&self, t: usize, in_dim: usize) -> Result<(vk::Pipeline, u32, u32)> {
+        let max_wg = self.gpu.limits().max_compute_work_group_count;
+        if t <= 8 {
+            let (gx, gy) = split_1d_grid((in_dim as u32).div_ceil(64), max_wg[0], max_wg[1])?;
+            Ok((self.pipe_mm_dx_skinny_t8, gx, gy))
+        } else if t <= 16 {
+            let (gx, gy) = split_1d_grid((in_dim as u32).div_ceil(64), max_wg[0], max_wg[1])?;
+            Ok((self.pipe_mm_dx_skinny_t16, gx, gy))
+        } else if t <= 32 {
+            Ok((self.pipe_mm_dx_tile_m32, (in_dim as u32).div_ceil(64), 1))
+        } else {
+            Ok((
+                self.pipe_mm_dx_tile,
+                (in_dim as u32).div_ceil(64),
+                (t as u32).div_ceil(64),
+            ))
+        }
+    }
+
+    fn submit_and_wait_cmd(&self) -> Result<()> {
+        let d = &self.gpu.device;
+        unsafe {
+            d.end_command_buffer(self.cmd_buf)
+                .map_err(|e| anyhow::anyhow!("end_command_buffer: {e:?}"))?;
+            d.reset_fences(&[self.fence])
+                .map_err(|e| anyhow::anyhow!("reset_fences: {e:?}"))?;
+            let cbs = [self.cmd_buf];
+            let si = [vk::SubmitInfo::default().command_buffers(&cbs)];
+            d.queue_submit(self.gpu.queue, &si, self.fence)
+                .map_err(|e| anyhow::anyhow!("queue_submit: {e:?}"))?;
+            d.wait_for_fences(&[self.fence], true, u64::MAX)
+                .map_err(|e| anyhow::anyhow!("wait_for_fences: {e:?}"))?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1492,26 +1733,7 @@ impl GlimmerVulkan {
         copy_f64_to_f32(x, st.scratch_in.as_ref().unwrap().ptr as *mut f32);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        let max_wg = self.gpu.limits().max_compute_work_group_count;
-        let (pipe, gx, gy) = if t <= 8 {
-            let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(4), max_wg[0], max_wg[1])?;
-            (self.pipe_mm_t_skinny_t8, gx, gy)
-        } else if t <= 16 {
-            let (gx, gy) = split_1d_grid((out_dim as u32).div_ceil(4), max_wg[0], max_wg[1])?;
-            (self.pipe_mm_t_skinny_t16, gx, gy)
-        } else if t <= 32 {
-            (
-                self.pipe_mm_t_tile_m32,
-                (out_dim as u32).div_ceil(64),
-                1,
-            )
-        } else {
-            (
-                self.pipe_mm_t_tile,
-                (out_dim as u32).div_ceil(64),
-                (t as u32).div_ceil(64),
-            )
-        };
+        let (pipe, gx, gy) = self.select_mm_t_pipe(t, out_dim)?;
         let params = MatmulParams {
             t: t as u32,
             out_dim: out_dim as u32,
@@ -1564,27 +1786,8 @@ impl GlimmerVulkan {
         copy_f64_to_f32(dx, st.scratch_out.as_ref().unwrap().ptr as *mut f32);
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
-        let max_wg = self.gpu.limits().max_compute_work_group_count;
         let split_k = self.choose_dx_split_k(t, out_dim, in_dim);
-        let (pipe, gx, gy) = if t <= 8 {
-            let (gx, gy) = split_1d_grid((in_dim as u32).div_ceil(64), max_wg[0], max_wg[1])?;
-            (self.pipe_mm_dx_skinny_t8, gx, gy)
-        } else if t <= 16 {
-            let (gx, gy) = split_1d_grid((in_dim as u32).div_ceil(64), max_wg[0], max_wg[1])?;
-            (self.pipe_mm_dx_skinny_t16, gx, gy)
-        } else if t <= 32 {
-            (
-                self.pipe_mm_dx_tile_m32,
-                (in_dim as u32).div_ceil(64),
-                1,
-            )
-        } else {
-            (
-                self.pipe_mm_dx_tile,
-                (in_dim as u32).div_ceil(64),
-                (t as u32).div_ceil(64),
-            )
-        };
+        let (pipe, gx, gy) = self.select_mm_dx_pipe(t, in_dim)?;
         let params = MatmulParams {
             t: t as u32,
             out_dim: out_dim as u32,
@@ -1613,6 +1816,602 @@ impl GlimmerVulkan {
         self.release_if_transient(&mut st, transient, key);
         res
     }
+
+    /// Run `lm_head` projection + in-place scaling/softcap + per-row lowest-index argmax in ONE
+    /// GPU command buffer, keeping softcapped `[t, vocab]` f32 logits resident on GPU and reading
+    /// back only `t` `u32` draft token IDs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_forward_softcap_argmax(
+        &self,
+        x: &[f64],
+        w_bf16: &[u16],
+        t: usize,
+        vocab: usize,
+        in_dim: usize,
+        output_multiplier: f64,
+        cap: f64,
+    ) -> Result<GlimmerVkHeadLogits> {
+        if t == 0 || vocab == 0 || in_dim == 0 {
+            bail!("head_forward_softcap_argmax requires non-zero t={t}, vocab={vocab}, in_dim={in_dim}");
+        }
+        let n_w = vocab.checked_mul(in_dim).ok_or_else(|| anyhow::anyhow!("lm_head overflow"))?;
+        if w_bf16.len() < n_w {
+            bail!("lm_head len ({}) < vocab*in_dim ({n_w})", w_bf16.len());
+        }
+        if x.len() != t * in_dim {
+            bail!("x len ({}) != t*in_dim ({})", x.len(), t * in_dim);
+        }
+        let bytes_x = t * in_dim * 4;
+        let bytes_logits = t.checked_mul(vocab).and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("head logits byte size overflow"))?;
+        let prefer_dev = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ];
+        let prefer_host = [
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ];
+
+        let mut st = self.state.borrow_mut();
+        let (bx, bw, w_elem_offset, _, transient, key) =
+            self.ensure_weight_and_scratch(&mut st, w_bf16, bytes_x, 0)?;
+        if (w_elem_offset as usize).saturating_add(n_w) > u32::MAX as usize {
+            self.release_if_transient(&mut st, transient, key);
+            bail!("lm_head index range exceeds u32 addressing");
+        }
+        let logits_buf = ensure_head_buf(&self.gpu, &mut st.head.logits, bytes_logits, &prefer_dev)?.buf;
+        let argmax_buf = ensure_head_buf(&self.gpu, &mut st.head.argmax, t * 4, &prefer_host)?.buf;
+
+        copy_f64_to_f32(x, st.scratch_in.as_ref().unwrap().ptr as *mut f32);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let (pipe_mm, gx_mm, gy_mm) = self.select_mm_t_pipe(t, vocab)?;
+        let mm_params = MatmulParams {
+            t: t as u32,
+            out_dim: vocab as u32,
+            in_dim: in_dim as u32,
+            w_elem_offset,
+            split_k: 1,
+        };
+        let sc_params = HeadSoftcapParams {
+            t: t as u32,
+            vocab: vocab as u32,
+            output_multiplier: output_multiplier as f32,
+            cap: cap as f32,
+        };
+
+        self.update_main_desc(&mut st, bx, bw, logits_buf);
+        let d = &self.gpu.device;
+        update_storage_desc_set(d, self.desc_set_head_softcap, &[logits_buf, argmax_buf]);
+
+        let res = (|| -> Result<()> {
+            unsafe {
+                let mm_bytes = std::slice::from_raw_parts(
+                    &mm_params as *const MatmulParams as *const u8,
+                    std::mem::size_of::<MatmulParams>(),
+                );
+                let sc_bytes = std::slice::from_raw_parts(
+                    &sc_params as *const HeadSoftcapParams as *const u8,
+                    std::mem::size_of::<HeadSoftcapParams>(),
+                );
+                d.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| anyhow::anyhow!("reset_command_buffer: {e:?}"))?;
+                d.begin_command_buffer(
+                    self.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| anyhow::anyhow!("begin_command_buffer: {e:?}"))?;
+                d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe_mm);
+                d.cmd_bind_descriptor_sets(
+                    self.cmd_buf,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipe_layout,
+                    0,
+                    &[self.desc_set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    self.cmd_buf,
+                    self.pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    mm_bytes,
+                );
+                d.cmd_dispatch(self.cmd_buf, gx_mm, gy_mm, 1);
+
+                let mid = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                d.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &mid,
+                    &[],
+                    &[],
+                );
+
+                d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.pipe_head_softcap);
+                d.cmd_bind_descriptor_sets(
+                    self.cmd_buf,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipe_layout_head_softcap,
+                    0,
+                    &[self.desc_set_head_softcap],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    self.cmd_buf,
+                    self.pipe_layout_head_softcap,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    sc_bytes,
+                );
+                d.cmd_dispatch(self.cmd_buf, t as u32, 1, 1);
+
+                let end_b = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
+                d.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &end_b,
+                    &[],
+                    &[],
+                );
+            }
+            self.submit_and_wait_cmd()
+        })();
+
+        let out = res.map(|()| {
+            let ptr = st.head.argmax.as_ref().unwrap().ptr as *const u32;
+            let draft_tokens = unsafe { std::slice::from_raw_parts(ptr, t) }.to_vec();
+            st.head.gen = st.head.gen.wrapping_add(1);
+            GlimmerVkHeadLogits {
+                total_t: t,
+                vocab,
+                gen: st.head.gen,
+                output_multiplier,
+                cap,
+                draft_tokens,
+            }
+        });
+        self.release_if_transient(&mut st, transient, key);
+        out
+    }
+
+    /// Consume GPU-resident softcapped logits from `head_forward_softcap_argmax`, compute exact
+    /// sparse-verifier SoloSpec loss (`TvCe` or `ElCe`, `HardArgmax` or `SoftDist`) on GPU, fuse
+    /// softcap backward into `d_act_logits`, and run `lm_head.matmul_add_dx` on GPU — reading back
+    /// only per-item scalar summaries and `d_act_h` (`[sum_n_act, in_dim]`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn head_solospec_loss_and_dx(
+        &self,
+        head: &GlimmerVkHeadLogits,
+        w_bf16: &[u16],
+        in_dim: usize,
+        item_base_rows: &[usize],
+        item_active_pos: &[&[usize]],
+        item_sparse_rows: &[&[&[(u32, f64)]]],
+        cfg: &SoloSpecLossConfig,
+    ) -> Result<(Vec<VkHeadLossSummary>, Vec<usize>, Vec<f64>)> {
+        cfg.validate().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let n_items = item_base_rows.len();
+        if item_active_pos.len() != n_items || item_sparse_rows.len() != n_items {
+            bail!("head_solospec_loss_and_dx item count mismatch");
+        }
+        let vocab = head.vocab;
+        let mut meta_u32: Vec<u32> = Vec::new();
+        let mut sp_ids: Vec<u32> = Vec::new();
+        let mut sp_probs: Vec<f32> = Vec::new();
+        let mut act_abs_rows: Vec<usize> = Vec::new();
+        let mut item_ranges: Vec<(usize, usize)> = Vec::with_capacity(n_items);
+        for gi in 0..n_items {
+            let act = item_active_pos[gi];
+            let srows = item_sparse_rows[gi];
+            if act.len() != srows.len() {
+                bail!("item {gi}: active len {} != sparse_rows len {}", act.len(), srows.len());
+            }
+            let start = act_abs_rows.len();
+            for (&pos, &entries) in act.iter().zip(srows.iter()) {
+                let abs_row = item_base_rows[gi] + pos;
+                if abs_row >= head.total_t {
+                    bail!("active row {abs_row} >= total_t {}", head.total_t);
+                }
+                let (unique, argmax_p) = normalize_sparse_verifier_row(entries, vocab)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let sp_off = sp_ids.len() as u32;
+                for (tok, prob) in &unique {
+                    sp_ids.push(*tok as u32);
+                    sp_probs.push(*prob as f32);
+                }
+                meta_u32.push(abs_row as u32);
+                meta_u32.push(sp_off);
+                meta_u32.push(unique.len() as u32);
+                meta_u32.push(argmax_p as u32);
+                act_abs_rows.push(abs_row);
+            }
+            item_ranges.push((start, act_abs_rows.len()));
+        }
+
+        let sum_n_act = act_abs_rows.len();
+        if sum_n_act == 0 {
+            let summaries = vec![
+                VkHeadLossSummary {
+                    loss: 0.0,
+                    tv_component: 0.0,
+                    ce_component: 0.0,
+                    expected_length: 0.0,
+                };
+                n_items
+            ];
+            return Ok((summaries, Vec::new(), Vec::new()));
+        }
+        let n_w = vocab.checked_mul(in_dim).ok_or_else(|| anyhow::anyhow!("lm_head overflow"))?;
+        if w_bf16.len() < n_w {
+            bail!("lm_head len ({}) < vocab*in_dim ({n_w})", w_bf16.len());
+        }
+        let bytes_dlogits = sum_n_act
+            .checked_mul(vocab)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("head dlogits byte size overflow"))?;
+        let bytes_dh = sum_n_act * in_dim * 4;
+        let ce_mode_u32 = match cfg.ce_mode {
+            SoloSpecCeMode::HardArgmax => 0u32,
+            SoloSpecCeMode::SoftDist => 1u32,
+        };
+        let prefer_dev = [
+            vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ];
+        let prefer_host = [
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ];
+
+        let mut st = self.state.borrow_mut();
+        if head.gen != st.head.gen || st.head.logits.is_none() {
+            bail!("stale or missing GPU-resident head logits handle");
+        }
+        let logits_buf = st.head.logits.as_ref().unwrap().buf;
+        let (_, bw, w_elem_offset, bdh, transient, key) =
+            self.ensure_weight_and_scratch(&mut st, w_bf16, 0, bytes_dh)?;
+        if (w_elem_offset as usize).saturating_add(n_w) > u32::MAX as usize {
+            self.release_if_transient(&mut st, transient, key);
+            bail!("lm_head index range exceeds u32 addressing");
+        }
+        let dlogits_buf = ensure_head_buf(&self.gpu, &mut st.head.dlogits, bytes_dlogits, &prefer_dev)?.buf;
+        let meta_buf = ensure_head_buf(&self.gpu, &mut st.head.meta, meta_u32.len() * 4, &prefer_host)?.buf;
+        let sp_ids_buf = ensure_head_buf(&self.gpu, &mut st.head.sp_ids, sp_ids.len().max(1) * 4, &prefer_host)?.buf;
+        let sp_probs_buf = ensure_head_buf(&self.gpu, &mut st.head.sp_probs, sp_probs.len().max(1) * 4, &prefer_host)?.buf;
+        let stats_buf = ensure_head_buf(&self.gpu, &mut st.head.stats, sum_n_act * 6 * 4, &prefer_host)?.buf;
+        let weights_buf = ensure_head_buf(&self.gpu, &mut st.head.weights, sum_n_act * 2 * 4, &prefer_host)?.buf;
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                meta_u32.as_ptr(),
+                st.head.meta.as_ref().unwrap().ptr as *mut u32,
+                meta_u32.len(),
+            );
+            if !sp_ids.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    sp_ids.as_ptr(),
+                    st.head.sp_ids.as_ref().unwrap().ptr as *mut u32,
+                    sp_ids.len(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    sp_probs.as_ptr(),
+                    st.head.sp_probs.as_ref().unwrap().ptr as *mut f32,
+                    sp_probs.len(),
+                );
+            }
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        // Pass 1: sparse-verifier TV, CE, mean_g, max_v, log_z, inv_sum per active row.
+        let d = &self.gpu.device;
+        update_storage_desc_set(
+            d,
+            self.desc_set_head_stats,
+            &[logits_buf, meta_buf, sp_ids_buf, sp_probs_buf, stats_buf],
+        );
+        let stats_params = HeadStatsParams {
+            sum_n_act: sum_n_act as u32,
+            vocab: vocab as u32,
+            ce_mode: ce_mode_u32,
+        };
+        let stats_res = (|| -> Result<()> {
+            unsafe {
+                let pb = std::slice::from_raw_parts(
+                    &stats_params as *const HeadStatsParams as *const u8,
+                    std::mem::size_of::<HeadStatsParams>(),
+                );
+                d.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| anyhow::anyhow!("reset_command_buffer: {e:?}"))?;
+                d.begin_command_buffer(
+                    self.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| anyhow::anyhow!("begin_command_buffer: {e:?}"))?;
+                d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.pipe_head_stats);
+                d.cmd_bind_descriptor_sets(
+                    self.cmd_buf,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipe_layout_head_stats,
+                    0,
+                    &[self.desc_set_head_stats],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    self.cmd_buf,
+                    self.pipe_layout_head_stats,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    pb,
+                );
+                d.cmd_dispatch(self.cmd_buf, sum_n_act as u32, 1, 1);
+                let end_b = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
+                d.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &end_b,
+                    &[],
+                    &[],
+                );
+            }
+            self.submit_and_wait_cmd()
+        })();
+        if let Err(e) = stats_res {
+            self.release_if_transient(&mut st, transient, key);
+            return Err(e);
+        }
+
+        let stats_slice = unsafe {
+            std::slice::from_raw_parts(
+                st.head.stats.as_ref().unwrap().ptr as *const f32,
+                sum_n_act * 6,
+            )
+        };
+        let mut summaries = Vec::with_capacity(n_items);
+        let mut weights_f32 = vec![0.0f32; sum_n_act * 2];
+        for (gi, &(s0, s1)) in item_ranges.iter().enumerate() {
+            if s0 == s1 {
+                summaries.push(VkHeadLossSummary {
+                    loss: 0.0,
+                    tv_component: 0.0,
+                    ce_component: 0.0,
+                    expected_length: 0.0,
+                });
+                continue;
+            }
+            let act = item_active_pos[gi];
+            let mut tvs = Vec::with_capacity(s1 - s0);
+            let mut ce_sum = 0.0f64;
+            for (k, &pos) in act.iter().enumerate() {
+                let ai = s0 + k;
+                let tv = stats_slice[ai * 6] as f64;
+                let ce = stats_slice[ai * 6 + 1] as f64;
+                tvs.push(tv);
+                ce_sum += (-cfg.gamma * pos as f64).exp() * ce;
+            }
+            let (expected_length, _mean_tv, tv_component, tv_weights) =
+                compute_solospec_tv_weights(&tvs, act, cfg);
+            let loss = cfg.lambda_tv * tv_component + cfg.lambda_ce * ce_sum;
+            for (k, &pos) in act.iter().enumerate() {
+                let ai = s0 + k;
+                weights_f32[ai * 2] = tv_weights[k] as f32;
+                weights_f32[ai * 2 + 1] = (cfg.lambda_ce * (-cfg.gamma * pos as f64).exp()) as f32;
+            }
+            summaries.push(VkHeadLossSummary {
+                loss,
+                tv_component,
+                ce_component: ce_sum,
+                expected_length,
+            });
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                weights_f32.as_ptr(),
+                st.head.weights.as_ref().unwrap().ptr as *mut f32,
+                weights_f32.len(),
+            );
+            // Zero scratch_out when split_k == 1 since mm_dx accumulates `+=` in place.
+            std::ptr::write_bytes(st.scratch_out.as_ref().unwrap().ptr, 0, bytes_dh);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        // Pass 2: fused loss grad + softcap backward -> lm_head.matmul_add_dx -> read back d_act_h.
+        let split_k = self.choose_dx_split_k(sum_n_act, vocab, in_dim);
+        let (pipe_dx, gx_dx, gy_dx) = match self.select_mm_dx_pipe(sum_n_act, in_dim) {
+            Ok(v) => v,
+            Err(e) => {
+                self.release_if_transient(&mut st, transient, key);
+                return Err(e);
+            }
+        };
+        let (dx_out_buf, reduce_dx) = if split_k > 1 {
+            let p_bytes = (split_k as usize) * bytes_dh;
+            let p_buf = match self.ensure_partials(&mut st, p_bytes) {
+                Ok(b) => b,
+                Err(e) => {
+                    self.release_if_transient(&mut st, transient, key);
+                    return Err(e);
+                }
+            };
+            (p_buf, Some((bdh, (sum_n_act * in_dim) as u32)))
+        } else {
+            (bdh, None)
+        };
+
+        update_storage_desc_set(
+            d,
+            self.desc_set_head_grad,
+            &[logits_buf, meta_buf, sp_ids_buf, sp_probs_buf, stats_buf, weights_buf, dlogits_buf],
+        );
+        self.update_main_desc(&mut st, dlogits_buf, bw, dx_out_buf);
+        if let Some((final_dx, _)) = reduce_dx {
+            self.update_reduce_desc(&mut st, dx_out_buf, final_dx);
+        }
+
+        let grad_params = HeadGradParams {
+            sum_n_act: sum_n_act as u32,
+            vocab: vocab as u32,
+            ce_mode: ce_mode_u32,
+            output_multiplier: head.output_multiplier as f32,
+            cap: head.cap as f32,
+        };
+        let dx_params = MatmulParams {
+            t: sum_n_act as u32,
+            out_dim: vocab as u32,
+            in_dim: in_dim as u32,
+            w_elem_offset,
+            split_k,
+        };
+
+        let pass2_res = (|| -> Result<()> {
+            unsafe {
+                let gb = std::slice::from_raw_parts(
+                    &grad_params as *const HeadGradParams as *const u8,
+                    std::mem::size_of::<HeadGradParams>(),
+                );
+                let db = std::slice::from_raw_parts(
+                    &dx_params as *const MatmulParams as *const u8,
+                    std::mem::size_of::<MatmulParams>(),
+                );
+                d.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| anyhow::anyhow!("reset_command_buffer: {e:?}"))?;
+                d.begin_command_buffer(
+                    self.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| anyhow::anyhow!("begin_command_buffer: {e:?}"))?;
+                d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.pipe_head_grad);
+                d.cmd_bind_descriptor_sets(
+                    self.cmd_buf,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipe_layout_head_grad,
+                    0,
+                    &[self.desc_set_head_grad],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    self.cmd_buf,
+                    self.pipe_layout_head_grad,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    gb,
+                );
+                d.cmd_dispatch(self.cmd_buf, sum_n_act as u32, 1, 1);
+
+                let mid = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                d.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &mid,
+                    &[],
+                    &[],
+                );
+
+                d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe_dx);
+                d.cmd_bind_descriptor_sets(
+                    self.cmd_buf,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipe_layout,
+                    0,
+                    &[self.desc_set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    self.cmd_buf,
+                    self.pipe_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    db,
+                );
+                d.cmd_dispatch(self.cmd_buf, gx_dx, gy_dx, split_k);
+
+                if let Some((_, n_elems)) = reduce_dx {
+                    d.cmd_pipeline_barrier(
+                        self.cmd_buf,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &mid,
+                        &[],
+                        &[],
+                    );
+                    let rp = ReduceParams { n_elems, split_k };
+                    let rb = std::slice::from_raw_parts(
+                        &rp as *const ReduceParams as *const u8,
+                        std::mem::size_of::<ReduceParams>(),
+                    );
+                    d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.pipe_mm_dx_reduce);
+                    d.cmd_bind_descriptor_sets(
+                        self.cmd_buf,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.pipe_layout_reduce,
+                        0,
+                        &[self.desc_set_reduce],
+                        &[],
+                    );
+                    d.cmd_push_constants(
+                        self.cmd_buf,
+                        self.pipe_layout_reduce,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        rb,
+                    );
+                    d.cmd_dispatch(self.cmd_buf, n_elems.div_ceil(256), 1, 1);
+                }
+
+                let end_b = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
+                d.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &end_b,
+                    &[],
+                    &[],
+                );
+            }
+            self.submit_and_wait_cmd()
+        })();
+
+        let out = pass2_res.map(|()| {
+            let ptr = st.scratch_out.as_ref().unwrap().ptr as *const f32;
+            let d_act_h = copy_f32_to_f64_vec(ptr, sum_n_act * in_dim);
+            (summaries, act_abs_rows, d_act_h)
+        });
+        self.release_if_transient(&mut st, transient, key);
+        out
+    }
 }
 
 impl Drop for GlimmerVulkan {
@@ -1636,6 +2435,8 @@ impl Drop for GlimmerVulkan {
             if let Some(s) = st.scratch_partials.take() {
                 s.destroy(d);
             }
+            let head = std::mem::take(&mut st.head);
+            head.destroy(d);
             st.owned_weight_bytes = 0;
             st.imported_count = 0;
             st.last_bound = None;
@@ -1655,6 +2456,9 @@ impl Drop for GlimmerVulkan {
                 self.pipe_mm_t_tile,
                 self.pipe_mm_dx_tile_m32,
                 self.pipe_mm_dx_tile,
+                self.pipe_head_softcap,
+                self.pipe_head_stats,
+                self.pipe_head_grad,
             ] {
                 d.destroy_pipeline(p, None);
             }
@@ -1664,13 +2468,30 @@ impl Drop for GlimmerVulkan {
                 self.mod_mm_dx_reduce,
                 self.mod_mm_t_tile,
                 self.mod_mm_dx_tile,
+                self.mod_head_softcap,
+                self.mod_head_stats,
+                self.mod_head_grad,
             ] {
                 d.destroy_shader_module(m, None);
             }
-            d.destroy_pipeline_layout(self.pipe_layout_reduce, None);
-            d.destroy_descriptor_set_layout(self.set_layout_reduce, None);
-            d.destroy_pipeline_layout(self.pipe_layout, None);
-            d.destroy_descriptor_set_layout(self.set_layout, None);
+            for pl in [
+                self.pipe_layout_head_grad,
+                self.pipe_layout_head_stats,
+                self.pipe_layout_head_softcap,
+                self.pipe_layout_reduce,
+                self.pipe_layout,
+            ] {
+                d.destroy_pipeline_layout(pl, None);
+            }
+            for sl in [
+                self.set_layout_head_grad,
+                self.set_layout_head_stats,
+                self.set_layout_head_softcap,
+                self.set_layout_reduce,
+                self.set_layout,
+            ] {
+                d.destroy_descriptor_set_layout(sl, None);
+            }
         }
     }
 }
@@ -2114,5 +2935,223 @@ mod tests {
             }
             vk.clear_weight_cache();
         }
+    }
+
+    #[test]
+    fn vk_head_solospec_loss_and_dx_matches_cpu() {
+        let Some(vk) = try_open_vk() else { return };
+        use crate::loss::solospec::{solospec_loss_and_grad_sparse, SoloSpecLossKind};
+        let (t, h, v) = (6usize, 64usize, 513usize);
+        let x: Vec<f64> = (0..t * h).map(|i| ((i % 29) as f64 - 14.0) * 0.04).collect();
+        let w_f32: Vec<f32> = (0..v * h).map(|i| ((i % 23) as f32 - 11.0) * 0.03).collect();
+        let w = Bf16Mat::from_f32(v, h, &w_f32);
+        let om = 0.2f64;
+
+        // Two items: [0..3) and [3..6), ragged active sets.
+        let base_rows = [0usize, 3usize];
+        let act0 = [0usize, 2usize];
+        let act1 = [0usize, 1usize, 2usize];
+        let active_pos: [&[usize]; 2] = [&act0, &act1];
+        let r00: Vec<(u32, f64)> = vec![(11, 0.4), (500, 0.35), (11, 0.1), (3, 0.15)];
+        let r01: Vec<(u32, f64)> = vec![(512, 1.0)];
+        let r10: Vec<(u32, f64)> = vec![(0, 0.25), (255, 0.5), (256, 0.25)];
+        let r11: Vec<(u32, f64)> = vec![(7, 0.6), (42, 0.4)];
+        let r12: Vec<(u32, f64)> = vec![(199, 0.8), (200, 0.2)];
+        let sp0: [&[(u32, f64)]; 2] = [&r00, &r01];
+        let sp1: [&[(u32, f64)]; 3] = [&r10, &r11, &r12];
+        let sp_items: [&[&[(u32, f64)]]; 2] = [&sp0, &sp1];
+
+        for cap in [20.0f64, 0.0f64] {
+            let raw_cpu = w.matmul_t(&x, t);
+            let capped_cpu: Vec<f64> = raw_cpu
+                .iter()
+                .map(|&l| {
+                    let z = l * om;
+                    if cap > 0.0 { cap * (z / cap).tanh() } else { z }
+                })
+                .collect();
+            let cpu_tokens: Vec<u32> = (0..t)
+                .map(|r| {
+                    let row = &capped_cpu[r * v..(r + 1) * v];
+                    let (mut bi, mut bv) = (0usize, f64::NEG_INFINITY);
+                    for (i, &val) in row.iter().enumerate() {
+                        if val > bv {
+                            bv = val;
+                            bi = i;
+                        }
+                    }
+                    bi as u32
+                })
+                .collect();
+
+            let head = vk
+                .head_forward_softcap_argmax(&x, &w.data, t, v, h, om, cap)
+                .unwrap();
+            assert_eq!(head.draft_tokens, cpu_tokens, "cap={cap} argmax mismatch");
+
+            for kind in [SoloSpecLossKind::TvCe, SoloSpecLossKind::ElCe] {
+                for ce_mode in [SoloSpecCeMode::HardArgmax, SoloSpecCeMode::SoftDist] {
+                    let cfg = SoloSpecLossConfig {
+                        kind,
+                        lambda_tv: 2.7,
+                        lambda_ce: 0.3,
+                        gamma: 0.043,
+                        ce_mode,
+                    };
+                    let (sums, abs_rows, vk_dh) = vk
+                        .head_solospec_loss_and_dx(&head, &w.data, h, &base_rows, &active_pos, &sp_items, &cfg)
+                        .unwrap();
+                    assert_eq!(abs_rows, vec![0, 2, 3, 4, 5]);
+                    let mut d_act_logits = vec![0.0f64; abs_rows.len() * v];
+                    let mut ai = 0usize;
+                    for gi in 0..2 {
+                        let lg = &capped_cpu[base_rows[gi] * v..(base_rows[gi] + 3) * v];
+                        let out = solospec_loss_and_grad_sparse(
+                            lg,
+                            sp_items[gi],
+                            3,
+                            v,
+                            active_pos[gi],
+                            &cfg,
+                        )
+                        .unwrap();
+                        assert!(
+                            (sums[gi].loss - out.loss).abs() < 1e-4,
+                            "cap={cap} {kind:?}/{ce_mode:?} item={gi} loss vk={} cpu={}",
+                            sums[gi].loss,
+                            out.loss
+                        );
+                        assert!((sums[gi].tv_component - out.tv_component).abs() < 1e-4);
+                        assert!((sums[gi].ce_component - out.ce_component).abs() < 1e-4);
+                        assert!((sums[gi].expected_length - out.expected_length).abs() < 1e-4);
+                        for &pos in active_pos[gi] {
+                            let abs_r = base_rows[gi] + pos;
+                            for c in 0..v {
+                                let mut g = out.d_logits[pos * v + c];
+                                if cap > 0.0 {
+                                    let s = capped_cpu[abs_r * v + c] / cap;
+                                    g *= 1.0 - s * s;
+                                }
+                                d_act_logits[ai * v + c] = g * om;
+                            }
+                            ai += 1;
+                        }
+                    }
+                    let mut cpu_dh = vec![0.0f64; abs_rows.len() * h];
+                    w.matmul_add_dx(&d_act_logits, abs_rows.len(), &mut cpu_dh);
+                    let max_dh = cpu_dh
+                        .iter()
+                        .zip(&vk_dh)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f64, f64::max);
+                    assert!(
+                        max_dh < 1e-4,
+                        "cap={cap} {kind:?}/{ce_mode:?} max_dh={max_dh:.3e}"
+                    );
+                }
+            }
+        }
+        vk.clear_weight_cache();
+    }
+
+    #[test]
+    fn vk_stream_load_from_dir_on_matches_cpu() {
+        let Some(vk) = try_open_vk() else { return };
+        use crate::glimmer::body::{GlimmerBackend, GlimmerBody};
+        use crate::glimmer::config::GlimmerConfig;
+        use crate::glimmer::solospec::{forward_solospec_draft, BlockMaskMode, GlimmerDraftBody};
+        use half::bf16;
+        use safetensors::tensor::{Dtype as StDtype, TensorView};
+        use std::collections::BTreeMap;
+
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 77);
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw_bufs: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        fn push_bf16(out: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: String, m: &Bf16Mat) {
+            let mut bytes = Vec::with_capacity(m.data.len() * 2);
+            for &w in m.data.iter() {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            out.push((name, vec![m.out_dim, m.in_dim], bytes));
+        }
+        fn push_norm(out: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: String, v: &[f32], shift: f32) {
+            let mut bytes = Vec::with_capacity(v.len() * 2);
+            for &x in v {
+                bytes.extend_from_slice(&bf16::from_f32(x - shift).to_bits().to_le_bytes());
+            }
+            out.push((name, vec![v.len()], bytes));
+        }
+        push_bf16(&mut raw_bufs, "model.language_model.embed_tokens.weight".into(), &body.embed_tokens);
+        push_bf16(&mut raw_bufs, "lm_head.weight".into(), &body.lm_head);
+        push_norm(&mut raw_bufs, "model.language_model.norm.weight".into(), &body.output_norm, 0.0);
+        for (i, l) in body.layers.iter().enumerate() {
+            let p = format!("model.language_model.layers.{i}");
+            push_norm(&mut raw_bufs, format!("{p}.input_layernorm.weight"), &l.input_norm, 1.0);
+            push_norm(&mut raw_bufs, format!("{p}.post_attention_layernorm.weight"), &l.post_attn_norm, 1.0);
+            push_norm(&mut raw_bufs, format!("{p}.pre_feedforward_layernorm.weight"), &l.pre_ffn_norm, 1.0);
+            push_norm(&mut raw_bufs, format!("{p}.post_feedforward_layernorm.weight"), &l.post_ffn_norm, 1.0);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.q_proj.weight"), &l.q_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.k_proj.weight"), &l.k_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.v_proj.weight"), &l.v_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.gate_proj.weight"), &l.gate_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.o_proj.weight"), &l.o_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.mlp.gate_proj.weight"), &l.ff_gate_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.mlp.up_proj.weight"), &l.ff_up_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.mlp.down_proj.weight"), &l.ff_down_proj);
+        }
+        let mut map = BTreeMap::new();
+        for (name, shape, bytes) in &raw_bufs {
+            map.insert(name.as_str(), TensorView::new(StDtype::BF16, shape.clone(), bytes).unwrap());
+        }
+        let serialized = safetensors::tensor::serialize(map, None).unwrap();
+        std::fs::write(dir.path().join("model.safetensors"), serialized).unwrap();
+
+        let ids = [0usize, 1, 2, 3];
+        let cpu_draft = GlimmerDraftBody::load_from_dir(dir.path(), cfg.clone(), &ids).unwrap();
+        let vk_draft = GlimmerDraftBody::load_from_dir_on(
+            dir.path(),
+            cfg.clone(),
+            &ids,
+            GlimmerBackend::Vulkan(&vk),
+        )
+        .unwrap();
+        if vk.can_adopt_bytes(1024) {
+            assert_eq!(vk.resident_slab_count(), ids.len() + 1);
+        }
+        let embeds: Vec<f64> = (0..4 * cfg.hidden_size)
+            .map(|i| ((i % 19) as f64 - 9.0) * 0.05)
+            .collect();
+        let c_out = forward_solospec_draft(
+            &cpu_draft,
+            None,
+            0,
+            &embeds,
+            4,
+            BlockMaskMode::BidirectionalBlock,
+            None,
+            None,
+            GlimmerBackend::Cpu,
+        )
+        .unwrap();
+        let v_out = forward_solospec_draft(
+            &vk_draft,
+            None,
+            0,
+            &embeds,
+            4,
+            BlockMaskMode::BidirectionalBlock,
+            None,
+            None,
+            GlimmerBackend::Vulkan(&vk),
+        )
+        .unwrap();
+        let max_err = c_out
+            .capped_logits()
+            .iter()
+            .zip(v_out.capped_logits())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_err < 1e-4, "stream-loaded vk draft max_err={max_err:.3e}");
     }
 }

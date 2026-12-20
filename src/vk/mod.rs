@@ -67,6 +67,9 @@ pub mod spv {
     pub const GLIMMER_BF16_MM_DX_REDUCE: &[u8] = spv!("glimmer_bf16_mm_dx_reduce");
     pub const GLIMMER_BF16_MM_T_TILE: &[u8] = spv!("glimmer_bf16_mm_t_tile");
     pub const GLIMMER_BF16_MM_DX_TILE: &[u8] = spv!("glimmer_bf16_mm_dx_tile");
+    pub const GLIMMER_HEAD_SOFTCAP_ARGMAX: &[u8] = spv!("glimmer_head_softcap_argmax");
+    pub const GLIMMER_HEAD_LOSS_STATS: &[u8] = spv!("glimmer_head_loss_stats");
+    pub const GLIMMER_HEAD_LOSS_GRAD: &[u8] = spv!("glimmer_head_loss_grad");
 }
 
 /// The one device (P4's `Gpu`), opened once, with M2's buffers, pipelines and recorder on it.

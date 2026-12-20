@@ -11,7 +11,9 @@ use anyhow::{Context, Result};
 use safetensors::tensor::{Dtype as StDtype, TensorView};
 use serde::{Deserialize, Serialize};
 
-use crate::glimmer::body::{GlimmerBackend, GlimmerBody, GlimmerLora, GlimmerLoraGrads};
+use crate::glimmer::body::{
+    par_for, parallel_workers, GlimmerBackend, GlimmerBody, GlimmerLora, GlimmerLoraGrads,
+};
 use crate::glimmer::cache::{CachedHiddenRow, GlimmerTail};
 use crate::glimmer::orth::OrthSubspace;
 
@@ -96,15 +98,54 @@ impl GlimmerAdamW {
         let bc1 = 1.0 - b1.powf(t);
         let bc2 = 1.0 - b2.powf(t);
 
-        let mut norm_sq = 0.0f64;
-        for lg in &grads.layers {
-            for opt in [&lg.q, &lg.k, &lg.v, &lg.gate, &lg.o, &lg.ff_gate, &lg.ff_up, &lg.ff_down] {
-                if let Some(g) = opt {
-                    norm_sq += g.a.iter().map(|&v| v * v).sum::<f64>();
-                    norm_sq += g.b.iter().map(|&v| v * v).sum::<f64>();
+        let total_params: usize = grads
+            .layers
+            .iter()
+            .map(|lg| {
+                [&lg.q, &lg.k, &lg.v, &lg.gate, &lg.o, &lg.ff_gate, &lg.ff_up, &lg.ff_down]
+                    .into_iter()
+                    .filter_map(|o| o.as_ref().map(|g| g.a.len() + g.b.len()))
+                    .sum::<usize>()
+            })
+            .sum();
+        let n_workers = parallel_workers(total_params, grads.layers.len(), 262_144);
+        let norm_sq: f64 = if n_workers <= 1 {
+            grads
+                .layers
+                .iter()
+                .map(|lg| {
+                    let mut s = 0.0f64;
+                    for opt in [&lg.q, &lg.k, &lg.v, &lg.gate, &lg.o, &lg.ff_gate, &lg.ff_up, &lg.ff_down] {
+                        if let Some(g) = opt {
+                            s += g.a.iter().map(|&v| v * v).sum::<f64>();
+                            s += g.b.iter().map(|&v| v * v).sum::<f64>();
+                        }
+                    }
+                    s
+                })
+                .sum()
+        } else {
+            let chunk = grads.layers.len().div_ceil(n_workers);
+            let n_ch = grads.layers.len().div_ceil(chunk);
+            let mut partials = vec![0.0f64; n_ch];
+            let p_ptr = partials.as_mut_ptr() as usize;
+            let gl = &grads.layers;
+            par_for(n_ch, |wi| {
+                let l0 = wi * chunk;
+                let l1 = (l0 + chunk).min(gl.len());
+                let mut s = 0.0f64;
+                for lg in &gl[l0..l1] {
+                    for opt in [&lg.q, &lg.k, &lg.v, &lg.gate, &lg.o, &lg.ff_gate, &lg.ff_up, &lg.ff_down] {
+                        if let Some(g) = opt {
+                            s += g.a.iter().map(|&v| v * v).sum::<f64>();
+                            s += g.b.iter().map(|&v| v * v).sum::<f64>();
+                        }
+                    }
                 }
-            }
-        }
+                unsafe { *(p_ptr as *mut f64).add(wi) = s };
+            });
+            partials.into_iter().sum()
+        };
         let gnorm = norm_sq.sqrt();
         let clip_scale = if cfg.grad_clip > 0.0 && gnorm > cfg.grad_clip {
             cfg.grad_clip / gnorm
@@ -112,12 +153,9 @@ impl GlimmerAdamW {
             1.0
         };
 
-        for ((ll, lg), lm) in lora
-            .layers
-            .iter_mut()
-            .zip(&grads.layers)
-            .zip(&mut self.layers)
-        {
+        let apply_layer = |ll: &mut crate::glimmer::body::LayerLora,
+                           lg: &crate::glimmer::body::LayerLoraGrads,
+                           lm: &mut [Option<MatMoments>; 8]| {
             let pairs = [
                 (&mut ll.q, &lg.q),
                 (&mut ll.k, &lg.k),
@@ -134,6 +172,38 @@ impl GlimmerAdamW {
                     update_slice(&mut mat.b, &g.b, &mut st.mb, &mut st.vb, clip_scale, cfg, b1, b2, bc1, bc2);
                 }
             }
+        };
+        if n_workers <= 1 {
+            for ((ll, lg), lm) in lora
+                .layers
+                .iter_mut()
+                .zip(&grads.layers)
+                .zip(&mut self.layers)
+            {
+                apply_layer(ll, lg, lm);
+            }
+        } else {
+            let chunk = lora.layers.len().div_ceil(n_workers);
+            let n_ch = lora.layers.len().div_ceil(chunk);
+            let ll_ptr = lora.layers.as_mut_ptr() as usize;
+            let lm_ptr = self.layers.as_mut_ptr() as usize;
+            let lg_ref = &grads.layers;
+            par_for(n_ch, |wi| {
+                let l0 = wi * chunk;
+                let l1 = (l0 + chunk).min(lg_ref.len());
+                let llc = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (ll_ptr as *mut crate::glimmer::body::LayerLora).add(l0),
+                        l1 - l0,
+                    )
+                };
+                let lmc = unsafe {
+                    std::slice::from_raw_parts_mut((lm_ptr as *mut [Option<MatMoments>; 8]).add(l0), l1 - l0)
+                };
+                for ((ll, lg), lm) in llc.iter_mut().zip(&lg_ref[l0..l1]).zip(lmc.iter_mut()) {
+                    apply_layer(ll, lg, lm);
+                }
+            });
         }
     }
 }
