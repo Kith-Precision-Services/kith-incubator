@@ -4813,10 +4813,10 @@ pub fn run_cached_solospec_sit_with_fusion(
             };
             if let Some(c) = vk_c {
                 eprintln!(
-                    "glimmer-solospec-sit(profile-sub) step={step} fwd(mm={:.1} head={:.1} attn={:.1} lora={:.1} norm={:.1}) bwd(mm={:.1} head={:.1} attn={:.1} lora={:.1} norm={:.1}) vk(disp={} w_up={} cvt={:.1}ms carry_gpu={:.1}ms)",
+                    "glimmer-solospec-sit(profile-sub) step={step} fwd(mm={:.1} head={:.1} attn={:.1} lora={:.1} norm={:.1}) bwd(mm={:.1} head={:.1} attn={:.1} lora={:.1} norm={:.1}) vk(disp={} w_up={} t={} cm={} cvt={:.1}ms carry_gpu={:.1}ms)",
                     p.fwd_mm_ms, p.fwd_head_ms, p.fwd_attn_ms, p.fwd_lora_ms, p.fwd_norm_ms,
                     p.bwd_mm_ms, p.bwd_head_ms, p.bwd_attn_ms, p.bwd_lora_ms, p.bwd_norm_ms,
-                    c.dispatches, c.weight_uploads, c.cvt_ms, c.carry_gpu_ms
+                    c.dispatches, c.weight_uploads, c.last_t, u8::from(c.cm_active), c.cvt_ms, c.carry_gpu_ms
                 );
             } else {
                 eprintln!(

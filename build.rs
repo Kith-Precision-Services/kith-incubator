@@ -87,7 +87,7 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
         "grouped", "grouped_mm", "grouped_dw", "head", "expert_fold", "cvt16",
         "attn_tile", "attn_tile_bwd", "matmul_bf16u16_f32",
         "glimmer_bf16_mm_t_skinny", "glimmer_bf16_mm_dx_skinny", "glimmer_bf16_mm_dx_reduce",
-        "glimmer_bf16_mm_t_tile", "glimmer_bf16_mm_t_r32", "glimmer_bf16_mm_dx_tile", "glimmer_bf16_mm_dx_r32",
+        "glimmer_bf16_mm_t_tile", "glimmer_bf16_mm_dx_tile",
         "glimmer_head_softcap_argmax", "glimmer_head_loss_stats", "glimmer_head_loss_grad",
         "glimmer_head_softcap_partial", "glimmer_head_softcap_reduce",
         "glimmer_head_stats_partial", "glimmer_head_stats_reduce",
@@ -104,7 +104,13 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
     for name in DP {
         jobs.push((name.to_string(), format!("{name}_dp"), true));
     }
-    for name in ["attn_cm", "attn_cm_bwd", "mm_cm_bf16"] {
+    for name in [
+        "attn_cm",
+        "attn_cm_bwd",
+        "mm_cm_bf16",
+        "glimmer_bf16_mm_t_cm",
+        "glimmer_bf16_mm_dx_cm",
+    ] {
         let out = out_dir.join(format!("{name}.spv"));
         if !cm_bf16 {
             std::fs::write(&out, []).unwrap();

@@ -66,9 +66,9 @@ pub mod spv {
     pub const GLIMMER_BF16_MM_DX_SKINNY: &[u8] = spv!("glimmer_bf16_mm_dx_skinny");
     pub const GLIMMER_BF16_MM_DX_REDUCE: &[u8] = spv!("glimmer_bf16_mm_dx_reduce");
     pub const GLIMMER_BF16_MM_T_TILE: &[u8] = spv!("glimmer_bf16_mm_t_tile");
-    pub const GLIMMER_BF16_MM_T_R32: &[u8] = spv!("glimmer_bf16_mm_t_r32");
+    pub const GLIMMER_BF16_MM_T_CM: &[u8] = spv!("glimmer_bf16_mm_t_cm");
     pub const GLIMMER_BF16_MM_DX_TILE: &[u8] = spv!("glimmer_bf16_mm_dx_tile");
-    pub const GLIMMER_BF16_MM_DX_R32: &[u8] = spv!("glimmer_bf16_mm_dx_r32");
+    pub const GLIMMER_BF16_MM_DX_CM: &[u8] = spv!("glimmer_bf16_mm_dx_cm");
     pub const GLIMMER_HEAD_SOFTCAP_ARGMAX: &[u8] = spv!("glimmer_head_softcap_argmax");
     pub const GLIMMER_HEAD_SOFTCAP_PARTIAL: &[u8] = spv!("glimmer_head_softcap_partial");
     pub const GLIMMER_HEAD_SOFTCAP_REDUCE: &[u8] = spv!("glimmer_head_softcap_reduce");
