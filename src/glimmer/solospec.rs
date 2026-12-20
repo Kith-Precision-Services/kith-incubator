@@ -40,6 +40,9 @@ use crate::glimmer::config::GlimmerConfig;
 use crate::glimmer::load::ShardedSafetensors;
 use crate::glimmer::orth::load_lora_safetensors;
 use crate::glimmer::sit::{save_lora_safetensors, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
+use crate::glimmer::tail_fusion::{
+    sibling_fusion_path, GlimmerTailFusion, TailFusionAdamW, TailFusionGrads, TAIL_FUSION_FILE,
+};
 use crate::glimmer::vk_mm::GlimmerVkHeadLogits;
 use crate::lora::gguf::{self, TypedTensor, Value, TYPE_F32};
 use crate::lora::peft::{PeftAdapter, PeftConfig};
@@ -72,6 +75,10 @@ pub enum BlockMaskMode {
     BidirectionalBlock,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Complete SoloSpec configuration written to `solospec_config.json` and GGUF KV metadata.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GlimmerSoloSpecConfig {
@@ -99,6 +106,12 @@ pub struct GlimmerSoloSpecConfig {
     pub target_projections: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub draft_layer_ids: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tap_layers: Vec<usize>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub fusion_dim: usize,
+    #[serde(default)]
+    pub tail_fusion: bool,
 }
 
 impl GlimmerSoloSpecConfig {
@@ -130,8 +143,17 @@ impl GlimmerSoloSpecConfig {
         if targets.gate {
             target_projections.push("attn_gate".to_string());
         }
+        if targets.ff_gate {
+            target_projections.push("ffn_gate".to_string());
+        }
+        if targets.ff_up {
+            target_projections.push("ffn_up".to_string());
+        }
+        if targets.ff_down {
+            target_projections.push("ffn_down".to_string());
+        }
         if target_projections.is_empty() {
-            bail!("SoloSpec requires at least one attention projection target");
+            bail!("SoloSpec requires at least one projection target");
         }
         let out = Self {
             format_version: SOLOSPEC_FORMAT_VERSION,
@@ -157,6 +179,9 @@ impl GlimmerSoloSpecConfig {
             lora_alpha: alpha,
             target_projections,
             draft_layer_ids,
+            tap_layers: Vec::new(),
+            fusion_dim: 0,
+            tail_fusion: false,
         };
         out.validate(cfg.num_hidden_layers)?;
         Ok(out)
@@ -789,8 +814,10 @@ struct DraftLayerCache {
     gated: Vec<f64>,
     ao: Vec<f64>,
     ffn_inp: Vec<f64>,
+    fn_in: Vec<f64>,
     fg: Vec<f64>,
     fu: Vec<f64>,
+    fm: Vec<f64>,
     fo: Vec<f64>,
 }
 
@@ -1277,14 +1304,30 @@ fn forward_solospec_draft_batch_inner(
         let ffn_inp = par_add_vec(&inp_sa, &ao_norm);
 
         let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, total_t, h);
-        let fg = layer.ff_gate_proj.matmul_t_on(&fn_in, total_t, backend)?;
-        let fu = layer.ff_up_proj.matmul_t_on(&fn_in, total_t, backend)?;
+        let mut fg = layer.ff_gate_proj.matmul_t_on(&fn_in, total_t, backend)?;
+        let mut fu = layer.ff_up_proj.matmul_t_on(&fn_in, total_t, backend)?;
+        for src in [ll, kl].into_iter().flatten() {
+            if let Some(m) = &src.ff_gate {
+                m.add_forward(&fn_in, total_t, &mut fg);
+            }
+            if let Some(m) = &src.ff_up {
+                m.add_forward(&fn_in, total_t, &mut fu);
+            }
+        }
         let fm = par_swiglu_fwd(&fg, &fu);
-        let fo = layer.ff_down_proj.matmul_t_on(&fm, total_t, backend)?;
+        let mut fo = layer.ff_down_proj.matmul_t_on(&fm, total_t, backend)?;
+        for src in [ll, kl].into_iter().flatten() {
+            if let Some(m) = &src.ff_down {
+                m.add_forward(&fm, total_t, &mut fo);
+            }
+        }
         let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, total_t, h);
         x = par_add_vec(&ffn_inp, &fo_norm);
 
         if keep_bwd_cache {
+            let need_mlp_in = [ll, kl].into_iter().flatten().any(|s| {
+                s.ff_gate.is_some() || s.ff_up.is_some() || s.ff_down.is_some()
+            });
             layer_caches.push(DraftLayerCache {
                 phys_layer: phys_l,
                 inp_sa,
@@ -1299,8 +1342,10 @@ fn forward_solospec_draft_batch_inner(
                 gated,
                 ao,
                 ffn_inp,
+                fn_in: if need_mlp_in { fn_in } else { Vec::new() },
                 fg,
                 fu,
+                fm: if need_mlp_in { fm } else { Vec::new() },
                 fo,
             });
         }
@@ -1484,13 +1529,38 @@ fn backward_solospec_draft_from_dh(
     keep_lora: Option<&GlimmerLora>,
     backend: GlimmerBackend<'_>,
 ) -> Result<GlimmerLoraGrads> {
+    let (grads, _) = backward_solospec_draft_from_dh_with_dx0(
+        draft,
+        cache,
+        act_dst_rows,
+        d_act_h,
+        lora,
+        keep_lora,
+        backend,
+        false,
+    )?;
+    Ok(grads)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backward_solospec_draft_from_dh_with_dx0(
+    draft: &GlimmerDraftBody,
+    cache: &DraftForwardCache,
+    act_dst_rows: &[usize],
+    d_act_h: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+    want_dx0: bool,
+) -> Result<(GlimmerLoraGrads, Option<Vec<f64>>)> {
     let cfg = &draft.cfg;
     let total_t = cache.total_t;
     let n_items = cache.block_lens.len();
     let h = cfg.hidden_size;
     let mut grads = GlimmerLoraGrads::zeros_like(lora);
     if act_dst_rows.is_empty() {
-        return Ok(grads);
+        let z = want_dx0.then(|| vec![0.0f64; total_t * h]);
+        return Ok((grads, z));
     }
     let mut d_h = vec![0.0f64; total_t * h];
     for (ai_idx, &abs_row) in act_dst_rows.iter().enumerate() {
@@ -1508,12 +1578,13 @@ fn backward_solospec_draft_from_dh(
         &mut d_x,
     );
 
-    let first_trainable_idx = cache
-        .layers
-        .iter()
-        .position(|lc| lora.layers[lc.phys_layer].has_any());
-    let Some(first_idx) = first_trainable_idx else {
-        return Ok(grads);
+    let first_idx = if want_dx0 {
+        0
+    } else {
+        match cache.layers.iter().position(|lc| lora.layers[lc.phys_layer].has_any()) {
+            Some(i) => i,
+            None => return Ok((grads, None)),
+        }
     };
 
     let n_heads = cfg.num_attention_heads;
@@ -1544,12 +1615,30 @@ fn backward_solospec_draft_from_dh(
 
         let mut d_fm = vec![0.0f64; total_t * inter];
         layer.ff_down_proj.matmul_add_dx_on(&d_fo, total_t, &mut d_fm, backend)?;
+        if let (Some(a), Some(g)) = (&ll.ff_down, &mut lg.ff_down) {
+            a.backward(&lc.fm, &d_fo, total_t, &mut d_fm, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.ff_down.as_ref()) {
+            backward_dx_only(a, &lc.fm, &d_fo, &mut d_fm);
+        }
 
         let (d_fg, d_fu) = par_swiglu_bwd(&lc.fg, &lc.fu, &d_fm);
 
         let mut d_fn_in = vec![0.0f64; total_t * h];
         layer.ff_gate_proj.matmul_add_dx_on(&d_fg, total_t, &mut d_fn_in, backend)?;
         layer.ff_up_proj.matmul_add_dx_on(&d_fu, total_t, &mut d_fn_in, backend)?;
+        if let (Some(a), Some(g)) = (&ll.ff_gate, &mut lg.ff_gate) {
+            a.backward(&lc.fn_in, &d_fg, total_t, &mut d_fn_in, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.ff_gate.as_ref()) {
+            backward_dx_only(a, &lc.fn_in, &d_fg, &mut d_fn_in);
+        }
+        if let (Some(a), Some(g)) = (&ll.ff_up, &mut lg.ff_up) {
+            a.backward(&lc.fn_in, &d_fu, total_t, &mut d_fn_in, g);
+        }
+        if let Some(a) = kl.and_then(|k| k.ff_up.as_ref()) {
+            backward_dx_only(a, &lc.fn_in, &d_fu, &mut d_fn_in);
+        }
         rms_norm_backward(&lc.ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, total_t, h, &d_fn_in, &mut d_ffn_inp);
 
         let mut d_ao = vec![0.0f64; total_t * h];
@@ -1778,7 +1867,7 @@ fn backward_solospec_draft_from_dh(
         d_x = d_inp_sa;
     }
 
-    Ok(grads)
+    Ok((grads, want_dx0.then_some(d_x)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1798,6 +1887,10 @@ pub struct TeacherCacheRowMeta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TeacherCacheMeta {
     pub draft_layer_ids: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tap_layer_ids: Vec<usize>,
+    #[serde(default)]
+    pub hidden_size: usize,
     pub top_k: usize,
     pub kv_dim: usize,
     pub rows: Vec<TeacherCacheRowMeta>,
@@ -1879,10 +1972,33 @@ impl GlimmerTeacherCache {
             .collect();
         Ok((ids, probs))
     }
+
+    /// Load the concatenated `[tap_layer_ids.len() * hidden_size]` BF16 verifier hidden states
+    /// at sequence position `pos` as `f64`.
+    pub fn load_row_htap_vec(&self, row_idx: usize, pos: usize) -> Result<Vec<f64>> {
+        if self.meta.tap_layer_ids.is_empty() || self.meta.hidden_size == 0 {
+            bail!("teacher cache does not contain tapped hidden states (`--tap-layers`)");
+        }
+        let h = self.meta.hidden_size;
+        let mut out = Vec::with_capacity(self.meta.tap_layer_ids.len() * h);
+        let row_bytes = h * 2;
+        let byte_off = pos * row_bytes;
+        for &l in &self.meta.tap_layer_ids {
+            let (_, shape, bytes) = self.tensor_slice(&format!("r.{row_idx}.htap.{l}"))?;
+            if shape.len() != 2 || shape[1] != h || byte_off + row_bytes > bytes.len() {
+                bail!("row {row_idx} tap layer {l}: invalid htap shape {shape:?} for pos={pos}");
+            }
+            for c in bytes[byte_off..byte_off + row_bytes].chunks_exact(2) {
+                out.push(bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32() as f64);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Stream the 52-layer model one layer at a time to build a compact SoloSpec teacher cache
-/// (`k, v` BF16 for `draft_layer_ids` + top-K teacher probabilities at supervised positions).
+/// (`k, v` BF16 for `draft_layer_ids`, optional `htap` BF16 hidden states for `tap_layer_ids`,
+/// and top-K teacher probabilities at supervised positions).
 #[allow(clippy::too_many_arguments)]
 pub fn build_solospec_teacher_cache(
     model_dir: &Path,
@@ -1895,8 +2011,38 @@ pub fn build_solospec_teacher_cache(
     out_dir: &Path,
     backend: GlimmerBackend<'_>,
 ) -> Result<TeacherCacheMeta> {
+    build_solospec_teacher_cache_with_taps(
+        model_dir,
+        cfg,
+        rows,
+        draft_layer_ids,
+        &[],
+        top_k,
+        max_turn_tokens,
+        keep_lora,
+        out_dir,
+        backend,
+    )
+}
+
+/// Stream the model one layer at a time to build a SoloSpec teacher cache that also captures
+/// verifier residual hidden states at `tap_layer_ids` (for House Tail Hidden-Fusion SoloSpec).
+#[allow(clippy::too_many_arguments)]
+pub fn build_solospec_teacher_cache_with_taps(
+    model_dir: &Path,
+    cfg: &GlimmerConfig,
+    rows: &[GlimmerSitRow],
+    draft_layer_ids: &[usize],
+    tap_layer_ids: &[usize],
+    top_k: usize,
+    max_turn_tokens: Option<usize>,
+    keep_lora: Option<&GlimmerLora>,
+    out_dir: &Path,
+    backend: GlimmerBackend<'_>,
+) -> Result<TeacherCacheMeta> {
     cfg.validate()?;
     validate_draft_layer_ids(draft_layer_ids, cfg.num_hidden_layers)?;
+    validate_draft_layer_ids(tap_layer_ids, cfg.num_hidden_layers)?;
     if rows.is_empty() {
         bail!("cannot build solospec teacher cache from empty rows");
     }
@@ -1911,6 +2057,10 @@ pub fn build_solospec_teacher_cache(
     let mut is_draft_layer = vec![false; cfg.num_hidden_layers];
     for &l in &active_ids {
         is_draft_layer[l] = true;
+    }
+    let mut is_tap_layer = vec![false; cfg.num_hidden_layers];
+    for &l in tap_layer_ids {
+        is_tap_layer[l] = true;
     }
 
     // Compute supervised spans [p0 .. end_pos) per row.
@@ -2127,11 +2277,21 @@ pub fn build_solospec_teacher_cache(
             let fo = layer.ff_down_proj.matmul_t_on(&fm, total_t, backend)?;
             let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, total_t, h);
 
+            let capture_tap = is_tap_layer[l];
             let mut off = 0usize;
             for (local_i, &t) in lens.iter().enumerate() {
                 let dst = &mut states[start + local_i];
                 for idx in 0..t * h {
                     dst[idx] = ffn_inp[off * h + idx] + fo_norm[off * h + idx];
+                }
+                if capture_tap {
+                    let ri = start + local_i;
+                    let cap_len = (p0s[ri] + n_poss[ri]).min(t);
+                    let mut hb = Vec::with_capacity(cap_len * h * 2);
+                    for &val in &dst[..cap_len * h] {
+                        hb.extend_from_slice(&bf16::from_f32(val as f32).to_bits().to_le_bytes());
+                    }
+                    raw_tensors.push((format!("r.{ri}.htap.{l}"), StDtype::BF16, vec![cap_len, h], hb));
                 }
                 off += t;
             }
@@ -2218,6 +2378,8 @@ pub fn build_solospec_teacher_cache(
     safetensors::serialize_to_file(views, None, &out_dir.join("solospec_cache.safetensors"))?;
     let meta = TeacherCacheMeta {
         draft_layer_ids: active_ids,
+        tap_layer_ids: tap_layer_ids.to_vec(),
+        hidden_size: h,
         top_k: k_keep,
         kv_dim: kvd,
         rows: row_metas,
@@ -2484,17 +2646,32 @@ pub fn export_glimmer_solospec_peft(
     dir: &Path,
     base_model: &str,
 ) -> Result<()> {
+    export_glimmer_solospec_peft_with_fusion(lora, None, spec_cfg, dir, base_model)
+}
+
+/// Export a Muse SoloSpec `GlimmerLora` (attn + optional MLP targets) plus optional
+/// `GlimmerTailFusion` (`tail_fusion.safetensors`) to a PEFT directory.
+pub fn export_glimmer_solospec_peft_with_fusion(
+    lora: &GlimmerLora,
+    fusion: Option<&GlimmerTailFusion>,
+    spec_cfg: &GlimmerSoloSpecConfig,
+    dir: &Path,
+    base_model: &str,
+) -> Result<()> {
     let mut target_modules: Vec<String> = Vec::new();
     let mut layers_set: Vec<usize> = Vec::new();
     let mut modules: BTreeMap<String, (Mat, Mat)> = BTreeMap::new();
 
     for (l, ll) in lora.layers.iter().enumerate() {
-        for (leaf, opt) in [
-            ("q_proj", &ll.q),
-            ("k_proj", &ll.k),
-            ("v_proj", &ll.v),
-            ("gate_proj", &ll.gate),
-            ("o_proj", &ll.o),
+        for (sub, leaf, opt) in [
+            ("self_attn", "q_proj", &ll.q),
+            ("self_attn", "k_proj", &ll.k),
+            ("self_attn", "v_proj", &ll.v),
+            ("self_attn", "gate_proj", &ll.gate),
+            ("self_attn", "o_proj", &ll.o),
+            ("mlp", "gate_proj", &ll.ff_gate),
+            ("mlp", "up_proj", &ll.ff_up),
+            ("mlp", "down_proj", &ll.ff_down),
         ] {
             let Some(m) = opt else { continue };
             if !target_modules.iter().any(|t| t == leaf) {
@@ -2503,7 +2680,7 @@ pub fn export_glimmer_solospec_peft(
             if !layers_set.contains(&l) {
                 layers_set.push(l);
             }
-            let mod_name = format!("model.language_model.layers.{l}.self_attn.{leaf}");
+            let mod_name = format!("model.language_model.layers.{l}.{sub}.{leaf}");
             let a_mat = Mat::from_vec(m.rank, m.in_dim, m.a.clone())
                 .map_err(|e| anyhow::anyhow!("{mod_name} A: {e}"))?;
             let b_mat = Mat::from_vec(m.out_dim, m.rank, m.b.clone())
@@ -2534,6 +2711,9 @@ pub fn export_glimmer_solospec_peft(
     };
     peft.write(dir)
         .map_err(|e| anyhow::anyhow!("write PEFT {}: {e}", dir.display()))?;
+    if let Some(f) = fusion {
+        f.save_safetensors(&dir.join(TAIL_FUSION_FILE))?;
+    }
     std::fs::write(dir.join(SOLOSPEC_CONFIG_FILE), spec_cfg.to_json()?)?;
     Ok(())
 }
@@ -2543,6 +2723,15 @@ pub fn import_glimmer_solospec_peft(
     dir: &Path,
     cfg: &GlimmerConfig,
 ) -> Result<(GlimmerLora, GlimmerSoloSpecConfig)> {
+    let (lora, _, spec_cfg) = import_glimmer_solospec_peft_with_fusion(dir, cfg)?;
+    Ok((lora, spec_cfg))
+}
+
+/// Import a Muse SoloSpec PEFT directory and optional `tail_fusion.safetensors`.
+pub fn import_glimmer_solospec_peft_with_fusion(
+    dir: &Path,
+    cfg: &GlimmerConfig,
+) -> Result<(GlimmerLora, Option<GlimmerTailFusion>, GlimmerSoloSpecConfig)> {
     let spec_txt = std::fs::read_to_string(dir.join(SOLOSPEC_CONFIG_FILE))
         .with_context(|| format!("read {}", dir.join(SOLOSPEC_CONFIG_FILE).display()))?;
     let spec_cfg = GlimmerSoloSpecConfig::from_json(&spec_txt)?;
@@ -2554,7 +2743,13 @@ pub fn import_glimmer_solospec_peft(
         cfg,
         peft_cfg.lora_alpha as f64,
     )?;
-    Ok((lora, spec_cfg))
+    let fusion_path = dir.join(TAIL_FUSION_FILE);
+    let fusion = if fusion_path.is_file() {
+        Some(GlimmerTailFusion::load_safetensors(&fusion_path, cfg.rms_norm_eps)?)
+    } else {
+        None
+    };
+    Ok((lora, fusion, spec_cfg))
 }
 
 /// Export a Muse SoloSpec `GlimmerLora` to an Annul-compatible GGUF v3 LoRA sidecar
@@ -2562,6 +2757,17 @@ pub fn import_glimmer_solospec_peft(
 /// `solospec.draft_layer_ids`), matching `SoloSpecAdapter::load_from_gguf` in `vellum_solospec.hpp`.
 pub fn export_glimmer_solospec_gguf(
     lora: &GlimmerLora,
+    spec_cfg: &GlimmerSoloSpecConfig,
+    path: &Path,
+) -> Result<String> {
+    export_glimmer_solospec_gguf_with_fusion(lora, None, spec_cfg, path)
+}
+
+/// Export a Muse SoloSpec adapter (attn + optional MLP LoRA targets) and optional
+/// `GlimmerTailFusion` weights + KV metadata into a single GGUF v3 sidecar.
+pub fn export_glimmer_solospec_gguf_with_fusion(
+    lora: &GlimmerLora,
+    fusion: Option<&GlimmerTailFusion>,
     spec_cfg: &GlimmerSoloSpecConfig,
     path: &Path,
 ) -> Result<String> {
@@ -2598,6 +2804,19 @@ pub fn export_glimmer_solospec_gguf(
             Value::U32Array(spec_cfg.draft_layer_ids.iter().map(|&l| l as u32).collect()),
         ));
     }
+    if spec_cfg.tail_fusion || fusion.is_some() {
+        kv.push(("solospec.tail_fusion".to_string(), Value::Bool(true)));
+        if !spec_cfg.tap_layers.is_empty() {
+            kv.push((
+                "solospec.tap_layers".to_string(),
+                Value::U32Array(spec_cfg.tap_layers.iter().map(|&l| l as u32).collect()),
+            ));
+        }
+        if let Some(f) = fusion {
+            kv.push(("solospec.fusion_dim".to_string(), Value::U32(f.fusion_dim as u32)));
+            kv.push(("solospec.fusion_eps".to_string(), Value::F32(f.eps as f32)));
+        }
+    }
 
     let mut tensors = Vec::new();
     for (l, ll) in lora.layers.iter().enumerate() {
@@ -2607,6 +2826,9 @@ pub fn export_glimmer_solospec_gguf(
             ("attn_v", &ll.v),
             ("attn_output", &ll.o),
             ("attn_gate", &ll.gate),
+            ("ffn_gate", &ll.ff_gate),
+            ("ffn_up", &ll.ff_up),
+            ("ffn_down", &ll.ff_down),
         ] {
             let Some(m) = opt else { continue };
             let base = format!("blk.{l}.{stem}");
@@ -2627,6 +2849,14 @@ pub fn export_glimmer_solospec_gguf(
                     m.b.clone(),
                 )
                 .map_err(|e| anyhow::anyhow!("gguf {base}.lora_b: {e}"))?,
+            );
+        }
+    }
+    if let Some(f) = fusion {
+        for (name, shape, data) in f.export_named() {
+            tensors.push(
+                TypedTensor::from_shape(name.clone(), &shape, TYPE_F32, data)
+                    .map_err(|e| anyhow::anyhow!("gguf {name}: {e}"))?,
             );
         }
     }
@@ -2668,6 +2898,9 @@ pub struct GlimmerSoloSpecSitOpts {
     pub alpha: u32,
     pub deploy_alpha: u32,
     pub draft_layer_ids: Vec<usize>,
+    pub tap_layers: Vec<usize>,
+    pub fusion_dim: usize,
+    pub tail_fusion: bool,
     pub targets: GlimmerLoraTargets,
     pub steps: usize,
     pub lr: f64,
@@ -3058,6 +3291,41 @@ pub fn run_cached_solospec_sit(
     base_label: &str,
     backend: GlimmerBackend<'_>,
 ) -> Result<(GlimmerLora, GlimmerSoloSpecConfig, GlimmerSoloSpecReport)> {
+    let (lora, _, spec_cfg, rep) = run_cached_solospec_sit_with_fusion(
+        draft,
+        tcache,
+        train_indices,
+        val_indices,
+        opts,
+        resume_lora,
+        None,
+        keep_lora,
+        out_peft,
+        out_gguf,
+        base_label,
+        backend,
+    )?;
+    Ok((lora, spec_cfg, rep))
+}
+
+/// Fast streamed-teacher-cache SoloSpec training with optional House Tail Hidden-Fusion
+/// (`GlimmerTailFusion`, tapping verifier residual states at `pos - 1` into tail layers `48..=51`
+/// while reusing the verifier's existing tail-layer prefix KV cache).
+#[allow(clippy::too_many_arguments)]
+pub fn run_cached_solospec_sit_with_fusion(
+    draft: &GlimmerDraftBody,
+    tcache: &GlimmerTeacherCache,
+    train_indices: &[usize],
+    val_indices: &[usize],
+    opts: &GlimmerSoloSpecSitOpts,
+    resume_lora: Option<GlimmerLora>,
+    resume_fusion: Option<GlimmerTailFusion>,
+    keep_lora: Option<&GlimmerLora>,
+    out_peft: Option<&Path>,
+    out_gguf: Option<&Path>,
+    base_label: &str,
+    backend: GlimmerBackend<'_>,
+) -> Result<(GlimmerLora, Option<GlimmerTailFusion>, GlimmerSoloSpecConfig, GlimmerSoloSpecReport)> {
     if train_indices.is_empty() {
         bail!("train_indices must not be empty");
     }
@@ -3078,6 +3346,52 @@ pub fn run_cached_solospec_sit(
     spec_cfg.lambda_ce = opts.loss_cfg.lambda_ce;
     spec_cfg.gamma = opts.loss_cfg.gamma;
 
+    let mut fusion: Option<GlimmerTailFusion> = if opts.tail_fusion {
+        let tap_ids = if opts.tap_layers.is_empty() {
+            tcache.meta.tap_layer_ids.clone()
+        } else {
+            opts.tap_layers.clone()
+        };
+        if tap_ids.is_empty() {
+            bail!("--tail-fusion requires tapped hidden states (`--tap-layers` in teacher cache)");
+        }
+        if tcache.meta.tap_layer_ids != tap_ids {
+            bail!(
+                "requested tap_layers {:?} does not match cached tap_layer_ids {:?}",
+                tap_ids,
+                tcache.meta.tap_layer_ids
+            );
+        }
+        let f = match resume_fusion {
+            Some(loaded) => {
+                if loaded.num_taps != tap_ids.len() || loaded.hidden_size != draft.cfg.hidden_size {
+                    bail!(
+                        "resumed tail fusion shape mismatch: got taps={} hidden={}, expected taps={} hidden={}",
+                        loaded.num_taps,
+                        loaded.hidden_size,
+                        tap_ids.len(),
+                        draft.cfg.hidden_size
+                    );
+                }
+                loaded
+            }
+            None => GlimmerTailFusion::init(
+                tap_ids.len(),
+                draft.cfg.hidden_size,
+                opts.fusion_dim.max(64),
+                opts.block_size,
+                draft.cfg.rms_norm_eps,
+                opts.seed ^ 0x5A17_F051_0000_0001,
+            )?,
+        };
+        spec_cfg.tail_fusion = true;
+        spec_cfg.tap_layers = tap_ids;
+        spec_cfg.fusion_dim = f.fusion_dim;
+        Some(f)
+    } else {
+        None
+    };
+
     let mut lora = match resume_lora {
         Some(loaded) => loaded,
         None => GlimmerLora::init_draft_layers(
@@ -3090,6 +3404,7 @@ pub fn run_cached_solospec_sit(
         ),
     };
     let mut opt = GlimmerAdamW::zeros_like(&lora);
+    let mut fusion_opt = fusion.as_ref().map(TailFusionAdamW::zeros_like);
     let v = draft.cfg.vocab_size;
     let b = opts.block_size;
     let k_top = tcache.meta.top_k;
@@ -3110,7 +3425,9 @@ pub fn run_cached_solospec_sit(
 
     let run_rows_batched = |row_specs: &[(usize, usize, bool)],
                             lora_cur: &GlimmerLora,
+                            fusion_cur: Option<&GlimmerTailFusion>,
                             mut acc_grads: Option<&mut GlimmerLoraGrads>,
+                            mut acc_fusion: Option<&mut TailFusionGrads>,
                             row_weight: f64|
      -> Result<(f64, f64, f64, f64, f64, usize)> {
         let mut sum_loss = 0.0f64;
@@ -3169,6 +3486,25 @@ pub fn run_cached_solospec_sit(
                         &pr.prev_carry,
                     )?);
                 }
+                let fusion_cache = if let Some(f) = fusion_cur {
+                    // Causal alignment: at anchor position `pr.pos`, the verifier has only
+                    // processed tokens `0..pr.pos`, so tap hidden states from `pr.pos - 1`.
+                    let mut tap_vecs = Vec::with_capacity(active_g.len());
+                    for &g in &active_g {
+                        let pr = &prompts[g];
+                        let tv = if pr.pos > 0 {
+                            tcache.load_row_htap_vec(pr.rmeta.row_index, pr.pos - 1)?
+                        } else {
+                            vec![0.0f64; f.in_dim()]
+                        };
+                        tap_vecs.push(tv);
+                    }
+                    let (fused, fc) = f.forward_batch(&embeds_list, &tap_vecs, b)?;
+                    embeds_list = fused;
+                    Some(fc)
+                } else {
+                    None
+                };
                 let items: Vec<DraftBatchItem<'_>> = active_g
                     .iter()
                     .enumerate()
@@ -3289,8 +3625,9 @@ pub fn run_cached_solospec_sit(
                 }
 
                 if let Some(ref mut acc) = acc_grads {
+                    let want_dx0 = fusion_cache.is_some() && acc_fusion.is_some();
                     let act_refs: Vec<&[usize]> = active_lists.iter().map(Vec::as_slice).collect();
-                    let grads = match (&fcache.vk_head, backend) {
+                    let (grads, dx0_opt) = match (&fcache.vk_head, backend) {
                         (Some(vk_head), GlimmerBackend::Vulkan(vk)) => {
                             let sp_inner: Vec<Vec<&[(u32, f64)]>> = sparse_per_item
                                 .iter()
@@ -3313,7 +3650,7 @@ pub fn run_cached_solospec_sit(
                                 sum_ce += s.ce_component;
                                 sum_el += s.expected_length;
                             }
-                            backward_solospec_draft_from_dh(
+                            backward_solospec_draft_from_dh_with_dx0(
                                 draft,
                                 &fcache,
                                 &act_abs_rows,
@@ -3321,6 +3658,7 @@ pub fn run_cached_solospec_sit(
                                 lora_cur,
                                 keep_lora,
                                 backend,
+                                want_dx0,
                             )?
                         }
                         _ => {
@@ -3343,27 +3681,68 @@ pub fn run_cached_solospec_sit(
                                 sum_el += loss_out.expected_length;
                                 d_logits_list.push(loss_out.d_logits);
                             }
-                            let dl_refs: Vec<&[f64]> =
-                                d_logits_list.iter().map(Vec::as_slice).collect();
-                            backward_solospec_draft_batch(
+                            let om = draft.cfg.output_multiplier;
+                            let cap = draft.cfg.final_logit_softcapping;
+                            let mut act_dst_rows = Vec::new();
+                            let sum_n_act: usize = active_lists.iter().map(Vec::len).sum();
+                            let mut d_act_logits = vec![0.0f64; sum_n_act * v];
+                            let mut ai = 0usize;
+                            for bi in 0..active_g.len() {
+                                let base_t = fcache.offsets[bi];
+                                for &pos in &active_lists[bi] {
+                                    let abs_row = base_t + pos;
+                                    let src = &d_logits_list[bi][pos * v..(pos + 1) * v];
+                                    let cap_row = &fcache.capped_logits[abs_row * v..(abs_row + 1) * v];
+                                    let dst = &mut d_act_logits[ai * v..(ai + 1) * v];
+                                    for j in 0..v {
+                                        let mut g = src[j];
+                                        if g == 0.0 {
+                                            continue;
+                                        }
+                                        if cap > 0.0 {
+                                            let s = cap_row[j] / cap;
+                                            g *= 1.0 - s * s;
+                                        }
+                                        dst[j] = g * om;
+                                    }
+                                    act_dst_rows.push(abs_row);
+                                    ai += 1;
+                                }
+                            }
+                            let mut d_act_h = vec![0.0f64; sum_n_act * draft.cfg.hidden_size];
+                            draft.lm_head.matmul_add_dx_on(
+                                &d_act_logits,
+                                sum_n_act,
+                                &mut d_act_h,
+                                backend,
+                            )?;
+                            backward_solospec_draft_from_dh_with_dx0(
                                 draft,
                                 &fcache,
-                                &dl_refs,
-                                &act_refs,
+                                &act_dst_rows,
+                                &d_act_h,
                                 lora_cur,
                                 keep_lora,
                                 backend,
+                                want_dx0,
                             )?
                         }
                     };
                     acc.add_scaled(&grads, row_weight);
+                    if let (Some(f), Some(fc), Some(dx0), Some(ref mut fg_acc)) =
+                        (fusion_cur, fusion_cache.as_ref(), dx0_opt.as_deref(), acc_fusion.as_mut())
+                    {
+                        let mut fg_loc = f.zero_grad();
+                        f.backward(fc, dx0, &mut fg_loc);
+                        fg_acc.add_scaled(&fg_loc, row_weight);
+                    }
                 }
             }
         }
         Ok((sum_loss, sum_tv, sum_ce, sum_el, sum_acc, n_blk))
     };
 
-    let eval_fn = |indices: &[usize], lora_cur: &GlimmerLora| -> Result<Option<f64>> {
+    let eval_fn = |indices: &[usize], lora_cur: &GlimmerLora, fusion_cur: Option<&GlimmerTailFusion>| -> Result<Option<f64>> {
         if indices.is_empty() {
             return Ok(None);
         }
@@ -3371,11 +3750,11 @@ pub fn run_cached_solospec_sit(
             .iter()
             .map(|&idx| (idx, opts.pos_offset, false))
             .collect();
-        let (_, _, _, _, tot_acc, tot_blk) = run_rows_batched(&specs, lora_cur, None, 1.0)?;
+        let (_, _, _, _, tot_acc, tot_blk) = run_rows_batched(&specs, lora_cur, fusion_cur, None, None, 1.0)?;
         Ok(Some(tot_acc / tot_blk.max(1) as f64))
     };
 
-    let initial_val_mean_acc = eval_fn(val_indices, &lora)?;
+    let initial_val_mean_acc = eval_fn(val_indices, &lora, fusion.as_ref())?;
     let mut initial_loss = 0.0f64;
     let mut initial_el = 0.0f64;
     let mut initial_mean_acc = 0.0f64;
@@ -3388,6 +3767,7 @@ pub fn run_cached_solospec_sit(
 
     for step in 1..=opts.steps {
         let mut accum = GlimmerLoraGrads::zeros_like(&lora);
+        let mut fusion_accum = fusion.as_ref().map(GlimmerTailFusion::zero_grad);
         let row_w = 1.0 / ((opts.grad_accum * opts.blocks_per_prompt) as f64);
 
         // Preserve exact RNG draw order across `grad_accum` prompts before running batched ticks.
@@ -3406,8 +3786,14 @@ pub fn run_cached_solospec_sit(
                 && ((rng.next_u64() as f64) / (u64::MAX as f64)) < opts.mask_anchor_prob;
             step_specs.push((idx, off, mask_anchor));
         }
-        let (sum_loss, sum_tv, sum_ce, sum_el, sum_acc, blocks) =
-            run_rows_batched(&step_specs, &lora, Some(&mut accum), row_w)?;
+        let (sum_loss, sum_tv, sum_ce, sum_el, sum_acc, blocks) = run_rows_batched(
+            &step_specs,
+            &lora,
+            fusion.as_ref(),
+            Some(&mut accum),
+            fusion_accum.as_mut(),
+            row_w,
+        )?;
 
         let lr_step = lr_at(step as u64 - 1, opts.lr, opts.warmup_steps, opts.steps as u64);
         let scfg = GlimmerSitConfig {
@@ -3416,7 +3802,22 @@ pub fn run_cached_solospec_sit(
             weight_decay: opts.weight_decay,
             ..Default::default()
         };
-        opt.apply(&mut lora, &accum, &scfg);
+        let mut norm_sq = opt.grad_norm_sq(&accum);
+        if let Some(ref fg) = fusion_accum {
+            norm_sq += fg.norm_sq();
+        }
+        let gnorm = norm_sq.sqrt();
+        let clip_scale = if scfg.grad_clip > 0.0 && gnorm > scfg.grad_clip {
+            scfg.grad_clip / gnorm
+        } else {
+            1.0
+        };
+        opt.apply_with_clip_scale(&mut lora, &accum, &scfg, clip_scale);
+        if let (Some(ref mut f), Some(ref mut fopt), Some(ref fg)) =
+            (&mut fusion, &mut fusion_opt, &fusion_accum)
+        {
+            fopt.apply_with_clip_scale(f, fg, &scfg, clip_scale);
+        }
 
         let denom = blocks.max(1) as f64;
         final_loss = sum_loss / denom;
@@ -3436,22 +3837,74 @@ pub fn run_cached_solospec_sit(
         if opts.save_every > 0 && step % opts.save_every == 0 {
             if let Some(dir) = out_peft {
                 std::fs::create_dir_all(dir)?;
-                save_lora_safetensors(&lora, &dir.join(format!("ckpt-step-{step}.safetensors")))?;
+                let ckpt = dir.join(format!("ckpt-step-{step}.safetensors"));
+                save_lora_safetensors(&lora, &ckpt)?;
+                if let Some(ref f) = fusion {
+                    f.save_safetensors(&sibling_fusion_path(&ckpt))?;
+                }
             }
         }
     }
 
-    let final_val_mean_acc = eval_fn(val_indices, &lora)?;
-    finalize_and_export_solospec(
+    let final_val_mean_acc = eval_fn(val_indices, &lora, fusion.as_ref())?;
+    let (export_lora, spec_cfg, rep) = finalize_and_export_solospec_with_fusion(
         lora,
+        fusion.as_ref(),
         spec_cfg,
         opts,
         out_peft,
         out_gguf,
         base_label,
-        "teacher_cache",
+        if fusion.is_some() { "tail_fusion_cache" } else { "teacher_cache" },
         train_indices.len(),
         val_indices.len(),
+        initial_loss,
+        final_loss,
+        final_tv,
+        final_ce,
+        initial_el,
+        final_el,
+        initial_mean_acc,
+        final_mean_acc,
+        initial_val_mean_acc,
+        final_val_mean_acc,
+    )?;
+    Ok((export_lora, fusion, spec_cfg, rep))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_and_export_solospec(
+    lora: GlimmerLora,
+    spec_cfg: GlimmerSoloSpecConfig,
+    opts: &GlimmerSoloSpecSitOpts,
+    out_peft: Option<&Path>,
+    out_gguf: Option<&Path>,
+    base_label: &str,
+    mode: &str,
+    train_rows: usize,
+    val_rows: usize,
+    initial_loss: f64,
+    final_loss: f64,
+    final_tv: f64,
+    final_ce: f64,
+    initial_el: f64,
+    final_el: f64,
+    initial_mean_acc: f64,
+    final_mean_acc: f64,
+    initial_val_mean_acc: Option<f64>,
+    final_val_mean_acc: Option<f64>,
+) -> Result<(GlimmerLora, GlimmerSoloSpecConfig, GlimmerSoloSpecReport)> {
+    finalize_and_export_solospec_with_fusion(
+        lora,
+        None,
+        spec_cfg,
+        opts,
+        out_peft,
+        out_gguf,
+        base_label,
+        mode,
+        train_rows,
+        val_rows,
         initial_loss,
         final_loss,
         final_tv,
@@ -3466,8 +3919,9 @@ pub fn run_cached_solospec_sit(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_and_export_solospec(
+fn finalize_and_export_solospec_with_fusion(
     lora: GlimmerLora,
+    fusion: Option<&GlimmerTailFusion>,
     mut spec_cfg: GlimmerSoloSpecConfig,
     opts: &GlimmerSoloSpecSitOpts,
     out_peft: Option<&Path>,
@@ -3501,10 +3955,10 @@ fn finalize_and_export_solospec(
     };
 
     if let Some(dir) = out_peft {
-        export_glimmer_solospec_peft(&export_lora, &spec_cfg, dir, base_label)?;
+        export_glimmer_solospec_peft_with_fusion(&export_lora, fusion, &spec_cfg, dir, base_label)?;
     }
     let gguf_sha = match out_gguf {
-        Some(path) => Some(export_glimmer_solospec_gguf(&export_lora, &spec_cfg, path)?),
+        Some(path) => Some(export_glimmer_solospec_gguf_with_fusion(&export_lora, fusion, &spec_cfg, path)?),
         None => None,
     };
 
@@ -3512,7 +3966,7 @@ fn finalize_and_export_solospec(
         .layers
         .iter()
         .map(|l| {
-            [&l.q, &l.k, &l.v, &l.gate, &l.o]
+            [&l.q, &l.k, &l.v, &l.gate, &l.o, &l.ff_gate, &l.ff_up, &l.ff_down]
                 .into_iter()
                 .filter(|m| m.is_some())
                 .count()
@@ -3566,9 +4020,12 @@ pub struct GlimmerSolospecCacheCli {
     pub model_dir: PathBuf,
     #[arg(long)]
     pub rows: PathBuf,
-    /// Draft layer subset (e.g. `0,3,7,11,15,19,23,27,31,35,39,43,47,49,50,51` or `all`)
+    /// Draft layer subset (e.g. `0,3,7,11,15,19,23,27,31,35,39,43,47,49,50,51`, `48-51`, or `all`)
     #[arg(long, default_value = "all")]
     pub draft_layers: String,
+    /// Optional verifier hidden-state tap layers for House Tail Hidden-Fusion SoloSpec (e.g. `9,19,29,39,47`)
+    #[arg(long)]
+    pub tap_layers: Option<String>,
     #[arg(long, default_value_t = 64)]
     pub top_k: usize,
     #[arg(long)]
@@ -3597,6 +4054,18 @@ pub struct GlimmerSolospecSitCli {
     pub teacher_cache: Option<PathBuf>,
     #[arg(long, default_value = "all")]
     pub draft_layers: String,
+    /// Enable House Tail Hidden-Fusion SoloSpec (taps verifier hidden states into tail layers; defaults to all 8 LoRA targets)
+    #[arg(long, default_value_t = false)]
+    pub tail_fusion: bool,
+    /// Verifier residual tap layers (e.g. `9,19,29,39,47`; defaults to cached `tap_layer_ids` when `--tail-fusion` is set)
+    #[arg(long)]
+    pub tap_layers: Option<String>,
+    /// Bottleneck dimension `R` for `GlimmerTailFusion` (`[K*D -> R -> D]`)
+    #[arg(long, default_value_t = 1024)]
+    pub fusion_dim: usize,
+    /// Train all 8 attention + MLP LoRA projections instead of attention-only
+    #[arg(long, default_value_t = false)]
+    pub all_targets: bool,
     #[arg(long, default_value_t = DEFAULT_SOLOSPEC_BLOCK_SIZE)]
     pub block_size: usize,
     #[arg(long, default_value_t = DEFAULT_SOLOSPEC_VERIFY_NODES)]
@@ -3681,6 +4150,18 @@ pub struct GlimmerSolospecProbeCli {
     pub adapter: String,
     #[arg(long, default_value = "all")]
     pub draft_layers: String,
+    /// Enable House Tail Hidden-Fusion SoloSpec (taps verifier hidden states into tail layers; defaults to all 8 LoRA targets)
+    #[arg(long, default_value_t = false)]
+    pub tail_fusion: bool,
+    /// Verifier residual tap layers (e.g. `9,19,29,39,47`; defaults to cached `tap_layer_ids` when `--tail-fusion` is set)
+    #[arg(long)]
+    pub tap_layers: Option<String>,
+    /// Bottleneck dimension `R` for `GlimmerTailFusion` (`[K*D -> R -> D]`)
+    #[arg(long, default_value_t = 1024)]
+    pub fusion_dim: usize,
+    /// Train all 8 attention + MLP LoRA projections instead of attention-only
+    #[arg(long, default_value_t = false)]
+    pub all_targets: bool,
     #[arg(long, default_value_t = DEFAULT_SOLOSPEC_BLOCK_SIZE)]
     pub block_size: usize,
     #[arg(long, default_value_t = DEFAULT_MUSE_MASK_TOKEN_ID)]
@@ -3750,6 +4231,38 @@ pub fn probe_solospec_teacher_cache(
     dump_row: Option<usize>,
     backend: GlimmerBackend<'_>,
 ) -> Result<serde_json::Value> {
+    probe_solospec_teacher_cache_with_fusion(
+        draft,
+        tcache,
+        indices,
+        lora,
+        None,
+        keep_lora,
+        block_size,
+        mask_token_id,
+        pos_offset,
+        mask_anchor,
+        dump_row,
+        backend,
+    )
+}
+
+/// Evaluate per-depth SoloSpec accuracy/TV/CE/top-8 coverage with optional `GlimmerTailFusion`.
+#[allow(clippy::too_many_arguments)]
+pub fn probe_solospec_teacher_cache_with_fusion(
+    draft: &GlimmerDraftBody,
+    tcache: &GlimmerTeacherCache,
+    indices: &[usize],
+    lora: Option<&GlimmerLora>,
+    fusion: Option<&GlimmerTailFusion>,
+    keep_lora: Option<&GlimmerLora>,
+    block_size: usize,
+    mask_token_id: u32,
+    pos_offset: usize,
+    mask_anchor: bool,
+    dump_row: Option<usize>,
+    backend: GlimmerBackend<'_>,
+) -> Result<serde_json::Value> {
     let v = draft.cfg.vocab_size;
     let b = block_size;
     let k_top = tcache.meta.top_k;
@@ -3776,7 +4289,7 @@ pub fn probe_solospec_teacher_cache(
         } else {
             rmeta.ids[pos]
         };
-        let embeds = build_glimmer_draft_canvas(
+        let mut embeds = build_glimmer_draft_canvas(
             &draft.cfg,
             &draft.embed_tokens,
             bonus_token,
@@ -3785,6 +4298,15 @@ pub fn probe_solospec_teacher_cache(
             mask_token_id,
             &[],
         )?;
+        if let Some(f) = fusion {
+            let tv = if pos > 0 {
+                tcache.load_row_htap_vec(rmeta.row_index, pos - 1)?
+            } else {
+                vec![0.0f64; f.in_dim()]
+            };
+            let (mut fused, _) = f.forward_batch(&[embeds], &[tv], b)?;
+            embeds = fused.pop().unwrap();
+        }
         let fcache = forward_solospec_draft(
             draft,
             Some(&prefix_kv),
@@ -4224,6 +4746,9 @@ mod tests {
             alpha: 8,
             deploy_alpha: 4,
             draft_layer_ids: vec![0, 3],
+            tap_layers: Vec::new(),
+            fusion_dim: 0,
+            tail_fusion: false,
             targets: GlimmerLoraTargets::attn_only(),
             steps: 10,
             lr: 5e-3,
@@ -4376,6 +4901,9 @@ mod tests {
             alpha: 8,
             deploy_alpha: 4,
             draft_layer_ids: draft_layers,
+            tap_layers: Vec::new(),
+            fusion_dim: 0,
+            tail_fusion: false,
             targets: GlimmerLoraTargets::attn_only(),
             steps: 10,
             lr: 5e-3,
@@ -4804,5 +5332,324 @@ mod tests {
             (body_total + head_total) / 1000.0,
             body_total / 1000.0
         );
+    }
+
+    #[test]
+    fn tail_fusion_solospec_draft_matches_finite_diff_across_all_8_targets_and_fusion() {
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 211);
+        let tail_ids = vec![3usize];
+        let draft = GlimmerDraftBody::from_body(&body, &tail_ids).unwrap();
+        let (k, b, r) = (2usize, 3usize, 6usize);
+        let h = cfg.hidden_size;
+        let v = cfg.vocab_size;
+
+        let mut lora = GlimmerLora::init_draft_layers(&cfg, &tail_ids, 2, 4.0, &GlimmerLoraTargets::all(), 17);
+        let mut rng = ChaCha8Rng::seed_from_u64(31);
+        lora.for_each_mut(|m| {
+            for x in &mut m.b {
+                *x = (rng.next_u32() as f32 / u32::MAX as f32 * 2.0 - 1.0) * 0.05;
+            }
+        });
+        let mut fusion = GlimmerTailFusion::init(k, h, r, b, cfg.rms_norm_eps, 53).unwrap();
+        for x in &mut fusion.pos_emb {
+            *x = (rng.next_u32() as f32 / u32::MAX as f32 * 2.0 - 1.0) * 0.05;
+        }
+        for x in &mut fusion.slot_gate {
+            *x = 0.7 + (rng.next_u32() as f32 / u32::MAX as f32) * 0.6;
+        }
+
+        let (vcache, _) = prefill_verifier_cache(&body, &[2, 5, 9], None, GlimmerBackend::Cpu).unwrap();
+        let raw_emb = build_glimmer_draft_canvas(&cfg, &body.embed_tokens, 11, 0, b, 0, &[]).unwrap();
+        let tap_vec: Vec<f64> = (0..k * h).map(|i| ((i % 17) as f64 - 8.0) * 0.1).collect();
+        let mut verifier_probs = vec![0.0f64; b * v];
+        for j in 0..b {
+            verifier_probs[j * v + (j * 5 + 3) % v] += 0.6;
+            verifier_probs[j * v + (j * 7 + 1) % v] += 0.4;
+        }
+        let active = [0usize, 1, 2];
+        let loss_cfg = SoloSpecLossConfig::tv_ce();
+
+        let eval = |l: &GlimmerLora, f: &GlimmerTailFusion| -> (f64, GlimmerLoraGrads, TailFusionGrads, Vec<f64>) {
+            let (fused, fcache) = f.forward_batch(&[raw_emb.clone()], &[tap_vec.clone()], b).unwrap();
+            let dc = forward_solospec_draft(
+                &draft,
+                Some(&vcache.layers),
+                3,
+                &fused[0],
+                b,
+                BlockMaskMode::BidirectionalBlock,
+                Some(l),
+                None,
+                GlimmerBackend::Cpu,
+            )
+            .unwrap();
+            let lo = solospec_loss_and_grad(dc.capped_logits(), &verifier_probs, b, v, &active, &loss_cfg).unwrap();
+            let om = cfg.output_multiplier;
+            let cap = cfg.final_logit_softcapping;
+            let mut d_act_logits = vec![0.0f64; active.len() * v];
+            for (ai, &pos) in active.iter().enumerate() {
+                for c in 0..v {
+                    let mut g = lo.d_logits[pos * v + c];
+                    if cap > 0.0 {
+                        let s = dc.capped_logits()[pos * v + c] / cap;
+                        g *= 1.0 - s * s;
+                    }
+                    d_act_logits[ai * v + c] = g * om;
+                }
+            }
+            let mut d_act_h = vec![0.0f64; active.len() * h];
+            draft.lm_head.matmul_add_dx(&d_act_logits, active.len(), &mut d_act_h);
+            let (lg, dx0) = backward_solospec_draft_from_dh_with_dx0(
+                &draft,
+                &dc,
+                &active,
+                &d_act_h,
+                l,
+                None,
+                GlimmerBackend::Cpu,
+                true,
+            )
+            .unwrap();
+            let mut fg = f.zero_grad();
+            f.backward(&fcache, dx0.as_deref().unwrap(), &mut fg);
+            (lo.loss, lg, fg, dc.capped_logits().to_vec())
+        };
+
+        let (_, lg, fg, ref_logits) = eval(&lora, &fusion);
+        let eps = 1e-4f32;
+
+        // Check all 8 LoRA targets (including ff_gate, ff_up, ff_down!) on layer 3.
+        fn pick_lora<'a>(l: &'a mut GlimmerLora, proj: &str, is_b: bool, idx: usize) -> &'a mut f32 {
+            let ll = &mut l.layers[3];
+            let m = match proj {
+                "q" => ll.q.as_mut().unwrap(),
+                "k" => ll.k.as_mut().unwrap(),
+                "v" => ll.v.as_mut().unwrap(),
+                "gate" => ll.gate.as_mut().unwrap(),
+                "o" => ll.o.as_mut().unwrap(),
+                "ff_gate" => ll.ff_gate.as_mut().unwrap(),
+                "ff_up" => ll.ff_up.as_mut().unwrap(),
+                "ff_down" => ll.ff_down.as_mut().unwrap(),
+                _ => unreachable!(),
+            };
+            if is_b { &mut m.b[idx] } else { &mut m.a[idx] }
+        }
+        let ll_g = &lg.layers[3];
+        for (proj, og) in [
+            ("q", &ll_g.q),
+            ("k", &ll_g.k),
+            ("v", &ll_g.v),
+            ("gate", &ll_g.gate),
+            ("o", &ll_g.o),
+            ("ff_gate", &ll_g.ff_gate),
+            ("ff_up", &ll_g.ff_up),
+            ("ff_down", &ll_g.ff_down),
+        ] {
+            let g = og.as_ref().unwrap();
+            for (is_b, idx, ag) in [(false, 3, g.a[3]), (true, 5, g.b[5])] {
+                let mut lp = lora.clone();
+                let mut lm = lora.clone();
+                *pick_lora(&mut lp, proj, is_b, idx) += eps;
+                *pick_lora(&mut lm, proj, is_b, idx) -= eps;
+                let fd = (eval(&lp, &fusion).0 - eval(&lm, &fusion).0) / (2.0 * eps as f64);
+                let denom = ag.abs().max(fd.abs()).max(1e-4);
+                let rel = (ag - fd).abs() / denom;
+                assert!(rel < 5e-3, "tail lora {proj} is_b={is_b} ag={ag:.6e} fd={fd:.6e} rel={rel:.4}");
+            }
+        }
+
+        // Check all 6 GlimmerTailFusion parameter tensors end-to-end through layer 3 + lm_head.
+        let check_f = |name: &str, idx: usize, ag: f64, pick: fn(&mut GlimmerTailFusion, usize) -> &mut f32| {
+            let mut fp = fusion.clone();
+            let mut fm = fusion.clone();
+            *pick(&mut fp, idx) += eps;
+            *pick(&mut fm, idx) -= eps;
+            let fd = (eval(&lora, &fp).0 - eval(&lora, &fm).0) / (2.0 * eps as f64);
+            let denom = ag.abs().max(fd.abs()).max(1e-4);
+            let rel = (ag - fd).abs() / denom;
+            assert!(rel < 5e-3, "tail fusion {name}[{idx}] ag={ag:.6e} fd={fd:.6e} rel={rel:.4}");
+        };
+        check_f("tap_norm_w", 5, fg.tap_norm_w[5], |f, i| &mut f.tap_norm_w[i]);
+        check_f("fc_down", 17, fg.fc_down[17], |f, i| &mut f.fc_down[i]);
+        check_f("fc_up", 13, fg.fc_up[13], |f, i| &mut f.fc_up[i]);
+        check_f("out_norm_w", 3, fg.out_norm_w[3], |f, i| &mut f.out_norm_w[i]);
+        check_f("pos_emb", 9, fg.pos_emb[9], |f, i| &mut f.pos_emb[i]);
+        check_f("slot_gate", 11, fg.slot_gate[11], |f, i| &mut f.slot_gate[i]);
+
+        // Vulkan parity check (skipped cleanly if no Vulkan device exists).
+        if let Ok(vk) = crate::glimmer::vk_mm::GlimmerVulkan::new() {
+            let (fused, _) = fusion.forward_batch(&[raw_emb], &[tap_vec], b).unwrap();
+            let dcv = forward_solospec_draft(
+                &draft,
+                Some(&vcache.layers),
+                3,
+                &fused[0],
+                b,
+                BlockMaskMode::BidirectionalBlock,
+                Some(&lora),
+                None,
+                GlimmerBackend::Vulkan(&vk),
+            )
+            .unwrap();
+            let ml = ref_logits
+                .iter()
+                .zip(dcv.capped_logits())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f64, f64::max);
+            vk.clear_weight_cache();
+            assert!(ml < 1e-4, "tail fusion vk logit diff: {ml:.3e}");
+        }
+    }
+
+    #[test]
+    fn tail_fusion_teacher_cache_sit_reduces_loss_and_exports_peft_and_gguf() {
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 313);
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(model_dir.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+
+        let mut raw_bufs: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        fn push_bf16(out: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: String, m: &Bf16Mat) {
+            let mut b = Vec::with_capacity(m.data.len() * 2);
+            for &w in m.data.iter() {
+                b.extend_from_slice(&w.to_le_bytes());
+            }
+            out.push((name, vec![m.out_dim, m.in_dim], b));
+        }
+        fn push_norm(out: &mut Vec<(String, Vec<usize>, Vec<u8>)>, name: String, v: &[f32], shift: f32) {
+            let mut b = Vec::with_capacity(v.len() * 2);
+            for &x in v {
+                b.extend_from_slice(&bf16::from_f32(x - shift).to_bits().to_le_bytes());
+            }
+            out.push((name, vec![v.len()], b));
+        }
+        push_bf16(&mut raw_bufs, "model.language_model.embed_tokens.weight".into(), &body.embed_tokens);
+        push_bf16(&mut raw_bufs, "lm_head.weight".into(), &body.lm_head);
+        push_norm(&mut raw_bufs, "model.language_model.norm.weight".into(), &body.output_norm, 0.0);
+        for (i, l) in body.layers.iter().enumerate() {
+            let p = format!("model.language_model.layers.{i}");
+            push_norm(&mut raw_bufs, format!("{p}.input_layernorm.weight"), &l.input_norm, 1.0);
+            push_norm(&mut raw_bufs, format!("{p}.post_attention_layernorm.weight"), &l.post_attn_norm, 1.0);
+            push_norm(&mut raw_bufs, format!("{p}.pre_feedforward_layernorm.weight"), &l.pre_ffn_norm, 1.0);
+            push_norm(&mut raw_bufs, format!("{p}.post_feedforward_layernorm.weight"), &l.post_ffn_norm, 1.0);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.q_proj.weight"), &l.q_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.k_proj.weight"), &l.k_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.v_proj.weight"), &l.v_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.gate_proj.weight"), &l.gate_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.self_attn.o_proj.weight"), &l.o_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.mlp.gate_proj.weight"), &l.ff_gate_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.mlp.up_proj.weight"), &l.ff_up_proj);
+            push_bf16(&mut raw_bufs, format!("{p}.mlp.down_proj.weight"), &l.ff_down_proj);
+        }
+        let views: Vec<(&str, TensorView<'_>)> = raw_bufs
+            .iter()
+            .map(|(n, s, b)| (n.as_str(), TensorView::new(StDtype::BF16, s.clone(), b).unwrap()))
+            .collect();
+        safetensors::serialize_to_file(views, None, &model_dir.join("model.safetensors")).unwrap();
+
+        let rows = vec![
+            GlimmerSitRow { ids: vec![1, 4, 8, 12, 16, 20, 24, 28], loss_mask: vec![false, false, true, true, true, true, true, false] },
+            GlimmerSitRow { ids: vec![2, 6, 10, 14, 18, 22, 26, 30], loss_mask: vec![false, false, true, true, true, true, true, false] },
+        ];
+        let draft_layers = vec![3usize];
+        let tap_layers = vec![0usize, 2usize];
+        let cache_dir = dir.path().join("tcache");
+        let meta = build_solospec_teacher_cache_with_taps(
+            &model_dir,
+            &cfg,
+            &rows,
+            &draft_layers,
+            &tap_layers,
+            16,
+            None,
+            None,
+            &cache_dir,
+            GlimmerBackend::Cpu,
+        )
+        .unwrap();
+        assert_eq!(meta.tap_layer_ids, tap_layers);
+        assert_eq!(meta.hidden_size, cfg.hidden_size);
+
+        let draft = GlimmerDraftBody::load_from_dir(&model_dir, cfg.clone(), &draft_layers).unwrap();
+        let tcache = GlimmerTeacherCache::open(&cache_dir).unwrap();
+        let opts = GlimmerSoloSpecSitOpts {
+            block_size: 4,
+            verify_nodes: 4,
+            mask_token_id: 0,
+            carry_top_k: 4,
+            loss_cfg: SoloSpecLossConfig::tv_ce(),
+            active_mode: SoloSpecActiveMode::All,
+            pos_offset: 0,
+            random_pos_offset: false,
+            mask_anchor_prob: 0.0,
+            rank: 4,
+            deploy_rank: 4,
+            alpha: 8,
+            deploy_alpha: 8,
+            draft_layer_ids: draft_layers.clone(),
+            tap_layers: tap_layers.clone(),
+            fusion_dim: 16,
+            tail_fusion: true,
+            targets: GlimmerLoraTargets::all(),
+            steps: 12,
+            lr: 5e-3,
+            warmup_steps: 2,
+            grad_accum: 2,
+            blocks_per_prompt: 1,
+            grad_clip: 1.0,
+            weight_decay: 0.0,
+            val_frac: 0.5,
+            save_every: 6,
+            seed: 42,
+        };
+        let peft_dir = dir.path().join("peft");
+        let gguf_path = dir.path().join("tail_fusion.gguf");
+        let (_, fusion_opt, spec_cfg, rep) = run_cached_solospec_sit_with_fusion(
+            &draft,
+            &tcache,
+            &[0],
+            &[1],
+            &opts,
+            None,
+            None,
+            None,
+            Some(&peft_dir),
+            Some(&gguf_path),
+            "tiny",
+            GlimmerBackend::Cpu,
+        )
+        .unwrap();
+        assert!(fusion_opt.is_some());
+        assert_eq!(rep.mode, "tail_fusion_cache");
+        assert_eq!(rep.sites, 8);
+        assert!(rep.final_loss < rep.initial_loss, "loss did not drop: {} -> {}", rep.initial_loss, rep.final_loss);
+        assert!(peft_dir.join(TAIL_FUSION_FILE).is_file());
+        assert!(peft_dir.join("ckpt-step-6.fusion.safetensors").is_file());
+        assert!(gguf_path.is_file());
+        assert!(spec_cfg.tail_fusion);
+        assert_eq!(spec_cfg.tap_layers, tap_layers);
+
+        let (imp_lora, imp_fusion, imp_spec) = import_glimmer_solospec_peft_with_fusion(&peft_dir, &cfg).unwrap();
+        assert!(imp_fusion.is_some());
+        assert!(imp_spec.tail_fusion);
+        let probe = probe_solospec_teacher_cache_with_fusion(
+            &draft,
+            &tcache,
+            &[0, 1],
+            Some(&imp_lora),
+            imp_fusion.as_ref(),
+            None,
+            4,
+            0,
+            0,
+            false,
+            None,
+            GlimmerBackend::Cpu,
+        )
+        .unwrap();
+        assert_eq!(probe["ok"], true);
     }
 }

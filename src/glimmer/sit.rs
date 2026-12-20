@@ -91,13 +91,16 @@ impl GlimmerAdamW {
     }
 
     pub fn apply(&mut self, lora: &mut GlimmerLora, grads: &GlimmerLoraGrads, cfg: &GlimmerSitConfig) {
-        self.step += 1;
-        let t = self.step as f64;
-        let b1 = cfg.beta1;
-        let b2 = cfg.beta2;
-        let bc1 = 1.0 - b1.powf(t);
-        let bc2 = 1.0 - b2.powf(t);
+        let gnorm = self.grad_norm_sq(grads).sqrt();
+        let clip_scale = if cfg.grad_clip > 0.0 && gnorm > cfg.grad_clip {
+            cfg.grad_clip / gnorm
+        } else {
+            1.0
+        };
+        self.apply_with_clip_scale(lora, grads, cfg, clip_scale);
+    }
 
+    pub(crate) fn grad_norm_sq(&self, grads: &GlimmerLoraGrads) -> f64 {
         let total_params: usize = grads
             .layers
             .iter()
@@ -109,7 +112,7 @@ impl GlimmerAdamW {
             })
             .sum();
         let n_workers = parallel_workers(total_params, grads.layers.len(), 262_144);
-        let norm_sq: f64 = if n_workers <= 1 {
+        if n_workers <= 1 {
             grads
                 .layers
                 .iter()
@@ -145,13 +148,34 @@ impl GlimmerAdamW {
                 unsafe { *(p_ptr as *mut f64).add(wi) = s };
             });
             partials.into_iter().sum()
-        };
-        let gnorm = norm_sq.sqrt();
-        let clip_scale = if cfg.grad_clip > 0.0 && gnorm > cfg.grad_clip {
-            cfg.grad_clip / gnorm
-        } else {
-            1.0
-        };
+        }
+    }
+
+    pub(crate) fn apply_with_clip_scale(
+        &mut self,
+        lora: &mut GlimmerLora,
+        grads: &GlimmerLoraGrads,
+        cfg: &GlimmerSitConfig,
+        clip_scale: f64,
+    ) {
+        self.step += 1;
+        let t = self.step as f64;
+        let b1 = cfg.beta1;
+        let b2 = cfg.beta2;
+        let bc1 = 1.0 - b1.powf(t);
+        let bc2 = 1.0 - b2.powf(t);
+
+        let total_params: usize = grads
+            .layers
+            .iter()
+            .map(|lg| {
+                [&lg.q, &lg.k, &lg.v, &lg.gate, &lg.o, &lg.ff_gate, &lg.ff_up, &lg.ff_down]
+                    .into_iter()
+                    .filter_map(|o| o.as_ref().map(|g| g.a.len() + g.b.len()))
+                    .sum::<usize>()
+            })
+            .sum();
+        let n_workers = parallel_workers(total_params, grads.layers.len(), 262_144);
 
         let apply_layer = |ll: &mut crate::glimmer::body::LayerLora,
                            lg: &crate::glimmer::body::LayerLoraGrads,
@@ -209,7 +233,7 @@ impl GlimmerAdamW {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn update_slice(
+pub(crate) fn update_slice(
     w: &mut [f32],
     g: &[f64],
     m: &mut [f64],

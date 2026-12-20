@@ -21,12 +21,15 @@ use crate::glimmer::sit::{
     GlimmerSitConfig,
 };
 use crate::glimmer::solospec::{
-    build_solospec_teacher_cache, compress_glimmer_lora_svd, export_glimmer_solospec_gguf,
-    export_glimmer_solospec_peft, import_glimmer_solospec_peft, parse_draft_layer_spec,
-    probe_solospec_teacher_cache, run_cached_solospec_sit, run_live_solospec_sit,
-    GlimmerDraftBody, GlimmerSoloSpecSitOpts, GlimmerSolospecCacheCli, GlimmerSolospecCompressCli,
-    GlimmerSolospecProbeCli, GlimmerSolospecSitCli, GlimmerTeacherCache, SoloSpecActiveMode,
+    build_solospec_teacher_cache_with_taps, compress_glimmer_lora_svd,
+    export_glimmer_solospec_gguf_with_fusion, export_glimmer_solospec_peft_with_fusion,
+    import_glimmer_solospec_peft_with_fusion, parse_draft_layer_spec,
+    probe_solospec_teacher_cache_with_fusion, run_cached_solospec_sit_with_fusion,
+    run_live_solospec_sit, GlimmerDraftBody, GlimmerSoloSpecSitOpts, GlimmerSolospecCacheCli,
+    GlimmerSolospecCompressCli, GlimmerSolospecProbeCli, GlimmerSolospecSitCli,
+    GlimmerTeacherCache, SoloSpecActiveMode,
 };
+use crate::glimmer::tail_fusion::{sibling_fusion_path, GlimmerTailFusion};
 use crate::glimmer::template::{render_conversation, ChatMessage, RenderedTurn, ToolCall};
 use crate::loss::{SoloSpecCeMode, SoloSpecLossConfig, SoloSpecLossKind};
 
@@ -691,16 +694,21 @@ pub fn run_solospec_cache_cli(a: GlimmerSolospecCacheCli) -> Result<Value> {
         rows.truncate(lim);
     }
     let draft_layers = parse_draft_layer_spec(&a.draft_layers, cfg.num_hidden_layers)?;
+    let tap_layers = match a.tap_layers.as_deref() {
+        Some(spec) => parse_draft_layer_spec(spec, cfg.num_hidden_layers)?,
+        None => Vec::new(),
+    };
     let keep_lora = match a.keep_lora.as_deref() {
         Some(p) => Some(load_lora_safetensors(p, &cfg, a.keep_alpha)?),
         None => None,
     };
     let backend = OwnedBackend::open(&a.device)?;
-    let meta = build_solospec_teacher_cache(
+    let meta = build_solospec_teacher_cache_with_taps(
         &a.model_dir,
         &cfg,
         &rows,
         &draft_layers,
+        &tap_layers,
         a.top_k,
         a.max_turn_tokens,
         keep_lora.as_ref(),
@@ -713,6 +721,7 @@ pub fn run_solospec_cache_cli(a: GlimmerSolospecCacheCli) -> Result<Value> {
         "device": backend.name(),
         "model_dir": a.model_dir.display().to_string(),
         "draft_layers": meta.draft_layer_ids,
+        "tap_layers": meta.tap_layer_ids,
         "top_k": meta.top_k,
         "rows": meta.rows.len(),
         "out_dir": a.out_dir.display().to_string(),
@@ -746,10 +755,31 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         "all" => SoloSpecActiveMode::All,
         other => bail!("unsupported --active-mode {other:?}; expected prefix or all"),
     };
-    let resume_lora = match a.resume.as_deref() {
-        Some(p) if p.is_dir() => Some(import_glimmer_solospec_peft(p, &cfg)?.0),
-        Some(p) => Some(load_lora_safetensors(p, &cfg, a.alpha as f64)?),
-        None => None,
+    let (resume_lora, resume_fusion) = match a.resume.as_deref() {
+        Some(p) if p.is_dir() => {
+            let (l, f, _) = import_glimmer_solospec_peft_with_fusion(p, &cfg)?;
+            (Some(l), f)
+        }
+        Some(p) => {
+            let l = load_lora_safetensors(p, &cfg, a.alpha as f64)?;
+            let f_path = sibling_fusion_path(p);
+            let f = if f_path.is_file() {
+                Some(GlimmerTailFusion::load_safetensors(&f_path, cfg.rms_norm_eps)?)
+            } else {
+                None
+            };
+            (Some(l), f)
+        }
+        None => (None, None),
+    };
+    let tap_layers = match a.tap_layers.as_deref() {
+        Some(spec) => parse_draft_layer_spec(spec, cfg.num_hidden_layers)?,
+        None => Vec::new(),
+    };
+    let targets = if a.all_targets || a.tail_fusion {
+        GlimmerLoraTargets::all()
+    } else {
+        GlimmerLoraTargets::attn_only()
     };
     let deploy_rank = a.deploy_rank.unwrap_or(a.rank);
     let deploy_alpha = a.deploy_alpha.unwrap_or(a.alpha);
@@ -768,7 +798,10 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         alpha: a.alpha,
         deploy_alpha,
         draft_layer_ids: draft_layers.clone(),
-        targets: GlimmerLoraTargets::attn_only(),
+        tap_layers,
+        fusion_dim: a.fusion_dim,
+        tail_fusion: a.tail_fusion,
+        targets,
         steps: a.steps,
         lr: a.lr,
         warmup_steps: a.warmup_steps,
@@ -819,13 +852,14 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
         }
         .min(n_rows.saturating_sub(1));
         let (val_idx, train_idx) = indices.split_at(n_val);
-        let (_, _, rep) = run_cached_solospec_sit(
+        let (_, _, _, rep) = run_cached_solospec_sit_with_fusion(
             &draft,
             &tcache,
             train_idx,
             val_idx,
             &opts,
             resume_lora,
+            resume_fusion,
             keep_lora.as_ref(),
             a.out_peft.as_deref(),
             a.out_gguf.as_deref(),
@@ -873,16 +907,22 @@ pub fn run_solospec_sit_cli(a: GlimmerSolospecSitCli) -> Result<Value> {
 pub fn run_solospec_probe_cli(a: GlimmerSolospecProbeCli) -> Result<Value> {
     let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
     let tcache = GlimmerTeacherCache::open(&a.teacher_cache)?;
-    let (lora, spec_opt) = if a.adapter.eq_ignore_ascii_case("zero") || a.adapter.eq_ignore_ascii_case("none") {
-        (None, None)
+    let (lora, fusion, spec_opt) = if a.adapter.eq_ignore_ascii_case("zero") || a.adapter.eq_ignore_ascii_case("none") {
+        (None, None, None)
     } else {
         let p = PathBuf::from(&a.adapter);
         if p.is_dir() {
-            let (l, sc) = import_glimmer_solospec_peft(&p, &cfg)?;
-            (Some(l), Some(sc))
+            let (l, f, sc) = import_glimmer_solospec_peft_with_fusion(&p, &cfg)?;
+            (Some(l), f, Some(sc))
         } else {
             let l = load_lora_safetensors(&p, &cfg, a.alpha)?;
-            (Some(l), None)
+            let f_path = sibling_fusion_path(&p);
+            let f = if f_path.is_file() {
+                Some(GlimmerTailFusion::load_safetensors(&f_path, cfg.rms_norm_eps)?)
+            } else {
+                None
+            };
+            (Some(l), f, None)
         }
     };
     let draft_layers = if let Some(ref sc) = spec_opt {
@@ -940,11 +980,12 @@ pub fn run_solospec_probe_cli(a: GlimmerSolospecProbeCli) -> Result<Value> {
     };
     let block_size = spec_opt.as_ref().map_or(a.block_size, |sc| sc.block_size);
     let mask_token_id = spec_opt.as_ref().map_or(a.mask_token_id, |sc| sc.mask_token_id);
-    probe_solospec_teacher_cache(
+    probe_solospec_teacher_cache_with_fusion(
         &draft,
         &tcache,
         &eval_idx,
         lora.as_ref(),
+        fusion.as_ref(),
         keep_lora.as_ref(),
         block_size,
         mask_token_id,
@@ -957,17 +998,28 @@ pub fn run_solospec_probe_cli(a: GlimmerSolospecProbeCli) -> Result<Value> {
 
 pub fn run_solospec_compress_cli(a: GlimmerSolospecCompressCli) -> Result<Value> {
     let cfg = GlimmerConfig::from_json_file(&a.model_config)?;
-    let (lora, mut spec_cfg) = import_glimmer_solospec_peft(&a.in_peft, &cfg)?;
+    let (lora, fusion, mut spec_cfg) = import_glimmer_solospec_peft_with_fusion(&a.in_peft, &cfg)?;
     let deploy_alpha = a.deploy_alpha.unwrap_or(spec_cfg.lora_alpha);
     let (compressed, reps) = compress_glimmer_lora_svd(&lora, a.deploy_rank, deploy_alpha as f64)?;
     spec_cfg.lora_rank = a.deploy_rank;
     spec_cfg.lora_rank_deploy = a.deploy_rank;
     spec_cfg.lora_alpha = deploy_alpha;
     if let Some(dir) = a.out_peft.as_deref() {
-        export_glimmer_solospec_peft(&compressed, &spec_cfg, dir, &spec_cfg.architecture)?;
+        export_glimmer_solospec_peft_with_fusion(
+            &compressed,
+            fusion.as_ref(),
+            &spec_cfg,
+            dir,
+            &spec_cfg.architecture,
+        )?;
     }
     let gguf_sha = match a.out_gguf.as_deref() {
-        Some(path) => Some(export_glimmer_solospec_gguf(&compressed, &spec_cfg, path)?),
+        Some(path) => Some(export_glimmer_solospec_gguf_with_fusion(
+            &compressed,
+            fusion.as_ref(),
+            &spec_cfg,
+            path,
+        )?),
         None => None,
     };
     let mean_energy = reps.iter().map(|r| r.retained_energy_ratio).sum::<f64>()

@@ -21,6 +21,7 @@ pub mod metal_mm;
 pub mod orth;
 pub mod sit;
 pub mod solospec;
+pub mod tail_fusion;
 pub mod template;
 pub mod vk_mm;
 
@@ -42,14 +43,22 @@ pub use orth::{load_lora_safetensors, OrthSubspace};
 pub use sit::{run_glimmer_sft_step, run_glimmer_tail_sft_step, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
 pub use solospec::{
     backward_solospec_draft, backward_solospec_draft_batch, build_glimmer_draft_canvas,
-    build_solospec_teacher_cache, compress_glimmer_lora_svd, export_glimmer_solospec_gguf,
-    export_glimmer_solospec_peft, forward_solospec_draft, forward_solospec_draft_batch,
-    import_glimmer_solospec_peft, parse_draft_layer_spec, probe_solospec_teacher_cache,
-    run_cached_solospec_sit, run_live_solospec_sit, BlockMaskMode, DraftBatchItem,
-    GlimmerDraftBody, GlimmerSoloSpecConfig, GlimmerSoloSpecReport, GlimmerSoloSpecSitOpts,
-    GlimmerSolospecCacheCli, GlimmerSolospecCompressCli, GlimmerSolospecProbeCli,
-    GlimmerSolospecSitCli, GlimmerTeacherCache, SoloSpecActiveMode, TopKCarry,
-    DEFAULT_MUSE_MASK_TOKEN_ID,
+    build_solospec_teacher_cache, build_solospec_teacher_cache_with_taps,
+    compress_glimmer_lora_svd, export_glimmer_solospec_gguf,
+    export_glimmer_solospec_gguf_with_fusion, export_glimmer_solospec_peft,
+    export_glimmer_solospec_peft_with_fusion, forward_solospec_draft,
+    forward_solospec_draft_batch, import_glimmer_solospec_peft,
+    import_glimmer_solospec_peft_with_fusion, parse_draft_layer_spec,
+    probe_solospec_teacher_cache, probe_solospec_teacher_cache_with_fusion,
+    run_cached_solospec_sit, run_cached_solospec_sit_with_fusion, run_live_solospec_sit,
+    BlockMaskMode, DraftBatchItem, GlimmerDraftBody, GlimmerSoloSpecConfig,
+    GlimmerSoloSpecReport, GlimmerSoloSpecSitOpts, GlimmerSolospecCacheCli,
+    GlimmerSolospecCompressCli, GlimmerSolospecProbeCli, GlimmerSolospecSitCli,
+    GlimmerTeacherCache, SoloSpecActiveMode, TopKCarry, DEFAULT_MUSE_MASK_TOKEN_ID,
+};
+pub use tail_fusion::{
+    sibling_fusion_path, GlimmerTailFusion, TailFusionAdamW, TailFusionCache, TailFusionGrads,
+    TAIL_FUSION_FILE,
 };
 pub use template::{
     escape_attr, escape_header, escape_text, render_atem_call, render_conversation, ChatMessage,

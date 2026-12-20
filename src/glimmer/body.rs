@@ -2154,7 +2154,7 @@ pub(crate) fn parallel_workers(work: usize, items: usize, min_work: usize) -> us
 }
 
 #[inline]
-fn dot_f64_f32(x: &[f64], w: &[f32]) -> f64 {
+pub(crate) fn dot_f64_f32(x: &[f64], w: &[f32]) -> f64 {
     debug_assert_eq!(x.len(), w.len());
     let n = x.len();
     let mut a0 = 0.0f64;
@@ -2178,14 +2178,14 @@ fn dot_f64_f32(x: &[f64], w: &[f32]) -> f64 {
 }
 
 #[inline]
-fn axpy_f64_f64(dst: &mut [f64], src: &[f64], alpha: f64) {
+pub(crate) fn axpy_f64_f64(dst: &mut [f64], src: &[f64], alpha: f64) {
     for (d, &s) in dst.iter_mut().zip(src) {
         *d += alpha * s;
     }
 }
 
 #[inline]
-fn axpy_f64_f32(dst: &mut [f64], src: &[f32], alpha: f64) {
+pub(crate) fn axpy_f64_f32(dst: &mut [f64], src: &[f32], alpha: f64) {
     for (d, &s) in dst.iter_mut().zip(src) {
         *d += alpha * s as f64;
     }
