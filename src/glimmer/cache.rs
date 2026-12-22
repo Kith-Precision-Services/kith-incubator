@@ -265,6 +265,18 @@ pub struct GlimmerTail {
 
 impl GlimmerTail {
     pub fn load_from_dir(dir: &Path, cfg: GlimmerConfig, start_layer: usize) -> Result<Self> {
+        Self::load_from_dir_on(dir, cfg, start_layer, GlimmerBackend::Cpu)
+    }
+
+    /// Load tail layers `start_layer..num_hidden_layers` and `lm_head`, optionally adopting each
+    /// layer and `lm_head` directly into resident backend slabs as it loads so peak RAM stays ~1x
+    /// instead of 2x (`~21.5 GiB` instead of `~41 GiB` for a 20-layer 30B tail on Vulkan UMA).
+    pub fn load_from_dir_on(
+        dir: &Path,
+        cfg: GlimmerConfig,
+        start_layer: usize,
+        backend: GlimmerBackend<'_>,
+    ) -> Result<Self> {
         use crate::glimmer::body::Bf16Mat;
         cfg.validate()?;
         if start_layer >= cfg.num_hidden_layers {
@@ -276,11 +288,29 @@ impl GlimmerTail {
         let mut st = ShardedSafetensors::open_dir(dir)?;
         let h = cfg.hidden_size;
         let v = cfg.vocab_size;
-        let lm_head = Bf16Mat::from_bf16(v, h, st.read_bf16("lm_head.weight", &[v, h])?);
+        let mut lm_head = Bf16Mat::from_bf16(v, h, st.read_bf16("lm_head.weight", &[v, h])?);
+        let mut adopted_bytes = 0usize;
+        let mut adopted_slabs = 0usize;
+        if let Some(b) = backend.adopt_mat_slab(&mut lm_head)? {
+            adopted_bytes += b;
+            adopted_slabs += 1;
+        }
         let output_norm = st.read_f32_with_shift("model.language_model.norm.weight", &[h], true)?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers - start_layer);
         for l in start_layer..cfg.num_hidden_layers {
-            layers.push(load_single_layer(&mut st, &cfg, l)?);
+            let mut layer = load_single_layer(&mut st, &cfg, l)?;
+            if let Some(b) = backend.adopt_layer_slab(&mut layer)? {
+                adopted_bytes += b;
+                adopted_slabs += 1;
+            }
+            layers.push(layer);
+        }
+        if adopted_slabs > 0 {
+            eprintln!(
+                "GlimmerVulkan: streamed {} slabs ({:.2} GiB) directly into resident DEVICE_LOCAL+HOST_VISIBLE memory",
+                adopted_slabs,
+                adopted_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            );
         }
         Ok(Self {
             cfg,
@@ -319,12 +349,69 @@ impl GlimmerTail {
         keep_lora: Option<&GlimmerLora>,
         backend: GlimmerBackend<'_>,
     ) -> Result<(f64, usize, GlimmerLoraGrads)> {
+        let (ce, _kl, n_sup, grads) = self.forward_ce_kl_loss_and_grads_on(
+            row, lora, keep_lora, 0.0, false, backend,
+        )?;
+        Ok((ce, n_sup, grads))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_ref_sup_in_on(
+        &self,
+        row: &CachedHiddenRow,
+        keep_lora: Option<&GlimmerLora>,
+        backend: GlimmerBackend<'_>,
+    ) -> Result<Vec<f32>> {
         let h0: Vec<f64> = row
             .h_bf16
             .iter()
             .map(|&b| bf16::from_bits(b).to_f32() as f64)
             .collect();
-        crate::glimmer::body::tail_loss_and_grads_on(
+        crate::glimmer::body::tail_compute_ref_sup_in_on(
+            &self.cfg,
+            self.start_layer,
+            &self.layers,
+            &self.output_norm,
+            &row.ids,
+            &row.loss_mask,
+            &h0,
+            keep_lora,
+            backend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_ce_kl_loss_and_grads_on(
+        &self,
+        row: &CachedHiddenRow,
+        lora: &GlimmerLora,
+        keep_lora: Option<&GlimmerLora>,
+        kl_beta: f64,
+        need_kl_metric: bool,
+        backend: GlimmerBackend<'_>,
+    ) -> Result<(f64, f64, usize, GlimmerLoraGrads)> {
+        self.forward_ce_kl_loss_and_grads_with_ref_on(
+            row, None, lora, keep_lora, kl_beta, need_kl_metric, backend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_ce_kl_loss_and_grads_with_ref_on(
+        &self,
+        row: &CachedHiddenRow,
+        cached_ref_sup_in: Option<&[f32]>,
+        lora: &GlimmerLora,
+        keep_lora: Option<&GlimmerLora>,
+        kl_beta: f64,
+        need_kl_metric: bool,
+        backend: GlimmerBackend<'_>,
+    ) -> Result<(f64, f64, usize, GlimmerLoraGrads)> {
+        let h0: Vec<f64> = row
+            .h_bf16
+            .iter()
+            .map(|&b| bf16::from_bits(b).to_f32() as f64)
+            .collect();
+        crate::glimmer::body::tail_ce_kl_loss_and_grads_with_ref_on(
             &self.cfg,
             self.start_layer,
             &self.layers,
@@ -335,6 +422,48 @@ impl GlimmerTail {
             &h0,
             lora,
             keep_lora,
+            kl_beta,
+            need_kl_metric,
+            cached_ref_sup_in,
+            backend,
+        )
+    }
+
+    pub fn eval_ce_kl_on(
+        &self,
+        row: &CachedHiddenRow,
+        lora: &GlimmerLora,
+        keep_lora: Option<&GlimmerLora>,
+        backend: GlimmerBackend<'_>,
+    ) -> Result<(f64, f64, usize)> {
+        self.eval_ce_kl_with_ref_on(row, None, lora, keep_lora, backend)
+    }
+
+    pub fn eval_ce_kl_with_ref_on(
+        &self,
+        row: &CachedHiddenRow,
+        cached_ref_sup_in: Option<&[f32]>,
+        lora: &GlimmerLora,
+        keep_lora: Option<&GlimmerLora>,
+        backend: GlimmerBackend<'_>,
+    ) -> Result<(f64, f64, usize)> {
+        let h0: Vec<f64> = row
+            .h_bf16
+            .iter()
+            .map(|&b| bf16::from_bits(b).to_f32() as f64)
+            .collect();
+        crate::glimmer::body::tail_eval_ce_kl_with_ref_on(
+            &self.cfg,
+            self.start_layer,
+            &self.layers,
+            &self.output_norm,
+            &self.lm_head,
+            &row.ids,
+            &row.loss_mask,
+            &h0,
+            lora,
+            keep_lora,
+            cached_ref_sup_in,
             backend,
         )
     }

@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+// Coalesced 32x8 tiled per-column sum-of-squares reducer for GPU-resident factored AdaFactor.
+// Writes `col_part[stripe * n + c]` across `split_m` row stripes.
+#version 450
+
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DwBuf { float dw[]; };
+layout(std430, binding = 1) writeonly buffer ColPartBuf { float col_part[]; };
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n;
+    uint split_m;
+} p;
+
+shared float s_tile[8][33];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint c = gl_WorkGroupID.x * 32u + tx;
+    uint stripe = gl_WorkGroupID.y;
+    uint rows_per = (p.m + p.split_m - 1u) / p.split_m;
+    uint r0 = stripe * rows_per;
+    uint r1 = min(p.m, r0 + rows_per);
+
+    float acc = 0.0;
+    if (c < p.n && r0 < r1) {
+        for (uint r = r0 + ty; r < r1; r += 8u) {
+            float g = dw[r * p.n + c];
+            acc = fma(g, g, acc);
+        }
+    }
+    s_tile[ty][tx] = acc;
+    barrier();
+    if (ty < 4u) {
+        s_tile[ty][tx] += s_tile[ty + 4u][tx];
+    }
+    barrier();
+    if (ty < 2u) {
+        s_tile[ty][tx] += s_tile[ty + 2u][tx];
+    }
+    barrier();
+    if (ty == 0u && c < p.n) {
+        col_part[stripe * p.n + c] = s_tile[0][tx] + s_tile[1][tx];
+    }
+}

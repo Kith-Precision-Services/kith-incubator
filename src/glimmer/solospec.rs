@@ -2426,6 +2426,9 @@ pub struct TeacherCacheRowMeta {
     pub p0: usize,
     /// Number of teacher logit positions cached (`p0 .. p0 + n_pos`).
     pub n_pos: usize,
+    /// First sequence position stored in `r.{i}.htap.{l}` (defaults to 0 for legacy caches).
+    #[serde(default)]
+    pub tap_start: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2681,7 +2684,16 @@ impl GlimmerTeacherCache {
         }
         let h = self.meta.hidden_size;
         let row_bytes = h * 2;
-        let byte_off = pos * row_bytes;
+        let tap_start = self
+            .meta
+            .rows
+            .get(row_idx)
+            .map(|r| r.tap_start)
+            .unwrap_or(0);
+        let rel = pos.checked_sub(tap_start).with_context(|| {
+            format!("row {row_idx}: requested htap pos={pos} < tap_start={tap_start}")
+        })?;
+        let byte_off = rel * row_bytes;
         let tap_ids = &self.meta.tap_layer_ids;
         self.with_row_shard(row_idx, |shard, local_ri| {
             let mut out = Vec::with_capacity(tap_ids.len() * h);
@@ -2990,11 +3002,13 @@ pub fn build_solospec_teacher_cache_with_taps(
                 if capture_tap {
                     let ri = start + local_i;
                     let cap_len = (p0s[ri] + n_poss[ri]).min(t);
-                    let mut hb = Vec::with_capacity(cap_len * h * 2);
-                    for &val in &dst[..cap_len * h] {
+                    let t_start = p0s[ri].saturating_sub(1).min(cap_len);
+                    let n_rows = cap_len.saturating_sub(t_start);
+                    let mut hb = Vec::with_capacity(n_rows * h * 2);
+                    for &val in &dst[t_start * h..cap_len * h] {
                         hb.extend_from_slice(&bf16::from_f32(val as f32).to_bits().to_le_bytes());
                     }
-                    raw_tensors.push((format!("r.{ri}.htap.{l}"), StDtype::BF16, vec![cap_len, h], hb));
+                    raw_tensors.push((format!("r.{ri}.htap.{l}"), StDtype::BF16, vec![n_rows, h], hb));
                 }
                 off += t;
             }
@@ -3066,6 +3080,7 @@ pub fn build_solospec_teacher_cache_with_taps(
                 ids: rows[row_idx].ids.clone(),
                 p0: p0s[row_idx],
                 n_pos,
+                tap_start: p0s[row_idx].saturating_sub(1).min((p0s[row_idx] + n_pos).min(rows[row_idx].ids.len())),
             });
             l_off += n_pos;
         }
@@ -5097,6 +5112,9 @@ pub struct GlimmerSolospecSitCli {
     pub lambda_ce: f64,
     #[arg(long, default_value_t = 0.0)]
     pub gamma: f64,
+    /// Cross-entropy target mode: `hard` (argmax token) or `soft` (full top-K teacher dist)
+    #[arg(long, default_value = "hard")]
+    pub ce_mode: String,
     #[arg(long, default_value_t = 64)]
     pub rank: usize,
     #[arg(long)]

@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+// Updates GPU-resident factored AdaFactor second moments (`v_row`, `v_col`) and materializes
+// `r_fac[0..m]`, `c_fac[0..n]`, and `stats_out[0] = grad_rms` in a single workgroup.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer RowG2Buf { float row_g2[]; };
+layout(std430, binding = 1) readonly buffer ColPartBuf { float col_part[]; };
+layout(std430, binding = 2) buffer AdaVBuf { float ada_v[]; };
+layout(std430, binding = 3) writeonly buffer RFacBuf { float r_fac[]; };
+layout(std430, binding = 4) writeonly buffer CFacBuf { float c_fac[]; };
+layout(std430, binding = 5) buffer StatsBuf { float stats_out[]; };
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n;
+    uint split_m;
+    uint v_row_off;
+    uint v_col_off;
+    float beta2;
+    float eps1;
+} p;
+
+shared float s_vr[256];
+shared float s_g2[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float inv_n = 1.0 / float(p.n);
+    float inv_m = 1.0 / float(p.m);
+    float one_m_b2 = 1.0 - p.beta2;
+
+    float acc_vr = 0.0;
+    float acc_g2 = 0.0;
+    for (uint r = tid; r < p.m; r += 256u) {
+        float rg2 = row_g2[r];
+        acc_g2 += rg2;
+        float r_mean = rg2 * inv_n + p.eps1;
+        float vr = p.beta2 * ada_v[p.v_row_off + r] + one_m_b2 * r_mean;
+        ada_v[p.v_row_off + r] = vr;
+        acc_vr += vr;
+    }
+    s_vr[tid] = acc_vr;
+    s_g2[tid] = acc_g2;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_vr[tid] += s_vr[tid + stride];
+            s_g2[tid] += s_g2[tid + stride];
+        }
+        barrier();
+    }
+
+    float denom_vr = max(s_vr[0] * inv_m, 1e-30);
+    for (uint r = tid; r < p.m; r += 256u) {
+        float vr = ada_v[p.v_row_off + r];
+        r_fac[r] = 1.0 / sqrt(max(vr / denom_vr, 1e-30));
+    }
+
+    for (uint c = tid; c < p.n; c += 256u) {
+        float cg2 = 0.0;
+        for (uint s = 0u; s < p.split_m; ++s) {
+            cg2 += col_part[s * p.n + c];
+        }
+        float c_mean = cg2 * inv_m + p.eps1;
+        float vc = p.beta2 * ada_v[p.v_col_off + c] + one_m_b2 * c_mean;
+        ada_v[p.v_col_off + c] = vc;
+        c_fac[c] = 1.0 / sqrt(max(vc, 1e-30));
+    }
+
+    if (tid == 0u) {
+        stats_out[0] = sqrt(s_g2[0] / (float(p.m) * float(p.n)));
+    }
+}

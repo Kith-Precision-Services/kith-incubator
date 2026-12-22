@@ -111,6 +111,14 @@ enum Verb {
     GlimmerTranslate(incubator::glimmer::GlimmerTranslateCli),
     /// Run pure-Rust BF16 LoRA SFT on Muse Glimmer 1.5 and export PEFT `adapter_model.safetensors`
     GlimmerSft(incubator::glimmer::GlimmerSftCli),
+    /// Run pure-Rust GPU-accelerated unfrozen Split-FP32 (`32.00 bpw` master / `16.00 bpw` BF16) tail SFT (`CARE_STOP` exit 5)
+    GlimmerFullSft(incubator::glimmer::GlimmerFullSftCli),
+    /// Upcycle Shared-Core Loop trunk + N FFN domain expert branches into a BTX MoE HF checkpoint (`16.00 bpw` BF16 -> `2.610 bpw` Mix-A)
+    GlimmerBtxUpcycle(incubator::glimmer::GlimmerBtxUpcycleCli),
+    /// Stream two-sided `phi-e` (`k=192`) fresh+broad per-layer activation Hessians `H = X^T X` on GPU for sub-3 Blended Mix-A
+    GlimmerExl3Hessian(incubator::glimmer::GlimmerExl3HessianCli),
+    /// Quantize & witness Muse Glimmer 1.5 dense (`2.780 bpw`) or BTX MoE (`2.610 bpw`) Blended House + EXL3/QTIP Mix-A
+    GlimmerExl3Quant(incubator::glimmer::GlimmerExl3QuantCli),
     /// Stream frozen Muse Glimmer 1.5 prefix layers `0..split_layer` into a BF16 hidden cache for fast tail sits
     GlimmerCache(incubator::glimmer::GlimmerCacheCli),
     /// Stream Muse Glimmer 1.5 layers once to cache draft-layer KV and teacher top-K probabilities for SoloSpec
@@ -4448,6 +4456,31 @@ fn main() -> ExitCode {
         Verb::GlimmerSft(a) => match incubator::glimmer::run_sft_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
             Err(e) => { eprintln!("glimmer-sft: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerFullSft(a) => match incubator::glimmer::run_full_sft_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => {
+                if let Some(stop) = e.downcast_ref::<incubator::glimmer::CareStopError>() {
+                    eprintln!("glimmer-full-sft: {stop}");
+                    println!("{}", serde_json::to_string_pretty(&stop.report).unwrap_or_default());
+                    5
+                } else {
+                    eprintln!("glimmer-full-sft: FAILED: {e:#}");
+                    1
+                }
+            }
+        },
+        Verb::GlimmerBtxUpcycle(a) => match incubator::glimmer::run_btx_upcycle_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-btx-upcycle: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerExl3Hessian(a) => match incubator::glimmer::run_exl3_hessian_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-exl3-hessian: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerExl3Quant(a) => match incubator::glimmer::run_exl3_quant_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-exl3-quant: FAILED: {e:#}"); 1 }
         },
         Verb::GlimmerCache(a) => match incubator::glimmer::run_cache_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }

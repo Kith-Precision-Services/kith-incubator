@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+// Finalizes `u_rms`, `clip_scale`, and `eff_lr = lr * clip_scale` from `urms_part[0..256]`
+// into `stats_out[1..4]` on GPU so `glimmer_adafactor_step_bf16` executes in the same submit.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer UrmsPartBuf { float urms_part[]; };
+layout(std430, binding = 1) buffer StatsBuf { float stats_out[]; };
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n;
+    float lr;
+    float clip_threshold;
+} p;
+
+shared float s_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    s_sum[tid] = urms_part[tid];
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        float u_rms = sqrt(s_sum[0] / (float(p.m) * float(p.n)));
+        float clip_scale = (p.clip_threshold > 0.0 && u_rms > p.clip_threshold)
+            ? (p.clip_threshold / u_rms)
+            : 1.0;
+        stats_out[1] = u_rms;
+        stats_out[2] = clip_scale;
+        stats_out[3] = p.lr * clip_scale;
+    }
+}

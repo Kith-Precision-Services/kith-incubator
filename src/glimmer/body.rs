@@ -36,7 +36,7 @@ use crate::glimmer::config::GlimmerConfig;
 use crate::glimmer::load::ShardedSafetensors;
 #[cfg(target_os = "macos")]
 use crate::glimmer::metal_mm::GlimmerMetal;
-use crate::glimmer::vk_mm::GlimmerVulkan;
+use crate::glimmer::vk_mm::{GlimmerVulkan, VkAttnItem};
 
 /// Compute backend for BF16 linear projections inside Muse Glimmer 1.5.
 #[derive(Clone, Copy)]
@@ -116,6 +116,10 @@ impl<'a> GlimmerBackend<'a> {
 /// Shared read-only BF16 weight backing (e.g. a resident `DEVICE_LOCAL | HOST_VISIBLE` Vulkan slab).
 pub trait Bf16Backing: Send + Sync + std::fmt::Debug {
     fn as_slice(&self) -> &[u16];
+    /// Optional mutable host pointer for in-place weight updates on HOST_VISIBLE | HOST_COHERENT slabs.
+    fn as_mut_ptr_opt(&self) -> Option<*mut u16> {
+        None
+    }
 }
 
 /// BF16 matrix storage: owned CPU `Vec<u16>` or shared backend-resident mapped allocation.
@@ -182,6 +186,24 @@ impl Bf16Mat {
     #[inline]
     pub fn get_f64(&self, r: usize, c: usize) -> f64 {
         bf16::from_bits(self.data[r * self.in_dim + c]).to_f32() as f64
+    }
+
+    /// Mutable BF16 slice for in-place unfrozen weight updates (works for both owned CPU Vec<u16>
+    /// and resident HOST_VISIBLE | HOST_COHERENT Vulkan slabs).
+    pub fn as_mut_slice(&mut self) -> Option<&mut [u16]> {
+        match &mut self.data {
+            Bf16Storage::Owned(v) => Some(v.as_mut_slice()),
+            Bf16Storage::Shared(b) => {
+                let len = b.as_slice().len();
+                b.as_mut_ptr_opt().map(|p| unsafe { std::slice::from_raw_parts_mut(p, len) })
+            }
+        }
+    }
+
+    /// True when backed by a shared backend-resident slab (e.g. Vulkan UMA `VkResidentSlice`).
+    #[inline]
+    pub fn is_resident_shared(&self) -> bool {
+        matches!(self.data, Bf16Storage::Shared(_))
     }
 
     /// `y = x @ W^T`, `x: [T, in_dim]`, returns `[T, out_dim]`.
@@ -825,7 +847,7 @@ pub(crate) fn forward_one_layer_f64(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn forward_layer_inner(
+pub(crate) fn forward_layer_inner(
     cfg: &GlimmerConfig,
     layer: &GlimmerLayer,
     l: usize,
@@ -848,10 +870,32 @@ fn forward_layer_inner(
     let inp_sa = x.to_vec();
     let attn_inp = rms_norm_forward(&inp_sa, Some(&layer.input_norm), cfg.rms_norm_eps, t, h);
 
-    let mut q = layer.q_proj.matmul_t_on(&attn_inp, t, backend)?;
-    let mut k = layer.k_proj.matmul_t_on(&attn_inp, t, backend)?;
-    let mut v = layer.v_proj.matmul_t_on(&attn_inp, t, backend)?;
-    let mut gate_pre = layer.gate_proj.matmul_t_on(&attn_inp, t, backend)?;
+    let (mut q, mut k, mut v, mut gate_pre) = match backend {
+        GlimmerBackend::Vulkan(vk) => {
+            let mut outs = vk.matmul_t_multi(
+                &attn_inp,
+                &[
+                    (&layer.q_proj.data, qd),
+                    (&layer.k_proj.data, kvd),
+                    (&layer.v_proj.data, kvd),
+                    (&layer.gate_proj.data, qd),
+                ],
+                t,
+                h,
+            )?;
+            let gate_pre = outs.pop().unwrap();
+            let v = outs.pop().unwrap();
+            let k = outs.pop().unwrap();
+            let q = outs.pop().unwrap();
+            (q, k, v, gate_pre)
+        }
+        _ => (
+            layer.q_proj.matmul_t_on(&attn_inp, t, backend)?,
+            layer.k_proj.matmul_t_on(&attn_inp, t, backend)?,
+            layer.v_proj.matmul_t_on(&attn_inp, t, backend)?,
+            layer.gate_proj.matmul_t_on(&attn_inp, t, backend)?,
+        ),
+    };
     for src in [ll, kl].into_iter().flatten() {
         if let Some(m) = &src.q {
             m.add_forward(&attn_inp, t, &mut q);
@@ -882,46 +926,76 @@ fn forward_layer_inner(
     } else {
         None
     };
-    let mut attn_out = vec![0.0f64; t * qd];
-    for qh in 0..n_heads {
-        let kvh = qh / g_size;
-        for i in 0..t {
-            let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
-            let len = i - s_start + 1;
-            let mut probs = vec![0.0f64; len];
-            let mut max_s = f64::NEG_INFINITY;
-            let q_off = i * qd + qh * hd;
-            for (idx, j) in (s_start..=i).enumerate() {
-                let k_off = j * kvd + kvh * hd;
-                let mut dot = 0.0f64;
-                for d in 0..hd {
-                    dot += qr[q_off + d] * kr[k_off + d];
-                }
-                let s = dot * attn_scale;
-                probs[idx] = s;
-                if s > max_s {
-                    max_s = s;
-                }
-            }
-            let mut sum_e = 0.0f64;
-            for p in &mut probs {
-                *p = (*p - max_s).exp();
-                sum_e += *p;
-            }
-            let inv_e = 1.0 / sum_e;
-            let out_off = i * qd + qh * hd;
-            for (idx, j) in (s_start..=i).enumerate() {
-                let w = probs[idx] * inv_e;
-                let v_off = j * kvd + kvh * hd;
-                for d in 0..hd {
-                    attn_out[out_off + d] += w * v[v_off + d];
-                }
-            }
+    let (attn_out, attn_lse) = match backend {
+        GlimmerBackend::Vulkan(vk) if hd <= 512 => {
+            let item = VkAttnItem {
+                prefix_len: 0,
+                block_len: t,
+                k_all: &kr,
+                v_all: &v,
+            };
+            let (ao, lse) = vk.attn_fwd(&qr, &[item], n_heads, n_kv, hd, false, window, attn_scale)?;
+            (ao, Some(lse))
         }
-    }
+        _ => {
+            let mut attn_out = vec![0.0f64; t * qd];
+            let attn_out_ptr = attn_out.as_mut_ptr() as usize;
+            par_for(n_heads, |qh| {
+                let kvh = qh / g_size;
+                let mut probs = vec![0.0f64; t];
+                for i in 0..t {
+                    let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
+                    let len = i - s_start + 1;
+                    let mut max_s = f64::NEG_INFINITY;
+                    let q_off = i * qd + qh * hd;
+                    for (idx, j) in (s_start..=i).enumerate() {
+                        let k_off = j * kvd + kvh * hd;
+                        let mut dot = 0.0f64;
+                        for d in 0..hd {
+                            dot += qr[q_off + d] * kr[k_off + d];
+                        }
+                        let s = dot * attn_scale;
+                        probs[idx] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    }
+                    let mut sum_e = 0.0f64;
+                    for p in &mut probs[..len] {
+                        *p = (*p - max_s).exp();
+                        sum_e += *p;
+                    }
+                    let inv_e = 1.0 / sum_e;
+                    let out_off = i * qd + qh * hd;
+                    let out_ptr = unsafe { (attn_out_ptr as *mut f64).add(out_off) };
+                    for (idx, j) in (s_start..=i).enumerate() {
+                        let w = probs[idx] * inv_e;
+                        let v_off = j * kvd + kvh * hd;
+                        for d in 0..hd {
+                            unsafe {
+                                *out_ptr.add(d) += w * v[v_off + d];
+                            }
+                        }
+                    }
+                }
+            });
+            (attn_out, None)
+        }
+    };
 
-    let gate: Vec<f64> = gate_pre.iter().map(|&z| sigmoid(z)).collect();
-    let gated: Vec<f64> = (0..t * qd).map(|idx| attn_out[idx] * gate[idx]).collect();
+    let mut gate = vec![0.0f64; t * qd];
+    let mut gated = vec![0.0f64; t * qd];
+    let gate_ptr = gate.as_mut_ptr() as usize;
+    let gated_ptr = gated.as_mut_ptr() as usize;
+    par_index_range(t * qd, 32_768, |i0, i1| unsafe {
+        let gp = gate_ptr as *mut f64;
+        let gdp = gated_ptr as *mut f64;
+        for idx in i0..i1 {
+            let g = sigmoid(gate_pre[idx]);
+            *gp.add(idx) = g;
+            *gdp.add(idx) = attn_out[idx] * g;
+        }
+    });
     let mut ao = layer.o_proj.matmul_t_on(&gated, t, backend)?;
     for src in [ll, kl].into_iter().flatten() {
         if let Some(m) = &src.o {
@@ -932,8 +1006,26 @@ fn forward_layer_inner(
     let ffn_inp: Vec<f64> = (0..t * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
 
     let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, t, h);
-    let mut fg = layer.ff_gate_proj.matmul_t_on(&fn_in, t, backend)?;
-    let mut fu = layer.ff_up_proj.matmul_t_on(&fn_in, t, backend)?;
+    let (mut fg, mut fu) = match backend {
+        GlimmerBackend::Vulkan(vk) => {
+            let mut outs = vk.matmul_t_multi(
+                &fn_in,
+                &[
+                    (&layer.ff_gate_proj.data, inter),
+                    (&layer.ff_up_proj.data, inter),
+                ],
+                t,
+                h,
+            )?;
+            let fu = outs.pop().unwrap();
+            let fg = outs.pop().unwrap();
+            (fg, fu)
+        }
+        _ => (
+            layer.ff_gate_proj.matmul_t_on(&fn_in, t, backend)?,
+            layer.ff_up_proj.matmul_t_on(&fn_in, t, backend)?,
+        ),
+    };
     for src in [ll, kl].into_iter().flatten() {
         if let Some(m) = &src.ff_gate {
             m.add_forward(&fn_in, t, &mut fg);
@@ -942,9 +1034,14 @@ fn forward_layer_inner(
             m.add_forward(&fn_in, t, &mut fu);
         }
     }
-    let fm: Vec<f64> = (0..t * inter)
-        .map(|idx| fg[idx] * sigmoid(fg[idx]) * fu[idx])
-        .collect();
+    let mut fm = vec![0.0f64; t * inter];
+    let fm_ptr = fm.as_mut_ptr() as usize;
+    par_index_range(t * inter, 32_768, |i0, i1| unsafe {
+        let fp = fm_ptr as *mut f64;
+        for idx in i0..i1 {
+            *fp.add(idx) = fg[idx] * sigmoid(fg[idx]) * fu[idx];
+        }
+    });
     let mut fo = layer.ff_down_proj.matmul_t_on(&fm, t, backend)?;
     for src in [ll, kl].into_iter().flatten() {
         if let Some(m) = &src.ff_down {
@@ -965,6 +1062,7 @@ fn forward_layer_inner(
             kr,
             v,
             attn_out,
+            attn_lse,
             gate,
             gated,
             ao,
@@ -976,6 +1074,52 @@ fn forward_layer_inner(
             fo,
         },
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_tail_hidden_no_cache(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    t: usize,
+    h0: &[f64],
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<Vec<f64>> {
+    let mut x = h0.to_vec();
+    for (offset, layer) in layers.iter().enumerate() {
+        let l = start_layer + offset;
+        let ll = lora.map(|a| &a.layers[l]);
+        let kl = keep_lora.map(|a| &a.layers[l]);
+        let (next_x, _lc) = forward_layer_inner(cfg, layer, l, t, &x, ll, kl, backend)?;
+        x = next_x;
+    }
+    Ok(x)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_tail_hidden_checkpoints(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    t: usize,
+    h0: &[f64],
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<(Vec<f64>, Vec<Vec<f64>>)> {
+    let mut x = h0.to_vec();
+    let mut layer_inputs = Vec::with_capacity(layers.len());
+    for (offset, layer) in layers.iter().enumerate() {
+        let l = start_layer + offset;
+        let ll = lora.map(|a| &a.layers[l]);
+        let kl = keep_lora.map(|a| &a.layers[l]);
+        let (next_x, _lc) = forward_layer_inner(cfg, layer, l, t, &x, ll, kl, backend)?;
+        layer_inputs.push(x);
+        x = next_x;
+    }
+    Ok((x, layer_inputs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1072,6 +1216,332 @@ pub(crate) fn tail_loss_and_grads(
     )
 }
 
+pub(crate) const HEAD_CHUNK: usize = 32;
+
+/// Compute `[n_sup, hidden_size]` normed hidden vectors at supervised positions without keeping layer caches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_sup_hidden_no_cache_on(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    t: usize,
+    h0: &[f64],
+    sup_positions: &[usize],
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<Vec<f64>> {
+    let pre_out_norm = forward_tail_hidden_no_cache(
+        cfg,
+        start_layer,
+        layers,
+        t,
+        h0,
+        lora,
+        keep_lora,
+        backend,
+    )?;
+    let h = cfg.hidden_size;
+    let n_sup = sup_positions.len();
+    let out_normed = rms_norm_forward(&pre_out_norm, Some(output_norm), cfg.rms_norm_eps, t, h);
+    let mut sup_in = Vec::with_capacity(n_sup * h);
+    for &pos in sup_positions {
+        sup_in.extend_from_slice(&out_normed[pos * h..(pos + 1) * h]);
+    }
+    Ok(sup_in)
+}
+
+/// Compute `[n_sup, hidden_size]` normed hidden vectors and lightweight per-layer input checkpoints.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_sup_hidden_checkpoints_on(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    t: usize,
+    h0: &[f64],
+    sup_positions: &[usize],
+    lora: Option<&GlimmerLora>,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>)> {
+    let (pre_out_norm, layer_inputs) = forward_tail_hidden_checkpoints(
+        cfg,
+        start_layer,
+        layers,
+        t,
+        h0,
+        lora,
+        keep_lora,
+        backend,
+    )?;
+    let h = cfg.hidden_size;
+    let n_sup = sup_positions.len();
+    let out_normed = rms_norm_forward(&pre_out_norm, Some(output_norm), cfg.rms_norm_eps, t, h);
+    let mut sup_in = Vec::with_capacity(n_sup * h);
+    for &pos in sup_positions {
+        sup_in.extend_from_slice(&out_normed[pos * h..(pos + 1) * h]);
+    }
+    Ok((sup_in, pre_out_norm, layer_inputs))
+}
+
+pub(crate) fn head_chunk_logits_on(
+    cfg: &GlimmerConfig,
+    lm_head: &Bf16Mat,
+    sup_in_chunk: &[f64],
+    chunk_len: usize,
+    backend: GlimmerBackend<'_>,
+) -> Result<Vec<f64>> {
+    let mut logits = lm_head.matmul_t_on(sup_in_chunk, chunk_len, backend)?;
+    let om = cfg.output_multiplier;
+    let cap = cfg.final_logit_softcapping;
+    let v = cfg.vocab_size;
+    let l_ptr = logits.as_mut_ptr() as usize;
+    par_for(chunk_len, |ci| unsafe {
+        let row = std::slice::from_raw_parts_mut((l_ptr as *mut f64).add(ci * v), v);
+        if cap > 0.0 {
+            let inv_cap = 1.0 / cap;
+            for l in row {
+                let z = *l * om;
+                *l = cap * (z * inv_cap).tanh();
+            }
+        } else if om != 1.0 {
+            for l in row {
+                *l *= om;
+            }
+        }
+    });
+    Ok(logits)
+}
+
+/// Computes `probs_out = softmax(logits)` and returns `logsumexp(logits)` so CE and KL
+/// need zero per-element `ln()` calls.
+pub(crate) fn softmax_logsumexp_row(logits: &[f64], probs_out: &mut [f64]) -> f64 {
+    let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut sum_exp = 0.0f64;
+    for (p, &l) in probs_out.iter_mut().zip(logits.iter()) {
+        let e = (l - max_l).exp();
+        *p = e;
+        sum_exp += e;
+    }
+    let inv_s = 1.0 / sum_exp;
+    for p in probs_out.iter_mut() {
+        *p *= inv_s;
+    }
+    max_l + sum_exp.ln()
+}
+
+fn softmax_row(logits: &[f64], probs_out: &mut [f64]) {
+    let _ = softmax_logsumexp_row(logits, probs_out);
+}
+
+fn lora_is_zero(lora: &GlimmerLora) -> bool {
+    for ll in &lora.layers {
+        for opt in [&ll.q, &ll.k, &ll.v, &ll.gate, &ll.o, &ll.ff_gate, &ll.ff_up, &ll.ff_down] {
+            if let Some(m) = opt {
+                if m.b.iter().any(|&v| v != 0.0) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Precompute frozen reference `[n_sup, hidden_size]` normed hidden vectors as `f32`
+/// so repeated epochs and heldout evals skip redundant reference transformer forwards.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_compute_ref_sup_in_on(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    tokens: &[u32],
+    loss_mask: &[bool],
+    h0: &[f64],
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<Vec<f32>> {
+    let t = tokens.len();
+    if t < 2 {
+        return Ok(Vec::new());
+    }
+    if loss_mask.len() != t {
+        bail!("loss_mask len ({}) != tokens len ({t})", loss_mask.len());
+    }
+    let sup_positions: Vec<usize> = (0..t - 1).filter(|&p| loss_mask[p]).collect();
+    if sup_positions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sup_f64 = tail_sup_hidden_no_cache_on(
+        cfg,
+        start_layer,
+        layers,
+        output_norm,
+        t,
+        h0,
+        &sup_positions,
+        None,
+        keep_lora,
+        backend,
+    )?;
+    Ok(sup_f64.into_iter().map(|v| v as f32).collect())
+}
+
+/// Forward-only supervised CE + KL(`p_ref || p_cand`) evaluation for heldout scoring.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_eval_ce_kl_on(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    lm_head: &Bf16Mat,
+    tokens: &[u32],
+    loss_mask: &[bool],
+    h0: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    backend: GlimmerBackend<'_>,
+) -> Result<(f64, f64, usize)> {
+    tail_eval_ce_kl_with_ref_on(
+        cfg, start_layer, layers, output_norm, lm_head, tokens, loss_mask, h0, lora, keep_lora, None, backend,
+    )
+}
+
+/// Forward-only supervised CE + KL(`p_ref || p_cand`) evaluation, optionally reusing cached
+/// `[n_sup, hidden_size]` frozen reference hidden states.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_eval_ce_kl_with_ref_on(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    lm_head: &Bf16Mat,
+    tokens: &[u32],
+    loss_mask: &[bool],
+    h0: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    cached_ref_sup_in: Option<&[f32]>,
+    backend: GlimmerBackend<'_>,
+) -> Result<(f64, f64, usize)> {
+    let t = tokens.len();
+    if t < 2 {
+        bail!("need at least 2 tokens for causal LM eval");
+    }
+    if loss_mask.len() != t {
+        bail!("loss_mask len ({}) != tokens len ({t})", loss_mask.len());
+    }
+    let sup_positions: Vec<usize> = (0..t - 1).filter(|&p| loss_mask[p]).collect();
+    let n_sup = sup_positions.len();
+    if n_sup == 0 {
+        return Ok((0.0, 0.0, 0));
+    }
+    let v = cfg.vocab_size;
+    for &pos in &sup_positions {
+        let target = tokens[pos + 1] as usize;
+        if target >= v {
+            bail!("target token {target} out of vocab {v}");
+        }
+    }
+    let is_zero = lora_is_zero(lora);
+    let h = cfg.hidden_size;
+    if let Some(rsi) = cached_ref_sup_in {
+        if rsi.len() != n_sup * h {
+            bail!("cached_ref_sup_in len ({}) != n_sup*h ({})", rsi.len(), n_sup * h);
+        }
+    }
+    let owned_cand_sup_in = if is_zero && cached_ref_sup_in.is_some() {
+        None
+    } else {
+        Some(tail_sup_hidden_no_cache_on(
+            cfg,
+            start_layer,
+            layers,
+            output_norm,
+            t,
+            h0,
+            &sup_positions,
+            if is_zero { None } else { Some(lora) },
+            keep_lora,
+            backend,
+        )?)
+    };
+    let owned_ref_sup_in = if is_zero || cached_ref_sup_in.is_some() {
+        None
+    } else {
+        Some(tail_sup_hidden_no_cache_on(
+            cfg, start_layer, layers, output_norm, t, h0, &sup_positions, None, keep_lora, backend,
+        )?)
+    };
+    let mut ce_slots = vec![0.0f64; n_sup];
+    let mut kl_slots = vec![0.0f64; n_sup];
+    let mut f64_scratch = Vec::<f64>::new();
+    let chunk_cap = HEAD_CHUNK.min(n_sup);
+    let mut p_cand_chunk = vec![0.0f64; chunk_cap * v];
+    let mut p_ref_chunk = if is_zero { Vec::new() } else { vec![0.0f64; chunk_cap * v] };
+    for c0 in (0..n_sup).step_by(HEAD_CHUNK) {
+        let c1 = (c0 + HEAD_CHUNK).min(n_sup);
+        let c_len = c1 - c0;
+        let cand_logits = if let Some(ref csi) = owned_cand_sup_in {
+            head_chunk_logits_on(cfg, lm_head, &csi[c0 * h..c1 * h], c_len, backend)?
+        } else {
+            let rsi = cached_ref_sup_in.expect("checked above");
+            f64_scratch.clear();
+            f64_scratch.extend(rsi[c0 * h..c1 * h].iter().map(|&x| x as f64));
+            head_chunk_logits_on(cfg, lm_head, &f64_scratch, c_len, backend)?
+        };
+        let ref_logits_opt = if is_zero {
+            None
+        } else if let Some(rsi) = cached_ref_sup_in {
+            f64_scratch.clear();
+            f64_scratch.extend(rsi[c0 * h..c1 * h].iter().map(|&x| x as f64));
+            Some(head_chunk_logits_on(cfg, lm_head, &f64_scratch, c_len, backend)?)
+        } else if let Some(ref rsi) = owned_ref_sup_in {
+            Some(head_chunk_logits_on(cfg, lm_head, &rsi[c0 * h..c1 * h], c_len, backend)?)
+        } else {
+            None
+        };
+        let ce_ptr = unsafe { ce_slots.as_mut_ptr().add(c0) } as usize;
+        let kl_ptr = unsafe { kl_slots.as_mut_ptr().add(c0) } as usize;
+        let pc_ptr = p_cand_chunk.as_mut_ptr() as usize;
+        let pr_ptr = p_ref_chunk.as_mut_ptr() as usize;
+        par_for(c_len, |ci| {
+            let pos = sup_positions[c0 + ci];
+            let target = tokens[pos + 1] as usize;
+            let row = &cand_logits[ci * v..(ci + 1) * v];
+            let p_cand = unsafe { std::slice::from_raw_parts_mut((pc_ptr as *mut f64).add(ci * v), v) };
+            let lse_c = softmax_logsumexp_row(row, p_cand);
+            let ce_si = (lse_c - row[target]).max(0.0);
+            let kl_si = if let Some(ref rl) = ref_logits_opt {
+                let r_row = &rl[ci * v..(ci + 1) * v];
+                let p_ref = unsafe { std::slice::from_raw_parts_mut((pr_ptr as *mut f64).add(ci * v), v) };
+                let lse_r = softmax_logsumexp_row(r_row, p_ref);
+                let lse_diff = lse_c - lse_r;
+                let mut k = 0.0f64;
+                for j in 0..v {
+                    let pr = p_ref[j];
+                    if pr > 0.0 {
+                        k += pr * ((r_row[j] - row[j]) + lse_diff);
+                    }
+                }
+                k.max(0.0)
+            } else {
+                0.0
+            };
+            unsafe {
+                *(ce_ptr as *mut f64).add(ci) = ce_si;
+                *(kl_ptr as *mut f64).add(ci) = kl_si;
+            }
+        });
+    }
+    let total_ce: f64 = ce_slots.iter().sum();
+    let total_kl: f64 = kl_slots.iter().sum();
+    let inv_n = 1.0 / (n_sup as f64);
+    Ok((total_ce * inv_n, total_kl * inv_n, n_sup))
+}
+
 /// Backend-parameterized tail forward + backward (`Cpu`, `Metal`, or `Vulkan`).
 /// Evaluates `lm_head` strictly on supervised positions (`loss_mask[pos] == true`), skipping
 /// prompt positions entirely with zero mathematical change.
@@ -1089,6 +1559,68 @@ pub(crate) fn tail_loss_and_grads_on(
     keep_lora: Option<&GlimmerLora>,
     backend: GlimmerBackend<'_>,
 ) -> Result<(f64, usize, GlimmerLoraGrads)> {
+    let (ce, _kl, n_sup, grads) = tail_ce_kl_loss_and_grads_on(
+        cfg, start_layer, layers, output_norm, lm_head, tokens, loss_mask, h0, lora, keep_lora, 0.0, false, backend,
+    )?;
+    Ok((ce, n_sup, grads))
+}
+
+/// Backend-parameterized tail forward + analytical backward for `L_ce + kl_beta * KL(p_ref || p_cand)`.
+/// Exact logit gradient: `(1 + kl_beta) * p_cand - one_hot(target) - kl_beta * p_ref`.
+/// When `kl_beta == 0.0 && !need_kl_metric`, skips the reference forward pass entirely.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_ce_kl_loss_and_grads_on(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    lm_head: &Bf16Mat,
+    tokens: &[u32],
+    loss_mask: &[bool],
+    h0: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    kl_beta: f64,
+    need_kl_metric: bool,
+    backend: GlimmerBackend<'_>,
+) -> Result<(f64, f64, usize, GlimmerLoraGrads)> {
+    tail_ce_kl_loss_and_grads_with_ref_on(
+        cfg,
+        start_layer,
+        layers,
+        output_norm,
+        lm_head,
+        tokens,
+        loss_mask,
+        h0,
+        lora,
+        keep_lora,
+        kl_beta,
+        need_kl_metric,
+        None,
+        backend,
+    )
+}
+
+/// Backend-parameterized tail forward + analytical backward for `L_ce + kl_beta * KL(p_ref || p_cand)`,
+/// optionally reusing precomputed `[n_sup, hidden_size]` frozen reference hidden states.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_ce_kl_loss_and_grads_with_ref_on(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    lm_head: &Bf16Mat,
+    tokens: &[u32],
+    loss_mask: &[bool],
+    h0: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    kl_beta: f64,
+    need_kl_metric: bool,
+    cached_ref_sup_in: Option<&[f32]>,
+    backend: GlimmerBackend<'_>,
+) -> Result<(f64, f64, usize, GlimmerLoraGrads)> {
     let t = tokens.len();
     if t < 2 {
         bail!("need at least 2 tokens for causal LM loss");
@@ -1100,74 +1632,123 @@ pub(crate) fn tail_loss_and_grads_on(
     let n_sup = sup_positions.len();
     let mut grads = GlimmerLoraGrads::zeros_like(lora);
     if n_sup == 0 {
-        return Ok((0.0, 0, grads));
+        return Ok((0.0, 0.0, 0, grads));
     }
 
-    let cache = forward_tail_hidden_with_cache(
-        cfg,
-        start_layer,
-        layers,
-        t,
-        h0,
-        Some(lora),
-        keep_lora,
-        backend,
-    )?;
     let v = cfg.vocab_size;
     let h = cfg.hidden_size;
-    let out_normed = rms_norm_forward(&cache.pre_out_norm, Some(output_norm), cfg.rms_norm_eps, t, h);
-
-    // Run `lm_head` strictly on supervised positions (massive win on 202k vocab!).
-    let mut sup_in = Vec::with_capacity(n_sup * h);
     for &pos in &sup_positions {
         let target = tokens[pos + 1] as usize;
         if target >= v {
             bail!("target token {target} out of vocab {v}");
         }
-        sup_in.extend_from_slice(&out_normed[pos * h..(pos + 1) * h]);
-    }
-    let mut sup_logits = lm_head.matmul_t_on(&sup_in, n_sup, backend)?;
-    let om = cfg.output_multiplier;
-    let cap = cfg.final_logit_softcapping;
-    for l in &mut sup_logits {
-        let mut z = *l * om;
-        if cap > 0.0 {
-            z = cap * (z / cap).tanh();
-        }
-        *l = z;
     }
 
-    let inv_n = 1.0 / (n_sup as f64);
-    let mut total_loss = 0.0f64;
-    let mut d_sup_logits = vec![0.0f64; n_sup * v];
-    for (si, &pos) in sup_positions.iter().enumerate() {
-        let target = tokens[pos + 1] as usize;
-        let row = &sup_logits[si * v..(si + 1) * v];
-        let max_l = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mut sum_exp = 0.0f64;
-        let d_row = &mut d_sup_logits[si * v..(si + 1) * v];
-        for j in 0..v {
-            let e = (row[j] - max_l).exp();
-            d_row[j] = e;
-            sum_exp += e;
-        }
-        let inv_s = 1.0 / sum_exp;
-        for d in d_row.iter_mut() {
-            *d *= inv_s;
-        }
-        total_loss += -d_row[target].max(1e-30).ln();
-        d_row[target] -= 1.0;
-        for j in 0..v {
-            let mut g = d_row[j] * inv_n;
-            if cap > 0.0 {
-                let s = row[j] / cap;
-                g *= 1.0 - s * s;
-            }
-            d_row[j] = g * om;
+    let compute_ref = kl_beta > 0.0 || need_kl_metric;
+    if let Some(rsi) = cached_ref_sup_in {
+        if rsi.len() != n_sup * h {
+            bail!("cached_ref_sup_in len ({}) != n_sup*h ({})", rsi.len(), n_sup * h);
         }
     }
+    let ref_sup_in_opt = if compute_ref && cached_ref_sup_in.is_none() {
+        let rsi = tail_sup_hidden_no_cache_on(
+            cfg, start_layer, layers, output_norm, t, h0, &sup_positions, None, keep_lora, backend,
+        )?;
+        Some(rsi)
+    } else {
+        None
+    };
+
+    let (cand_sup_in, pre_out_norm, layer_inputs) = tail_sup_hidden_checkpoints_on(
+        cfg, start_layer, layers, output_norm, t, h0, &sup_positions, Some(lora), keep_lora, backend,
+    )?;
+    let om = cfg.output_multiplier;
+    let cap = cfg.final_logit_softcapping;
+
+    let inv_n = 1.0 / (n_sup as f64);
+    let mut ce_slots = vec![0.0f64; n_sup];
+    let mut kl_slots = vec![0.0f64; n_sup];
     let mut d_sup_h = vec![0.0f64; n_sup * h];
-    lm_head.matmul_add_dx_on(&d_sup_logits, n_sup, &mut d_sup_h, backend)?;
+    let chunk_cap = HEAD_CHUNK.min(n_sup);
+    let mut d_chunk_logits = vec![0.0f64; chunk_cap * v];
+    let mut p_ref_chunk = if compute_ref { vec![0.0f64; chunk_cap * v] } else { Vec::new() };
+    let mut f64_scratch = Vec::<f64>::new();
+    for c0 in (0..n_sup).step_by(HEAD_CHUNK) {
+        let c1 = (c0 + HEAD_CHUNK).min(n_sup);
+        let c_len = c1 - c0;
+        let sup_logits = head_chunk_logits_on(cfg, lm_head, &cand_sup_in[c0 * h..c1 * h], c_len, backend)?;
+        let ref_logits_opt = if compute_ref {
+            if let Some(rsi) = cached_ref_sup_in {
+                f64_scratch.clear();
+                f64_scratch.extend(rsi[c0 * h..c1 * h].iter().map(|&x| x as f64));
+                Some(head_chunk_logits_on(cfg, lm_head, &f64_scratch, c_len, backend)?)
+            } else if let Some(ref rsi) = ref_sup_in_opt {
+                Some(head_chunk_logits_on(cfg, lm_head, &rsi[c0 * h..c1 * h], c_len, backend)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let ce_ptr = unsafe { ce_slots.as_mut_ptr().add(c0) } as usize;
+        let kl_ptr = unsafe { kl_slots.as_mut_ptr().add(c0) } as usize;
+        let d_ptr = d_chunk_logits.as_mut_ptr() as usize;
+        let pr_ptr = p_ref_chunk.as_mut_ptr() as usize;
+        par_for(c_len, |ci| {
+            let pos = sup_positions[c0 + ci];
+            let target = tokens[pos + 1] as usize;
+            let row = &sup_logits[ci * v..(ci + 1) * v];
+            let d_row = unsafe { std::slice::from_raw_parts_mut((d_ptr as *mut f64).add(ci * v), v) };
+            let lse_c = softmax_logsumexp_row(row, d_row);
+            let ce_si = (lse_c - row[target]).max(0.0);
+            let kl_si = if let Some(ref rl) = ref_logits_opt {
+                let r_row = &rl[ci * v..(ci + 1) * v];
+                let p_ref = unsafe { std::slice::from_raw_parts_mut((pr_ptr as *mut f64).add(ci * v), v) };
+                let lse_r = softmax_logsumexp_row(r_row, p_ref);
+                let lse_diff = lse_c - lse_r;
+                let mut k = 0.0f64;
+                for j in 0..v {
+                    let pc = d_row[j];
+                    let pr = p_ref[j];
+                    if pr > 0.0 {
+                        k += pr * ((r_row[j] - row[j]) + lse_diff);
+                    }
+                    let one_hot = if j == target { 1.0 } else { 0.0 };
+                    let mut g = ((1.0 + kl_beta) * pc - one_hot - kl_beta * pr) * inv_n;
+                    if cap > 0.0 {
+                        let s = row[j] / cap;
+                        g *= 1.0 - s * s;
+                    }
+                    d_row[j] = g * om;
+                }
+                k.max(0.0)
+            } else {
+                d_row[target] -= 1.0;
+                for j in 0..v {
+                    let mut g = d_row[j] * inv_n;
+                    if cap > 0.0 {
+                        let s = row[j] / cap;
+                        g *= 1.0 - s * s;
+                    }
+                    d_row[j] = g * om;
+                }
+                0.0
+            };
+            unsafe {
+                *(ce_ptr as *mut f64).add(ci) = ce_si;
+                *(kl_ptr as *mut f64).add(ci) = kl_si;
+            }
+        });
+        lm_head.matmul_add_dx_on(
+            &d_chunk_logits[..c_len * v],
+            c_len,
+            &mut d_sup_h[c0 * h..c1 * h],
+            backend,
+        )?;
+    }
+    drop(d_chunk_logits);
+    let total_ce: f64 = ce_slots.iter().sum();
+    let total_kl: f64 = kl_slots.iter().sum();
     let mut d_h = vec![0.0f64; t * h];
     for (si, &pos) in sup_positions.iter().enumerate() {
         d_h[pos * h..(pos + 1) * h].copy_from_slice(&d_sup_h[si * h..(si + 1) * h]);
@@ -1175,7 +1756,7 @@ pub(crate) fn tail_loss_and_grads_on(
 
     let mut d_x = vec![0.0f64; t * h];
     rms_norm_backward(
-        &cache.pre_out_norm,
+        &pre_out_norm,
         Some(output_norm),
         cfg.rms_norm_eps,
         t,
@@ -1192,7 +1773,7 @@ pub(crate) fn tail_loss_and_grads_on(
         }
     }
     if first_trainable == cfg.num_hidden_layers {
-        return Ok((total_loss * inv_n, n_sup, grads));
+        return Ok((total_ce * inv_n, total_kl * inv_n, n_sup, grads));
     }
 
     let n_heads = cfg.num_attention_heads;
@@ -1211,9 +1792,18 @@ pub(crate) fn tail_loss_and_grads_on(
 
     for l in (first_trainable..cfg.num_hidden_layers).rev() {
         let layer = &layers[l - start_layer];
-        let lc = &cache.layers[l - start_layer];
         let ll = &lora.layers[l];
         let kl = keep_lora.map(|k| &k.layers[l]);
+        let (_next_x, lc) = forward_layer_inner(
+            cfg,
+            layer,
+            l,
+            t,
+            &layer_inputs[l - start_layer],
+            Some(ll),
+            kl,
+            backend,
+        )?;
         let lg = &mut grads.layers[l];
 
         let mut d_fo = vec![0.0f64; t * h];
@@ -1231,17 +1821,39 @@ pub(crate) fn tail_loss_and_grads_on(
 
         let mut d_fg = vec![0.0f64; t * inter];
         let mut d_fu = vec![0.0f64; t * inter];
-        for idx in 0..t * inter {
-            let s = sigmoid(lc.fg[idx]);
-            let silu_g = lc.fg[idx] * s;
-            let d_silu = s * (1.0 + lc.fg[idx] * (1.0 - s));
-            d_fu[idx] = d_fm[idx] * silu_g;
-            d_fg[idx] = d_fm[idx] * lc.fu[idx] * d_silu;
-        }
+        let dfg_ptr = d_fg.as_mut_ptr() as usize;
+        let dfu_ptr = d_fu.as_mut_ptr() as usize;
+        par_index_range(t * inter, 32_768, |i0, i1| unsafe {
+            let fg_p = dfg_ptr as *mut f64;
+            let fu_p = dfu_ptr as *mut f64;
+            for idx in i0..i1 {
+                let s = sigmoid(lc.fg[idx]);
+                let silu_g = lc.fg[idx] * s;
+                let d_silu = s * (1.0 + lc.fg[idx] * (1.0 - s));
+                *fu_p.add(idx) = d_fm[idx] * silu_g;
+                *fg_p.add(idx) = d_fm[idx] * lc.fu[idx] * d_silu;
+            }
+        });
 
         let mut d_fn_in = vec![0.0f64; t * h];
-        layer.ff_gate_proj.matmul_add_dx_on(&d_fg, t, &mut d_fn_in, backend)?;
-        layer.ff_up_proj.matmul_add_dx_on(&d_fu, t, &mut d_fn_in, backend)?;
+        match backend {
+            GlimmerBackend::Vulkan(vk) => {
+                vk.matmul_add_dx_multi(
+                    &[
+                        (&d_fg, &layer.ff_gate_proj.data, inter),
+                        (&d_fu, &layer.ff_up_proj.data, inter),
+                    ],
+                    t,
+                    h,
+                    &mut d_fn_in,
+                    false,
+                )?;
+            }
+            _ => {
+                layer.ff_gate_proj.matmul_add_dx_on(&d_fg, t, &mut d_fn_in, backend)?;
+                layer.ff_up_proj.matmul_add_dx_on(&d_fu, t, &mut d_fn_in, backend)?;
+            }
+        }
         if let (Some(a), Some(g)) = (&ll.ff_gate, &mut lg.ff_gate) {
             a.backward(&lc.fn_in, &d_fg, t, &mut d_fn_in, g);
         }
@@ -1272,72 +1884,141 @@ pub(crate) fn tail_loss_and_grads_on(
 
         let mut d_attn_out = vec![0.0f64; t * qd];
         let mut d_gate_pre = vec![0.0f64; t * qd];
-        for idx in 0..t * qd {
-            let g = lc.gate[idx];
-            d_attn_out[idx] = d_gated[idx] * g;
-            d_gate_pre[idx] = d_gated[idx] * lc.attn_out[idx] * g * (1.0 - g);
-        }
+        let dao_ptr = d_attn_out.as_mut_ptr() as usize;
+        let dgp_ptr = d_gate_pre.as_mut_ptr() as usize;
+        par_index_range(t * qd, 32_768, |i0, i1| unsafe {
+            let aop = dao_ptr as *mut f64;
+            let gpp = dgp_ptr as *mut f64;
+            for idx in i0..i1 {
+                let g = lc.gate[idx];
+                *aop.add(idx) = d_gated[idx] * g;
+                *gpp.add(idx) = d_gated[idx] * lc.attn_out[idx] * g * (1.0 - g);
+            }
+        });
 
         let window = if cfg.is_sliding(l) {
             Some(cfg.sliding_window)
         } else {
             None
         };
-        let mut d_qr = vec![0.0f64; t * qd];
-        let mut d_kr = vec![0.0f64; t * kvd];
-        let mut d_v = vec![0.0f64; t * kvd];
-        for qh in 0..n_heads {
-            let kvh = qh / g_size;
-            for i in 0..t {
-                let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
-                let len = i - s_start + 1;
-                let mut probs = vec![0.0f64; len];
-                let mut max_s = f64::NEG_INFINITY;
-                let q_off = i * qd + qh * hd;
-                for (idx, j) in (s_start..=i).enumerate() {
-                    let k_off = j * kvd + kvh * hd;
-                    let mut dot = 0.0f64;
-                    for d in 0..hd {
-                        dot += lc.qr[q_off + d] * lc.kr[k_off + d];
-                    }
-                    let s = dot * attn_scale;
-                    probs[idx] = s;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                }
-                let mut sum_e = 0.0f64;
-                for p in &mut probs {
-                    *p = (*p - max_s).exp();
-                    sum_e += *p;
-                }
-                let inv_e = 1.0 / sum_e;
-                for p in &mut probs {
-                    *p *= inv_e;
-                }
-                let out_off = i * qd + qh * hd;
-                let mut d_probs = vec![0.0f64; len];
-                let mut dot_dp = 0.0f64;
-                for (idx, j) in (s_start..=i).enumerate() {
-                    let v_off = j * kvd + kvh * hd;
-                    let mut dp = 0.0f64;
-                    for d in 0..hd {
-                        dp += d_attn_out[out_off + d] * lc.v[v_off + d];
-                        d_v[v_off + d] += probs[idx] * d_attn_out[out_off + d];
-                    }
-                    d_probs[idx] = dp;
-                    dot_dp += probs[idx] * dp;
-                }
-                for (idx, j) in (s_start..=i).enumerate() {
-                    let ds = probs[idx] * (d_probs[idx] - dot_dp) * attn_scale;
-                    let k_off = j * kvd + kvh * hd;
-                    for d in 0..hd {
-                        d_qr[q_off + d] += ds * lc.kr[k_off + d];
-                        d_kr[k_off + d] += ds * lc.qr[q_off + d];
-                    }
-                }
+        let (d_qr, d_kr, d_v) = match (backend, lc.attn_lse.as_deref()) {
+            (GlimmerBackend::Vulkan(vk), Some(lse)) if hd <= 512 => {
+                let item = VkAttnItem {
+                    prefix_len: 0,
+                    block_len: t,
+                    k_all: &lc.kr,
+                    v_all: &lc.v,
+                };
+                vk.attn_bwd(
+                    &lc.qr,
+                    &lc.attn_out,
+                    &d_attn_out,
+                    lse,
+                    &[item],
+                    n_heads,
+                    n_kv,
+                    hd,
+                    false,
+                    window,
+                    attn_scale,
+                )?
             }
-        }
+            _ => {
+                let mut d_qr = vec![0.0f64; t * qd];
+                let mut d_kr = vec![0.0f64; t * kvd];
+                let mut d_v = vec![0.0f64; t * kvd];
+                let mut kr_heads = vec![vec![0.0f64; t * hd]; n_heads];
+                let mut v_heads = vec![vec![0.0f64; t * hd]; n_heads];
+                let d_qr_ptr = d_qr.as_mut_ptr() as usize;
+                let kr_head_ptrs: Vec<usize> =
+                    kr_heads.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+                let v_head_ptrs: Vec<usize> =
+                    v_heads.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+                par_for(n_heads, |qh| {
+                    let kvh = qh / g_size;
+                    let mut probs = Vec::<f64>::new();
+                    let mut d_probs = Vec::<f64>::new();
+                    let d_qr_raw = d_qr_ptr as *mut f64;
+                    let d_kr_h = unsafe {
+                        std::slice::from_raw_parts_mut(kr_head_ptrs[qh] as *mut f64, t * hd)
+                    };
+                    let d_v_h = unsafe {
+                        std::slice::from_raw_parts_mut(v_head_ptrs[qh] as *mut f64, t * hd)
+                    };
+                    for i in 0..t {
+                        let s_start = window.map(|w| i.saturating_sub(w - 1)).unwrap_or(0);
+                        let len = i - s_start + 1;
+                        probs.clear();
+                        probs.resize(len, 0.0);
+                        let mut max_s = f64::NEG_INFINITY;
+                        let q_off = i * qd + qh * hd;
+                        for (idx, j) in (s_start..=i).enumerate() {
+                            let k_off = j * kvd + kvh * hd;
+                            let mut dot = 0.0f64;
+                            for d in 0..hd {
+                                dot += lc.qr[q_off + d] * lc.kr[k_off + d];
+                            }
+                            let s = dot * attn_scale;
+                            probs[idx] = s;
+                            if s > max_s {
+                                max_s = s;
+                            }
+                        }
+                        let mut sum_e = 0.0f64;
+                        for p in &mut probs {
+                            *p = (*p - max_s).exp();
+                            sum_e += *p;
+                        }
+                        let inv_e = 1.0 / sum_e;
+                        for p in &mut probs {
+                            *p *= inv_e;
+                        }
+                        let out_off = i * qd + qh * hd;
+                        d_probs.clear();
+                        d_probs.resize(len, 0.0);
+                        let mut dot_dp = 0.0f64;
+                        for (idx, j) in (s_start..=i).enumerate() {
+                            let v_off = j * kvd + kvh * hd;
+                            let h_off = j * hd;
+                            let p_idx = probs[idx];
+                            let mut dp = 0.0f64;
+                            for d in 0..hd {
+                                let da = d_attn_out[out_off + d];
+                                dp += da * lc.v[v_off + d];
+                                d_v_h[h_off + d] += p_idx * da;
+                            }
+                            d_probs[idx] = dp;
+                            dot_dp += p_idx * dp;
+                        }
+                        for (idx, j) in (s_start..=i).enumerate() {
+                            let ds = probs[idx] * (d_probs[idx] - dot_dp) * attn_scale;
+                            let k_off = j * kvd + kvh * hd;
+                            let h_off = j * hd;
+                            unsafe {
+                                for d in 0..hd {
+                                    *d_qr_raw.add(q_off + d) += ds * lc.kr[k_off + d];
+                                    d_kr_h[h_off + d] += ds * lc.qr[q_off + d];
+                                }
+                            }
+                        }
+                    }
+                });
+                for qh in 0..n_heads {
+                    let kvh = qh / g_size;
+                    let kr_h = &kr_heads[qh];
+                    let v_h = &v_heads[qh];
+                    for j in 0..t {
+                        let k_off = j * kvd + kvh * hd;
+                        let h_off = j * hd;
+                        for d in 0..hd {
+                            d_kr[k_off + d] += kr_h[h_off + d];
+                            d_v[k_off + d] += v_h[h_off + d];
+                        }
+                    }
+                }
+                (d_qr, d_kr, d_v)
+            }
+        };
 
         let (mut d_qn, mut d_kn) = (d_qr, d_kr);
         if let Some(theta) = cfg.rope_theta(l) {
@@ -1354,10 +2035,28 @@ pub(crate) fn tail_loss_and_grads_on(
         rms_norm_backward(&lc.k, None, cfg.rms_norm_eps, t * n_kv, hd, &d_kn, &mut d_k);
 
         let mut d_attn_inp = vec![0.0f64; t * h];
-        layer.q_proj.matmul_add_dx_on(&d_q, t, &mut d_attn_inp, backend)?;
-        layer.k_proj.matmul_add_dx_on(&d_k, t, &mut d_attn_inp, backend)?;
-        layer.v_proj.matmul_add_dx_on(&d_v, t, &mut d_attn_inp, backend)?;
-        layer.gate_proj.matmul_add_dx_on(&d_gate_pre, t, &mut d_attn_inp, backend)?;
+        match backend {
+            GlimmerBackend::Vulkan(vk) => {
+                vk.matmul_add_dx_multi(
+                    &[
+                        (&d_q, &layer.q_proj.data, qd),
+                        (&d_k, &layer.k_proj.data, kvd),
+                        (&d_v, &layer.v_proj.data, kvd),
+                        (&d_gate_pre, &layer.gate_proj.data, qd),
+                    ],
+                    t,
+                    h,
+                    &mut d_attn_inp,
+                    false,
+                )?;
+            }
+            _ => {
+                layer.q_proj.matmul_add_dx_on(&d_q, t, &mut d_attn_inp, backend)?;
+                layer.k_proj.matmul_add_dx_on(&d_k, t, &mut d_attn_inp, backend)?;
+                layer.v_proj.matmul_add_dx_on(&d_v, t, &mut d_attn_inp, backend)?;
+                layer.gate_proj.matmul_add_dx_on(&d_gate_pre, t, &mut d_attn_inp, backend)?;
+            }
+        }
         if let (Some(a), Some(g)) = (&ll.q, &mut lg.q) {
             a.backward(&lc.attn_inp, &d_q, t, &mut d_attn_inp, g);
         }
@@ -1387,27 +2086,28 @@ pub(crate) fn tail_loss_and_grads_on(
         d_x = d_inp_sa;
     }
 
-    Ok((total_loss * inv_n, n_sup, grads))
+    Ok((total_ce * inv_n, total_kl * inv_n, n_sup, grads))
 }
 
-struct LayerCache {
-    inp_sa: Vec<f64>,
-    attn_inp: Vec<f64>,
-    q: Vec<f64>,
-    k: Vec<f64>,
-    qr: Vec<f64>,
-    kr: Vec<f64>,
-    v: Vec<f64>,
-    attn_out: Vec<f64>,
-    gate: Vec<f64>,
-    gated: Vec<f64>,
-    ao: Vec<f64>,
-    ffn_inp: Vec<f64>,
-    fn_in: Vec<f64>,
-    fg: Vec<f64>,
-    fu: Vec<f64>,
-    fm: Vec<f64>,
-    fo: Vec<f64>,
+pub(crate) struct LayerCache {
+    pub(crate) inp_sa: Vec<f64>,
+    pub(crate) attn_inp: Vec<f64>,
+    pub(crate) q: Vec<f64>,
+    pub(crate) k: Vec<f64>,
+    pub(crate) qr: Vec<f64>,
+    pub(crate) kr: Vec<f64>,
+    pub(crate) v: Vec<f64>,
+    pub(crate) attn_out: Vec<f64>,
+    pub(crate) attn_lse: Option<Vec<f32>>,
+    pub(crate) gate: Vec<f64>,
+    pub(crate) gated: Vec<f64>,
+    pub(crate) ao: Vec<f64>,
+    pub(crate) ffn_inp: Vec<f64>,
+    pub(crate) fn_in: Vec<f64>,
+    pub(crate) fg: Vec<f64>,
+    pub(crate) fu: Vec<f64>,
+    pub(crate) fm: Vec<f64>,
+    pub(crate) fo: Vec<f64>,
 }
 
 struct ForwardCache {
@@ -2050,6 +2750,7 @@ struct PoolState {
     next: usize,
     total: usize,
     remaining: usize,
+    active: bool,
     func: Option<fn(*const (), usize)>,
     ctx: usize,
     panicked: bool,
@@ -2080,6 +2781,7 @@ fn global_pool() -> &'static Arc<GlimmerPool> {
                 next: 0,
                 total: 0,
                 remaining: 0,
+                active: false,
                 func: None,
                 ctx: 0,
                 panicked: false,
@@ -2136,12 +2838,13 @@ pub(crate) fn par_for<F: Fn(usize) + Sync>(tasks: usize, f: F) {
         return;
     }
     let pool = global_pool();
-    // Serialize concurrent external callers via `in_use` (remaining == 0 implies idle).
+    // Serialize concurrent external callers via `active` until teardown finishes.
     let mut st = pool.lock.lock().unwrap();
-    while st.remaining > 0 {
+    while st.active || st.remaining > 0 {
         st = pool.done_cv.wait(st).unwrap();
     }
     IN_GLIMMER_POOL.with(|flag| flag.set(true));
+    st.active = true;
     st.gen = st.gen.wrapping_add(1);
     st.next = 0;
     st.total = tasks;
@@ -2185,6 +2888,8 @@ pub(crate) fn par_for<F: Fn(usize) + Sync>(tasks: usize, f: F) {
     let panicked = st.panicked;
     st.func = None;
     st.ctx = 0;
+    st.active = false;
+    pool.done_cv.notify_all();
     drop(st);
     IN_GLIMMER_POOL.with(|flag| flag.set(false));
     if panicked {
@@ -2351,6 +3056,19 @@ pub(crate) fn rms_norm_backward(
     }
 }
 
+pub(crate) fn par_index_range(n: usize, min_work_per_thread: usize, f: impl Fn(usize, usize) + Sync) {
+    let n_workers = parallel_workers(n, n, min_work_per_thread);
+    if n_workers <= 1 {
+        f(0, n);
+    } else {
+        let per = n.div_ceil(n_workers);
+        par_for(n.div_ceil(per), |wi| {
+            let i0 = wi * per;
+            f(i0, (i0 + per).min(n));
+        });
+    }
+}
+
 /// Apply Hugging Face `rotate_half` RoPE in place on `[T, n_heads, head_dim]` starting at `pos_offset`.
 /// When `inverse` is true, applies the transpose/inverse rotation for backward.
 pub(crate) fn apply_rotate_half_rope_with_offset(
@@ -2367,25 +3085,41 @@ pub(crate) fn apply_rotate_half_rope_with_offset(
     let inv_freqs: Vec<f64> = (0..half)
         .map(|j| theta.powf(-((2 * j) as f64) / (head_dim as f64)))
         .collect();
-    for pos in 0..t {
-        let abs_pos = (pos_offset + pos) as f64;
-        for (j, &inv_freq) in inv_freqs.iter().enumerate() {
-            let (s_raw, c) = (abs_pos * inv_freq).sin_cos();
-            let s = if inverse { -s_raw } else { s_raw };
-            for hd in 0..n_heads {
-                let base = pos * stride_t + hd * head_dim;
-                let x0 = x[base + j];
-                let x1 = x[base + half + j];
-                x[base + j] = x0 * c - x1 * s;
-                x[base + half + j] = x1 * c + x0 * s;
+    let x_ptr = x.as_mut_ptr() as usize;
+    let run_range = |p0: usize, p1: usize| {
+        for pos in p0..p1 {
+            let abs_pos = (pos_offset + pos) as f64;
+            let row_slice = unsafe {
+                std::slice::from_raw_parts_mut((x_ptr as *mut f64).add(pos * stride_t), stride_t)
+            };
+            for (j, &inv_freq) in inv_freqs.iter().enumerate() {
+                let (s_raw, c) = (abs_pos * inv_freq).sin_cos();
+                let s = if inverse { -s_raw } else { s_raw };
+                for hd in 0..n_heads {
+                    let base = hd * head_dim;
+                    let x0 = row_slice[base + j];
+                    let x1 = row_slice[base + half + j];
+                    row_slice[base + j] = x0 * c - x1 * s;
+                    row_slice[base + half + j] = x1 * c + x0 * s;
+                }
             }
         }
+    };
+    let n_workers = parallel_workers(t * stride_t, t, 32_768);
+    if n_workers <= 1 {
+        run_range(0, t);
+    } else {
+        let per = t.div_ceil(n_workers);
+        par_for(t.div_ceil(per), |wi| {
+            let p0 = wi * per;
+            run_range(p0, (p0 + per).min(t));
+        });
     }
 }
 
 /// Apply Hugging Face `rotate_half` RoPE in place on `[T, n_heads, head_dim]`.
 /// When `inverse` is true, applies the transpose/inverse rotation for backward.
-fn apply_rotate_half_rope(
+pub(crate) fn apply_rotate_half_rope(
     x: &mut [f64],
     t: usize,
     n_heads: usize,
@@ -2513,5 +3247,80 @@ mod tests {
         let g3 = grads.layers[3].o.as_ref().unwrap();
         assert!(g3.b.iter().any(|&v| v.abs() > 0.0));
         assert!(g3.a.iter().any(|&v| v.abs() > 0.0));
+    }
+
+    #[test]
+    fn tail_ce_kl_matches_finite_diff_and_zero_lora_kl() {
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 31);
+        let tokens = vec![1, 5, 9, 13, 2];
+        let mask = vec![false, true, true, true, false];
+        let h0 = forward_embed_norm(&cfg, &body.embed_tokens, &tokens).unwrap();
+
+        let zero_lora = GlimmerLora::init_layers(&cfg, 2, 3, 4, 8.0, &GlimmerLoraTargets::o_proj_only(), 7);
+        let (ce0, kl0, n0, _) = tail_ce_kl_loss_and_grads_on(
+            &cfg, 0, &body.layers, &body.output_norm, &body.lm_head, &tokens, &mask, &h0,
+            &zero_lora, None, 0.05, true, GlimmerBackend::Cpu,
+        ).unwrap();
+        assert_eq!(n0, 3);
+        assert!(kl0.abs() < 1e-12, "zero LoRA must have zero KL, got {kl0}");
+        assert!(ce0 > 0.0);
+
+        let mut lora = zero_lora;
+        let mut rng = ChaCha8Rng::seed_from_u64(99);
+        lora.for_each_mut(|m| {
+            for b in &mut m.b {
+                *b = (rng.next_u32() as f32 / u32::MAX as f32 * 2.0 - 1.0) * 0.08;
+            }
+        });
+        let kl_beta = 0.25;
+        let (ce1, kl1, _, grads) = tail_ce_kl_loss_and_grads_on(
+            &cfg, 0, &body.layers, &body.output_norm, &body.lm_head, &tokens, &mask, &h0,
+            &lora, None, kl_beta, true, GlimmerBackend::Cpu,
+        ).unwrap();
+        assert!(kl1 > 1e-7, "perturbed LoRA must produce positive KL, got {kl1}");
+        let (eval_ce, eval_kl, eval_n) = tail_eval_ce_kl_on(
+            &cfg, 0, &body.layers, &body.output_norm, &body.lm_head, &tokens, &mask, &h0,
+            &lora, None, GlimmerBackend::Cpu,
+        ).unwrap();
+        assert_eq!(eval_n, 3);
+        assert!((eval_ce - ce1).abs() < 1e-12 && (eval_kl - kl1).abs() < 1e-12);
+
+        let obj = |l_mod: &GlimmerLora| -> f64 {
+            let (c, k, _) = tail_eval_ce_kl_on(
+                &cfg, 0, &body.layers, &body.output_norm, &body.lm_head, &tokens, &mask, &h0,
+                l_mod, None, GlimmerBackend::Cpu,
+            ).unwrap();
+            c + kl_beta * k
+        };
+        let eps = 1e-4f32;
+        for idx in [0usize, 3, 7] {
+            let mut lp = lora.clone();
+            let mut lm = lora.clone();
+            lp.layers[3].o.as_mut().unwrap().b[idx] += eps;
+            lm.layers[3].o.as_mut().unwrap().b[idx] -= eps;
+            let fd = (obj(&lp) - obj(&lm)) / (2.0 * eps as f64);
+            let an = grads.layers[3].o.as_ref().unwrap().b[idx];
+            assert!((fd - an).abs() < 2e-4, "KL grad mismatch at b[{idx}]: fd={fd:.6} an={an:.6}");
+        }
+
+        let ref_sup = tail_compute_ref_sup_in_on(
+            &cfg, 0, &body.layers, &body.output_norm, &tokens, &mask, &h0, None, GlimmerBackend::Cpu,
+        ).unwrap();
+        let (ce_c, kl_c, n_c, grads_c) = tail_ce_kl_loss_and_grads_with_ref_on(
+            &cfg, 0, &body.layers, &body.output_norm, &body.lm_head, &tokens, &mask, &h0,
+            &lora, None, kl_beta, true, Some(&ref_sup), GlimmerBackend::Cpu,
+        ).unwrap();
+        assert_eq!(n_c, 3);
+        assert!((ce_c - ce1).abs() < 1e-6 && (kl_c - kl1).abs() < 1e-6);
+        for (a, b) in grads_c.layers[3].o.as_ref().unwrap().b.iter().zip(grads.layers[3].o.as_ref().unwrap().b.iter()) {
+            assert!((a - b).abs() < 1e-5, "cached ref grad mismatch: {a} vs {b}");
+        }
+        let (eval_c_ce, eval_c_kl, eval_c_n) = tail_eval_ce_kl_with_ref_on(
+            &cfg, 0, &body.layers, &body.output_norm, &body.lm_head, &tokens, &mask, &h0,
+            &lora, None, Some(&ref_sup), GlimmerBackend::Cpu,
+        ).unwrap();
+        assert_eq!(eval_c_n, 3);
+        assert!((eval_c_ce - ce1).abs() < 1e-6 && (eval_c_kl - kl1).abs() < 1e-6);
     }
 }

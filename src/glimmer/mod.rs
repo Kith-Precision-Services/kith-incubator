@@ -6,17 +6,25 @@
 //! - Exact dense 52-layer hybrid attention math: `3:1` sliding-window (`2048`) / full NoPE
 //!   (`rope_theta == 0.0`), scaleless embedding RMSNorm, scaleless QK RMSNorm scaled by
 //!   `qk_scale_factor`, sigmoid attention output gate before `o_proj`, shifted `+1.0` block
-//!   norms (`post_norm_eps = 1e-8`), unshifted final norm, `output_multiplier`, and
+//!   norms (`post_norm_eps = 1e-8`), shifted final norm, `output_multiplier`, and
 //!   `final_logit_softcapping`.
 //! - Deterministic chat-template translation for known SFT datasets (no teacher scoring required).
 //! - Clean LoRA forward, exact analytical backward, AdamW SFT sit, and safetensors adapter export.
+//! - Pure-Rust GPU Split-FP32 (`16.00 bpw` active RNE BF16 + `16.00 bpw` `u16_lo` = `32.00 bpw` master)
+//!   unfrozen body/tail trainer, joint Weight-Shared Gated Loop Transformer (`GlimmerLoopCtrls`),
+//!   pre-sit `care_gate` (`CARE_STOP` exit 5), BTX MoE upcycler, and
+//!   Blended House + EXL3/QTIP `2.780 bpw` dense / `2.610 bpw` BTX MoE quantization engine.
 
 pub mod body;
+pub mod btx;
 pub mod cache;
+pub mod care_gate;
 pub mod cli;
 pub mod config;
+pub mod exl3;
 pub mod litetree;
 pub mod load;
+pub mod loop_unfrozen;
 #[cfg(target_os = "macos")]
 pub mod metal_mm;
 pub mod orth;
@@ -24,19 +32,37 @@ pub mod sit;
 pub mod solospec;
 pub mod tail_fusion;
 pub mod template;
+pub mod unfrozen;
 pub mod vk_mm;
 
 pub use body::{
     GlimmerBackend, GlimmerBody, GlimmerLayer, GlimmerLora, GlimmerLoraGrads, GlimmerLoraTargets,
     LayerLora, LayerLoraGrads,
 };
+pub use btx::{
+    compute_btx_budget_summary, export_btx_moe_safetensors, load_and_verify_btx_experts,
+    run_btx_upcycle_cli, train_btx_routers, BtxBudgetSummary, BtxExpertFfn, BtxMoeLayer,
+    GlimmerBtxUpcycleCli,
+};
 pub use cache::{build_hidden_cache, load_hidden_cache, CachedHiddenRow, GlimmerTail};
+pub use care_gate::{
+    load_row_families, verify_presit_care_gate, CareGateOptions, CareGateReport, CareRowViolation,
+    CareStopError, CareWordBank,
+};
 pub use cli::{
-    run_cache_cli, run_litetree_train_cli, run_sft_cli, run_solospec_cache_cli,
-    run_solospec_compress_cli, run_solospec_probe_cli, run_solospec_sit_cli, run_translate_cli,
-    GlimmerCacheCli, GlimmerSftCli, GlimmerTranslateCli,
+    run_cache_cli, run_full_sft_cli, run_litetree_train_cli, run_sft_cli,
+    run_solospec_cache_cli, run_solospec_compress_cli, run_solospec_probe_cli,
+    run_solospec_sit_cli, run_translate_cli, GlimmerCacheCli, GlimmerFullSftCli, GlimmerSftCli,
+    GlimmerTranslateCli,
 };
 pub use config::{GlimmerConfig, LayerKind};
+pub use exl3::{
+    dequant_q6_k, dequantize_matrix_exl3, evaluate_mixa_kld_witness, plan_muse_glimmer_mixa,
+    quant_q6_k, quantize_matrix_exl3, rotate_hessian_had, rotate_weight_had,
+    run_exl3_hessian_cli, run_exl3_quant_cli, unrotate_weight_had, GlimmerExl3HessianCli,
+    GlimmerExl3QuantCli, MixABitPlan, MixAKind, DEFAULT_BTX3_MIXA_TARGET_BPW,
+    DEFAULT_DENSE_MIXA_TARGET_BPW, HARD_SUB3_BPW_CEILING,
+};
 pub use litetree::{
     collect_litetree_samples_from_cache, eval_litetree_metrics, load_samples_jsonl,
     train_litetree_samples, F32EmbedTable, GlimmerLitetreeTrainCli, LiteTreeAdamW,
@@ -44,10 +70,19 @@ pub use litetree::{
     SoloSpecLiteTreeHead, TokenEmbedReader, LITETREE_MAX_BLOCK_SIZE,
 };
 pub use load::ShardedSafetensors;
+pub use loop_unfrozen::{
+    eval_loop_unfrozen_passes_on, parse_loop_range, run_glimmer_loop_unfrozen_batch_step_on,
+    GlimmerLayerCtrl, GlimmerLoopCtrls, GlimmerLoopGrads, GlimmerLoopOpt, LoopEvalMetrics,
+    LoopUnfrozenStepConfig, LoopUnfrozenStepMetrics,
+};
 #[cfg(target_os = "macos")]
 pub use metal_mm::GlimmerMetal;
 pub use orth::{load_lora_safetensors, OrthSubspace};
-pub use sit::{run_glimmer_sft_step, run_glimmer_tail_sft_step, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow};
+pub use sit::{
+    export_glimmer_lora_gguf, run_glimmer_sft_step, run_glimmer_tail_ce_kl_step_on,
+    run_glimmer_tail_ce_kl_step_with_refs_on, run_glimmer_tail_sft_step, save_lora_peft_dir,
+    shift_target_sup_masks, GlimmerAdamW, GlimmerSitConfig, GlimmerSitRow,
+};
 pub use solospec::{
     backward_solospec_draft, backward_solospec_draft_batch, build_glimmer_draft_canvas,
     build_solospec_teacher_cache, build_solospec_teacher_cache_with_taps,
@@ -71,5 +106,13 @@ pub use tail_fusion::{
 pub use template::{
     escape_attr, escape_header, escape_text, render_atem_call, render_conversation, ChatMessage,
     RenderedTurn, ToolCall,
+};
+pub use unfrozen::{
+    decode_split_f32, encode_split_f32, eval_tail_unfrozen_ce_kl_with_ref_on,
+    restore_unfrozen_tail, run_glimmer_tail_unfrozen_batch_step_on,
+    run_glimmer_tail_unfrozen_batch_step_with_disk_on, run_glimmer_tail_unfrozen_ce_kl_step_on,
+    save_unfrozen_tail_safetensors, snapshot_unfrozen_tail, DiskMasterLo, ExportSafetensorsReport,
+    GlimmerUnfrozenAdaFactor, UnfrozenStepConfig, UnfrozenStepMetrics, UnfrozenTailSnapshot,
+    UnfrozenTargets,
 };
 pub use vk_mm::GlimmerVulkan;

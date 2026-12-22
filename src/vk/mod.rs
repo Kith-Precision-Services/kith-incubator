@@ -86,6 +86,12 @@ pub mod spv {
     pub const GLIMMER_F32_MM_SKINNY: &[u8] = spv!("glimmer_f32_mm_skinny");
     pub const GLIMMER_ADAMW: &[u8] = spv!("glimmer_adamw");
     pub const GLIMMER_SUM_SQ: &[u8] = spv!("glimmer_sum_sq");
+    pub const GLIMMER_ADAFACTOR_ROW_STATS: &[u8] = spv!("glimmer_adafactor_row_stats");
+    pub const GLIMMER_ADAFACTOR_COL_STATS: &[u8] = spv!("glimmer_adafactor_col_stats");
+    pub const GLIMMER_ADAFACTOR_FACTORS: &[u8] = spv!("glimmer_adafactor_factors");
+    pub const GLIMMER_ADAFACTOR_URMS: &[u8] = spv!("glimmer_adafactor_urms");
+    pub const GLIMMER_ADAFACTOR_CLIP: &[u8] = spv!("glimmer_adafactor_clip");
+    pub const GLIMMER_ADAFACTOR_STEP_BF16: &[u8] = spv!("glimmer_adafactor_step_bf16");
 }
 
 /// The one device (P4's `Gpu`), opened once, with M2's buffers, pipelines and recorder on it.

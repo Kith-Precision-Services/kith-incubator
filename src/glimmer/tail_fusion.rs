@@ -29,6 +29,9 @@ const KEY_FC_UP: &str = "solospec_tail_fusion.fc_up";
 const KEY_OUT_NORM: &str = "solospec_tail_fusion.out_norm_w";
 const KEY_POS_EMB: &str = "solospec_tail_fusion.pos_emb";
 const KEY_SLOT_GATE: &str = "solospec_tail_fusion.slot_gate";
+const KEY_SLOT_CONV: &str = "solospec_tail_fusion.slot_conv_w";
+/// Depthwise bidirectional local slot-mixing kernel width across draft slots `j = 0..B-1`.
+pub const SLOT_CONV_K: usize = 3;
 
 /// Return the sibling fusion safetensors path for a PEFT directory or raw `.safetensors` file.
 pub fn sibling_fusion_path(lora_path: &Path) -> PathBuf {
@@ -67,6 +70,8 @@ pub struct GlimmerTailFusion {
     pub pos_emb: Vec<f32>,
     /// Learned per-slot context blend gate `[block_size, hidden_size]`, init `1.0`.
     pub slot_gate: Vec<f32>,
+    /// Learned depthwise bidirectional slot-mixing residual conv `[3, hidden_size]`, init `0.0`.
+    pub slot_conv_w: Vec<f32>,
 }
 
 /// Exact analytical gradients matching `GlimmerTailFusion`.
@@ -78,6 +83,7 @@ pub struct TailFusionGrads {
     pub out_norm_w: Vec<f64>,
     pub pos_emb: Vec<f64>,
     pub slot_gate: Vec<f64>,
+    pub slot_conv_w: Vec<f64>,
 }
 
 struct FusionItemCache {
@@ -88,6 +94,7 @@ struct FusionItemCache {
     h_act: Vec<f64>,
     ctx_raw: Vec<f64>,
     fused_ctx: Vec<f64>,
+    pre_conv: Vec<f64>,
 }
 
 /// Saved forward intermediates for exact reverse-mode `GlimmerTailFusion::backward`.
@@ -111,6 +118,8 @@ pub struct TailFusionAdamW {
     v_pos_emb: Vec<f64>,
     m_slot_gate: Vec<f64>,
     v_slot_gate: Vec<f64>,
+    m_slot_conv: Vec<f64>,
+    v_slot_conv: Vec<f64>,
 }
 
 impl GlimmerTailFusion {
@@ -152,6 +161,7 @@ impl GlimmerTailFusion {
             out_norm_w: vec![1.0f32; hidden_size],
             pos_emb: vec![0.0f32; block_size * hidden_size],
             slot_gate: vec![1.0f32; block_size * hidden_size],
+            slot_conv_w: vec![0.0f32; SLOT_CONV_K * hidden_size],
         })
     }
 
@@ -166,6 +176,7 @@ impl GlimmerTailFusion {
             + self.out_norm_w.len()
             + self.pos_emb.len()
             + self.slot_gate.len()
+            + self.slot_conv_w.len()
     }
 
     pub fn zero_grad(&self) -> TailFusionGrads {
@@ -176,6 +187,7 @@ impl GlimmerTailFusion {
             out_norm_w: vec![0.0; self.out_norm_w.len()],
             pos_emb: vec![0.0; self.pos_emb.len()],
             slot_gate: vec![0.0; self.slot_gate.len()],
+            slot_conv_w: vec![0.0; self.slot_conv_w.len()],
         }
     }
 
@@ -233,15 +245,7 @@ impl GlimmerTailFusion {
             let mut fused_ctx = vec![0.0f64; d];
             rms_norm_weighted_fwd(&ctx_raw, &self.out_norm_w, self.eps, &mut fused_ctx);
 
-            let mut fused = vec![0.0f64; block_len * d];
-            for j in 0..block_len {
-                let base = j * d;
-                for di in 0..d {
-                    fused[base + di] = emb[base + di]
-                        + self.pos_emb[base + di] as f64
-                        + (self.slot_gate[base + di] as f64) * fused_ctx[di];
-                }
-            }
+            let (fused, pre_conv) = self.inject_slots(emb, &fused_ctx, block_len);
             out_embeds.push(fused);
             offsets.push(offsets.last().unwrap() + block_len);
             items.push(FusionItemCache {
@@ -252,9 +256,86 @@ impl GlimmerTailFusion {
                 h_act: h_act_all[gi * r..(gi + 1) * r].to_vec(),
                 ctx_raw,
                 fused_ctx,
+                pre_conv,
             });
         }
         Ok((out_embeds, TailFusionCache { offsets, items }))
+    }
+
+    /// Slot injection shared by every forward: `pre = emb + pos_emb[j] + slot_gate[j] * fused_ctx`,
+    /// then the bidirectional depthwise slot mixer `out[j] = pre[j] + w0*pre[j-1] + w1*pre[j] + w2*pre[j+1]`.
+    /// Returns `(out, pre)`; `pre` is kept for the backward.
+    fn inject_slots(&self, emb: &[f64], fused_ctx: &[f64], block_len: usize) -> (Vec<f64>, Vec<f64>) {
+        let d = self.hidden_size;
+        let mut pre_conv = vec![0.0f64; block_len * d];
+        for j in 0..block_len {
+            let base = j * d;
+            for di in 0..d {
+                pre_conv[base + di] = emb[base + di]
+                    + self.pos_emb[base + di] as f64
+                    + (self.slot_gate[base + di] as f64) * fused_ctx[di];
+            }
+        }
+        let (cw0, cw1, cw2) = (&self.slot_conv_w[0..d], &self.slot_conv_w[d..2 * d], &self.slot_conv_w[2 * d..3 * d]);
+        let mut fused = pre_conv.clone();
+        for j in 0..block_len {
+            let base = j * d;
+            for di in 0..d {
+                let mut v = fused[base + di] + (cw1[di] as f64) * pre_conv[base + di];
+                if j > 0 {
+                    v += (cw0[di] as f64) * pre_conv[(j - 1) * d + di];
+                }
+                if j + 1 < block_len {
+                    v += (cw2[di] as f64) * pre_conv[(j + 1) * d + di];
+                }
+                fused[base + di] = v;
+            }
+        }
+        (fused, pre_conv)
+    }
+
+    /// Backward of `inject_slots` plus the output RMSNorm for one item: accumulates the slot mixer,
+    /// `pos_emb`, `slot_gate` and `out_norm_w` grads and writes `d_ctx_raw` (`[hidden_size]`).
+    fn inject_slots_bwd(
+        &self,
+        it: &FusionItemCache,
+        d_x0_item: &[f64],
+        grads: &mut TailFusionGrads,
+        d_ctx_raw: &mut [f64],
+    ) {
+        let d = self.hidden_size;
+        let b_len = it.block_len;
+        let (cw0, cw1, cw2) = (&self.slot_conv_w[0..d], &self.slot_conv_w[d..2 * d], &self.slot_conv_w[2 * d..3 * d]);
+        let mut d_pre = vec![0.0f64; b_len * d];
+        for j in 0..b_len {
+            let p_base = j * d;
+            for di in 0..d {
+                let gy = d_x0_item[p_base + di];
+                d_pre[p_base + di] += gy * (1.0 + cw1[di] as f64);
+                grads.slot_conv_w[d + di] += gy * it.pre_conv[p_base + di];
+                if j > 0 {
+                    let prev = (j - 1) * d + di;
+                    d_pre[prev] += gy * cw0[di] as f64;
+                    grads.slot_conv_w[di] += gy * it.pre_conv[prev];
+                }
+                if j + 1 < b_len {
+                    let nxt = (j + 1) * d + di;
+                    d_pre[nxt] += gy * cw2[di] as f64;
+                    grads.slot_conv_w[2 * d + di] += gy * it.pre_conv[nxt];
+                }
+            }
+        }
+        let mut d_fused_ctx = vec![0.0f64; d];
+        for j in 0..b_len {
+            let p_base = j * d;
+            for di in 0..d {
+                let g = d_pre[p_base + di];
+                grads.pos_emb[p_base + di] += g;
+                grads.slot_gate[p_base + di] += g * it.fused_ctx[di];
+                d_fused_ctx[di] += g * self.slot_gate[p_base + di] as f64;
+            }
+        }
+        rms_norm_weighted_bwd(&it.ctx_raw, &self.out_norm_w, self.eps, &d_fused_ctx, d_ctx_raw, &mut grads.out_norm_w);
     }
 
     /// Backward pass using GPU-resident `fc_down`/`fc_up` (accumulates their grads in VRAM and
@@ -277,27 +358,9 @@ impl GlimmerTailFusion {
 
         let mut d_ctx_raw_all = vec![0.0f64; n_items * d];
         for (gi, it) in cache.items.iter().enumerate() {
-            let off = cache.offsets[gi];
-            let b_len = it.block_len;
-            let mut d_fused_ctx = vec![0.0f64; d];
-            for j in 0..b_len {
-                let x_base = (off + j) * d;
-                let p_base = j * d;
-                for di in 0..d {
-                    let g = d_x0[x_base + di];
-                    grads.pos_emb[p_base + di] += g;
-                    grads.slot_gate[p_base + di] += g * it.fused_ctx[di];
-                    d_fused_ctx[di] += g * self.slot_gate[p_base + di] as f64;
-                }
-            }
-            rms_norm_weighted_bwd(
-                &it.ctx_raw,
-                &self.out_norm_w,
-                self.eps,
-                &d_fused_ctx,
-                &mut d_ctx_raw_all[gi * d..(gi + 1) * d],
-                &mut grads.out_norm_w,
-            );
+            let off = cache.offsets[gi] * d;
+            let item_dx = &d_x0[off..off + it.block_len * d];
+            self.inject_slots_bwd(it, item_dx, grads, &mut d_ctx_raw_all[gi * d..(gi + 1) * d]);
         }
 
         let mut normed_all = Vec::with_capacity(n_items * in_d);
@@ -457,15 +520,7 @@ impl GlimmerTailFusion {
             let mut fused_ctx = vec![0.0f64; d];
             rms_norm_weighted_fwd(&ctx_raw, &self.out_norm_w, self.eps, &mut fused_ctx);
 
-            let mut fused = vec![0.0f64; block_len * d];
-            for j in 0..block_len {
-                let base = j * d;
-                for di in 0..d {
-                    fused[base + di] = emb[base + di]
-                        + self.pos_emb[base + di] as f64
-                        + (self.slot_gate[base + di] as f64) * fused_ctx[di];
-                }
-            }
+            let (fused, pre_conv) = self.inject_slots(emb, &fused_ctx, block_len);
             out_embeds.push(fused);
             offsets.push(offsets.last().unwrap() + block_len);
             items.push(FusionItemCache {
@@ -476,6 +531,7 @@ impl GlimmerTailFusion {
                 h_act: h_act_all[gi * r..(gi + 1) * r].to_vec(),
                 ctx_raw,
                 fused_ctx,
+                pre_conv,
             });
         }
 
@@ -498,27 +554,9 @@ impl GlimmerTailFusion {
         // 4. Backward through slot injection + 3a. output RMSNorm per item.
         let mut d_ctx_raw_all = vec![0.0f64; n_items * d];
         for (gi, it) in cache.items.iter().enumerate() {
-            let off = cache.offsets[gi];
-            let b_len = it.block_len;
-            let mut d_fused_ctx = vec![0.0f64; d];
-            for j in 0..b_len {
-                let x_base = (off + j) * d;
-                let p_base = j * d;
-                for di in 0..d {
-                    let g = d_x0[x_base + di];
-                    grads.pos_emb[p_base + di] += g;
-                    grads.slot_gate[p_base + di] += g * it.fused_ctx[di];
-                    d_fused_ctx[di] += g * self.slot_gate[p_base + di] as f64;
-                }
-            }
-            rms_norm_weighted_bwd(
-                &it.ctx_raw,
-                &self.out_norm_w,
-                self.eps,
-                &d_fused_ctx,
-                &mut d_ctx_raw_all[gi * d..(gi + 1) * d],
-                &mut grads.out_norm_w,
-            );
+            let off = cache.offsets[gi] * d;
+            let item_dx = &d_x0[off..off + it.block_len * d];
+            self.inject_slots_bwd(it, item_dx, grads, &mut d_ctx_raw_all[gi * d..(gi + 1) * d]);
         }
 
         // 3b. Batched `fc_up` backward (streams `fc_up` & `grads.fc_up` ONCE across all `n_items`).
@@ -707,6 +745,15 @@ impl GlimmerTailFusion {
         let (on_sh, out_norm_w) = load_f32(KEY_OUT_NORM)?;
         let (pe_sh, pos_emb) = load_f32(KEY_POS_EMB)?;
         let (sg_sh, slot_gate) = load_f32(KEY_SLOT_GATE)?;
+        let slot_conv_w = if st.tensor(KEY_SLOT_CONV).is_ok() {
+            let (sc_sh, sc_vals) = load_f32(KEY_SLOT_CONV)?;
+            if sc_sh != vec![SLOT_CONV_K, on_sh[0]] {
+                bail!("unexpected shape {sc_sh:?} for {KEY_SLOT_CONV}");
+            }
+            sc_vals
+        } else {
+            vec![0.0f32; SLOT_CONV_K * on_sh[0]]
+        };
 
         if on_sh.len() != 1 || fd_sh.len() != 2 || fu_sh.len() != 2 || pe_sh.len() != 2 || sg_sh.len() != 2 {
             bail!("unexpected tensor rank in {}", path.display());
@@ -738,6 +785,7 @@ impl GlimmerTailFusion {
             out_norm_w,
             pos_emb,
             slot_gate,
+            slot_conv_w,
         })
     }
 
@@ -751,6 +799,7 @@ impl GlimmerTailFusion {
             (KEY_OUT_NORM.to_string(), vec![self.hidden_size], self.out_norm_w.clone()),
             (KEY_POS_EMB.to_string(), vec![self.block_size, self.hidden_size], self.pos_emb.clone()),
             (KEY_SLOT_GATE.to_string(), vec![self.block_size, self.hidden_size], self.slot_gate.clone()),
+            (KEY_SLOT_CONV.to_string(), vec![SLOT_CONV_K, self.hidden_size], self.slot_conv_w.clone()),
         ]
     }
 }
@@ -778,6 +827,7 @@ impl TailFusionGrads {
         par_zero(&mut self.out_norm_w);
         par_zero(&mut self.pos_emb);
         par_zero(&mut self.slot_gate);
+        par_zero(&mut self.slot_conv_w);
     }
 
     pub fn add_scaled(&mut self, other: &TailFusionGrads, scale: f64) {
@@ -787,6 +837,7 @@ impl TailFusionGrads {
         axpy_f64_f64(&mut self.out_norm_w, &other.out_norm_w, scale);
         axpy_f64_f64(&mut self.pos_emb, &other.pos_emb, scale);
         axpy_f64_f64(&mut self.slot_gate, &other.slot_gate, scale);
+        axpy_f64_f64(&mut self.slot_conv_w, &other.slot_conv_w, scale);
     }
 
     pub fn small_norm_sq(&self) -> f64 {
@@ -829,6 +880,7 @@ impl TailFusionGrads {
             + par_sq(&self.out_norm_w)
             + par_sq(&self.pos_emb)
             + par_sq(&self.slot_gate)
+            + par_sq(&self.slot_conv_w)
     }
 }
 
@@ -882,6 +934,8 @@ impl TailFusionAdamW {
             v_pos_emb: vec![0.0; f.pos_emb.len()],
             m_slot_gate: vec![0.0; f.slot_gate.len()],
             v_slot_gate: vec![0.0; f.slot_gate.len()],
+            m_slot_conv: vec![0.0; f.slot_conv_w.len()],
+            v_slot_conv: vec![0.0; f.slot_conv_w.len()],
         }
     }
 
@@ -923,6 +977,7 @@ impl TailFusionAdamW {
         par_update_slice(&mut f.out_norm_w, &g.out_norm_w, &mut self.m_out_norm, &mut self.v_out_norm, clip_scale, cfg, b1, b2, bc1, bc2);
         par_update_slice(&mut f.pos_emb, &g.pos_emb, &mut self.m_pos_emb, &mut self.v_pos_emb, clip_scale, cfg, b1, b2, bc1, bc2);
         par_update_slice(&mut f.slot_gate, &g.slot_gate, &mut self.m_slot_gate, &mut self.v_slot_gate, clip_scale, cfg, b1, b2, bc1, bc2);
+        par_update_slice(&mut f.slot_conv_w, &g.slot_conv_w, &mut self.m_slot_conv, &mut self.v_slot_conv, clip_scale, cfg, b1, b2, bc1, bc2);
     }
 }
 

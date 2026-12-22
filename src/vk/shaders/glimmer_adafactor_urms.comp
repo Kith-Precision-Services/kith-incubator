@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+// Coalesced 2D sum-of-squares reducer for unclipped AdaFactor update `u = dw * r_fac * c_fac`.
+// Dispatched with `(4, 64, 1)` = 256 workgroups writing `urms_part[0..256]`.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer DwBuf { float dw[]; };
+layout(std430, binding = 1) readonly buffer RFacBuf { float r_fac[]; };
+layout(std430, binding = 2) readonly buffer CFacBuf { float c_fac[]; };
+layout(std430, binding = 3) writeonly buffer UrmsPartBuf { float urms_part[]; };
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n;
+} p;
+
+shared float s_sum[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wgx = gl_WorkGroupID.x;
+    uint wgy = gl_WorkGroupID.y;
+    uint step_c = gl_NumWorkGroups.x * 256u;
+    uint step_r = gl_NumWorkGroups.y;
+
+    float acc = 0.0;
+    for (uint r = wgy; r < p.m; r += step_r) {
+        float rf = r_fac[r];
+        uint base = r * p.n;
+        for (uint c = wgx * 256u + tid; c < p.n; c += step_c) {
+            float u = dw[base + c] * rf * c_fac[c];
+            acc = fma(u, u, acc);
+        }
+    }
+    s_sum[tid] = acc;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        urms_part[wgy * gl_NumWorkGroups.x + wgx] = s_sum[0];
+    }
+}

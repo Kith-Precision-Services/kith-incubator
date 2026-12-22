@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+// In-place GPU-resident AdaFactor weight update on packed `uint` BF16 pairs inside `DEVICE_LOCAL`
+// `VkSlab` buffers, supporting:
+//   1. Exact 32.00 bpw Split-FP32 master mode (`use_master_lo != 0u`): `VkSlab` holds exact IEEE
+//      round-to-nearest-even (RNE) 16.00 bpw BF16 (`bf16_hi`) for active GEMMs while per-matrix
+//      `WLoBuf` (`data_w_lo_u32`) holds the 16.00 bpw low mantissa residual (`u16_lo`). Zero-init
+//      `u16_lo == 0` decodes to exact `(bf16_hi << 16)` with zero copy, and sub-ULP `.001/.000N`
+//      updates (`lr = 2e-7 .. 2e-6`) accumulate losslessly across steps at full 24-bit mantissa.
+//   2. 16.00 bpw deterministic 2x16-bit counter-based stochastic rounding fallback (`use_master_lo == 0u`).
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer WBuf { uint data_w_u32[]; };
+layout(std430, binding = 1) readonly buffer DwBuf { float dw[]; };
+layout(std430, binding = 2) readonly buffer RFacBuf { float r_fac[]; };
+layout(std430, binding = 3) readonly buffer CFacBuf { float c_fac[]; };
+layout(std430, binding = 4) readonly buffer StatsBuf { float stats_out[]; };
+layout(std430, binding = 5) buffer WLoBuf { uint data_w_lo_u32[]; };
+
+layout(push_constant) uniform Params {
+    uint m;
+    uint n_pairs;
+    uint w_u32_off;
+    float wd_keep;
+    uint seed_lo;
+    uint seed_hi;
+    uint use_master_lo;
+} p;
+
+uint hash2x16(uint idx, uint seed_lo, uint seed_hi) {
+    uint h1 = idx * 0x9E3779B9u + seed_lo;
+    uint h2 = idx * 0x85EBCA6Bu + seed_hi;
+    h1 ^= h1 >> 16;
+    h1 *= 0x21F0AAADu;
+    h1 ^= h1 >> 15;
+    h1 *= 0x735A2D97u;
+    h1 ^= h1 >> 15;
+    h2 ^= h2 >> 16;
+    h2 *= 0x85EBCA6Bu;
+    h2 ^= h2 >> 13;
+    h2 *= 0xC2B2AE35u;
+    h2 ^= h2 >> 16;
+    return h1 ^ h2;
+}
+
+uint f32_to_bf16_sr(float val, uint rand16) {
+    uint u = floatBitsToUint(val);
+    uint abs_u = u & 0x7FFFFFFFu;
+    if (abs_u >= 0x7F7F0000u) {
+        if (abs_u > 0x7F800000u) {
+            return (u >> 16) | 0x0040u;
+        }
+        if (abs_u == 0x7F800000u) {
+            return u >> 16;
+        }
+        uint lsb = (u >> 16) & 1u;
+        return (u + 0x7FFFu + lsb) >> 16;
+    }
+    return (u + rand16) >> 16;
+}
+
+float decode_split_f32(uint bf, uint lo) {
+    uint hi = (lo > 0x8000u) ? ((bf - 1u) & 0xFFFFu) : (bf & 0xFFFFu);
+    return uintBitsToFloat((hi << 16) | (lo & 0xFFFFu));
+}
+
+void encode_split_f32(float val, out uint bf, out uint lo) {
+    uint u = floatBitsToUint(val);
+    uint abs_u = u & 0x7FFFFFFFu;
+    if (abs_u >= 0x7F7F8000u) {
+        if (abs_u > 0x7F800000u) {
+            bf = ((u >> 16) | 0x0040u) & 0xFFFFu;
+        } else if (abs_u == 0x7F800000u) {
+            bf = (u >> 16) & 0xFFFFu;
+        } else {
+            uint lsb = (u >> 16) & 1u;
+            bf = ((u + 0x7FFFu + lsb) >> 16) & 0xFFFFu;
+        }
+        lo = 0u;
+        return;
+    }
+    uint hi = (u >> 16) & 0xFFFFu;
+    uint rem = u & 0xFFFFu;
+    if (rem == 0x8000u && (hi & 1u) == 1u) {
+        rem = 0x8001u;
+    }
+    bf = (rem > 0x8000u) ? ((hi + 1u) & 0xFFFFu) : hi;
+    lo = rem;
+}
+
+void main() {
+    uint r = gl_WorkGroupID.y + gl_WorkGroupID.z * 32768u;
+    uint pair_col = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (r >= p.m || pair_col >= p.n_pairs) {
+        return;
+    }
+
+    float eff_lr = stats_out[3];
+    float rf = r_fac[r] * eff_lr;
+    uint pair_idx = r * p.n_pairs + pair_col;
+    uint c0 = pair_col << 1;
+    uint c1 = c0 + 1u;
+    uint dw_base = r * (p.n_pairs << 1);
+
+    uint w_idx = p.w_u32_off + pair_idx;
+    uint packed = data_w_u32[w_idx];
+
+    if (p.use_master_lo != 0u) {
+        uint packed_lo = data_w_lo_u32[pair_idx];
+        float w0 = decode_split_f32(packed & 0xFFFFu, packed_lo & 0xFFFFu);
+        float w1 = decode_split_f32(packed >> 16, packed_lo >> 16);
+
+        float w0_new = w0 * p.wd_keep - dw[dw_base + c0] * rf * c_fac[c0];
+        float w1_new = w1 * p.wd_keep - dw[dw_base + c1] * rf * c_fac[c1];
+
+        uint bf0, lo0, bf1, lo1;
+        encode_split_f32(w0_new, bf0, lo0);
+        encode_split_f32(w1_new, bf1, lo1);
+        data_w_u32[w_idx] = (bf0 & 0xFFFFu) | (bf1 << 16);
+        data_w_lo_u32[pair_idx] = (lo0 & 0xFFFFu) | (lo1 << 16);
+    } else {
+        float w0 = uintBitsToFloat(packed << 16);
+        float w1 = uintBitsToFloat(packed & 0xFFFF0000u);
+
+        float w0_new = w0 * p.wd_keep - dw[dw_base + c0] * rf * c_fac[c0];
+        float w1_new = w1 * p.wd_keep - dw[dw_base + c1] * rf * c_fac[c1];
+
+        uint rnd = hash2x16(pair_idx, p.seed_lo, p.seed_hi);
+        uint bf0 = f32_to_bf16_sr(w0_new, rnd & 0xFFFFu);
+        uint bf1 = f32_to_bf16_sr(w1_new, rnd >> 16);
+        data_w_u32[w_idx] = (bf0 & 0xFFFFu) | (bf1 << 16);
+    }
+}

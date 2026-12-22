@@ -161,6 +161,54 @@ struct SumSqParams {
     stride_groups: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdaRowStatsParams {
+    m: u32,
+    n: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdaColStatsParams {
+    m: u32,
+    n: u32,
+    split_m: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdaFactorsParams {
+    m: u32,
+    n: u32,
+    split_m: u32,
+    v_row_off: u32,
+    v_col_off: u32,
+    beta2: f32,
+    eps1: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdaClipParams {
+    m: u32,
+    n: u32,
+    lr: f32,
+    clip_threshold: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdaStepBf16Params {
+    m: u32,
+    n_pairs: u32,
+    w_u32_off: u32,
+    wd_keep: f32,
+    seed_lo: u32,
+    seed_hi: u32,
+    use_master_lo: u32,
+}
+
 #[inline]
 fn use_f32_mm_skinny(params: &F32MmParams) -> bool {
     params.m <= 32 && params.n <= 1024 && params.k >= 512 && (params.flags & !7) == 0
@@ -169,6 +217,7 @@ fn use_f32_mm_skinny(params: &F32MmParams) -> bool {
 const F32_MM_TRANS_A: u32 = 1;
 const F32_MM_TRANS_B: u32 = 2;
 const F32_MM_ACC_OUT: u32 = 4;
+const ADA_SPLIT_M: u32 = 8;
 const HEAD_SPLIT_V: usize = 16;
 const MAX_F32_MM_SETS: usize = 32;
 const MAX_ADAMW_SETS: usize = 128;
@@ -263,6 +312,12 @@ struct VkExtra {
     pipe_f32_mm_skinny: vk::Pipeline,
     adamw: VkPipeSpec,
     sum_sq: VkPipeSpec,
+    ada_row_stats: VkPipeSpec,
+    ada_col_stats: VkPipeSpec,
+    ada_factors: VkPipeSpec,
+    ada_urms: VkPipeSpec,
+    ada_clip: VkPipeSpec,
+    ada_step_bf16: VkPipeSpec,
     ds_head_st_part: vk::DescriptorSet,
     ds_head_st_red: vk::DescriptorSet,
     ds_head_gr_dense: vk::DescriptorSet,
@@ -270,6 +325,12 @@ struct VkExtra {
     ds_attn_fwd: vk::DescriptorSet,
     ds_attn_dq: vk::DescriptorSet,
     ds_attn_dkv: vk::DescriptorSet,
+    ds_ada_row_stats: vk::DescriptorSet,
+    ds_ada_col_stats: vk::DescriptorSet,
+    ds_ada_factors: vk::DescriptorSet,
+    ds_ada_urms: vk::DescriptorSet,
+    ds_ada_clip: vk::DescriptorSet,
+    ds_ada_step_bf16: vk::DescriptorSet,
     ds_f32_mm: Vec<vk::DescriptorSet>,
     ds_adamw: Vec<vk::DescriptorSet>,
     ds_sum_sq: Vec<vk::DescriptorSet>,
@@ -329,9 +390,33 @@ impl VkExtra {
             d, spv::GLIMMER_SUM_SQ, 2,
             std::mem::size_of::<SumSqParams>(), "sum_sq",
         )?;
+        let ada_row_stats = VkPipeSpec::create(
+            d, spv::GLIMMER_ADAFACTOR_ROW_STATS, 2,
+            std::mem::size_of::<AdaRowStatsParams>(), "ada_row_stats",
+        )?;
+        let ada_col_stats = VkPipeSpec::create(
+            d, spv::GLIMMER_ADAFACTOR_COL_STATS, 2,
+            std::mem::size_of::<AdaColStatsParams>(), "ada_col_stats",
+        )?;
+        let ada_factors = VkPipeSpec::create(
+            d, spv::GLIMMER_ADAFACTOR_FACTORS, 6,
+            std::mem::size_of::<AdaFactorsParams>(), "ada_factors",
+        )?;
+        let ada_urms = VkPipeSpec::create(
+            d, spv::GLIMMER_ADAFACTOR_URMS, 4,
+            std::mem::size_of::<AdaRowStatsParams>(), "ada_urms",
+        )?;
+        let ada_clip = VkPipeSpec::create(
+            d, spv::GLIMMER_ADAFACTOR_CLIP, 2,
+            std::mem::size_of::<AdaClipParams>(), "ada_clip",
+        )?;
+        let ada_step_bf16 = VkPipeSpec::create(
+            d, spv::GLIMMER_ADAFACTOR_STEP_BF16, 6,
+            std::mem::size_of::<AdaStepBf16Params>(), "ada_step_bf16",
+        )?;
 
-        let total_sets = 7 + MAX_F32_MM_SETS + MAX_ADAMW_SETS + MAX_ADAMW_SETS;
-        let total_descs = (4 + 7 + 5 + 7 + 6 + 9 + 9)
+        let total_sets = 13 + MAX_F32_MM_SETS + MAX_ADAMW_SETS + MAX_ADAMW_SETS;
+        let total_descs = (4 + 7 + 5 + 7 + 6 + 9 + 9 + 2 + 2 + 6 + 4 + 2 + 6)
             + MAX_F32_MM_SETS * 3
             + MAX_ADAMW_SETS * 4
             + MAX_ADAMW_SETS * 2;
@@ -358,6 +443,12 @@ impl VkExtra {
             attn_fwd.set_layout,
             attn_dq.set_layout,
             attn_dkv.set_layout,
+            ada_row_stats.set_layout,
+            ada_col_stats.set_layout,
+            ada_factors.set_layout,
+            ada_urms.set_layout,
+            ada_clip.set_layout,
+            ada_step_bf16.set_layout,
         ]);
         for _ in 0..MAX_F32_MM_SETS {
             layouts.push(f32_mm.set_layout);
@@ -379,7 +470,7 @@ impl VkExtra {
             unsafe { d.destroy_descriptor_pool(desc_pool, None) };
             anyhow::anyhow!("allocate_descriptor_sets(extra): {e:?}")
         })?;
-        let mut idx = 7usize;
+        let mut idx = 13usize;
         let ds_f32_mm = sets[idx..idx + MAX_F32_MM_SETS].to_vec();
         idx += MAX_F32_MM_SETS;
         let ds_adamw = sets[idx..idx + MAX_ADAMW_SETS].to_vec();
@@ -400,6 +491,12 @@ impl VkExtra {
             pipe_f32_mm_skinny,
             adamw,
             sum_sq,
+            ada_row_stats,
+            ada_col_stats,
+            ada_factors,
+            ada_urms,
+            ada_clip,
+            ada_step_bf16,
             ds_head_st_part: sets[0],
             ds_head_st_red: sets[1],
             ds_head_gr_dense: sets[2],
@@ -407,6 +504,12 @@ impl VkExtra {
             ds_attn_fwd: sets[4],
             ds_attn_dq: sets[5],
             ds_attn_dkv: sets[6],
+            ds_ada_row_stats: sets[7],
+            ds_ada_col_stats: sets[8],
+            ds_ada_factors: sets[9],
+            ds_ada_urms: sets[10],
+            ds_ada_clip: sets[11],
+            ds_ada_step_bf16: sets[12],
             ds_f32_mm,
             ds_adamw,
             ds_sum_sq,
@@ -430,6 +533,12 @@ impl VkExtra {
             &self.f32_mm,
             &self.adamw,
             &self.sum_sq,
+            &self.ada_row_stats,
+            &self.ada_col_stats,
+            &self.ada_factors,
+            &self.ada_urms,
+            &self.ada_clip,
+            &self.ada_step_bf16,
         ] {
             s.destroy(d);
         }
@@ -492,6 +601,19 @@ struct TrainScratch {
     tf_b: Option<OwnedVkBuf>,
     tf_c: Option<OwnedVkBuf>,
     sum_sq_out: Option<OwnedVkBuf>,
+    ada_v: Option<OwnedVkBuf>,
+    ada_v_id: u64,
+    ada_v_elems: usize,
+    ada_w_lo: HashMap<u64, OwnedVkBuf>,
+    ada_w_lo_paged: Option<OwnedVkBuf>,
+    ada_h_acc: Option<OwnedVkBuf>,
+    ada_dw: Option<OwnedVkBuf>,
+    ada_row_g2: Option<OwnedVkBuf>,
+    ada_col_part: Option<OwnedVkBuf>,
+    ada_rfac: Option<OwnedVkBuf>,
+    ada_cfac: Option<OwnedVkBuf>,
+    ada_urms_part: Option<OwnedVkBuf>,
+    ada_stats: Option<OwnedVkBuf>,
 }
 
 impl TrainScratch {
@@ -504,16 +626,37 @@ impl TrainScratch {
 
     fn destroy(mut self, device: &ash::Device) {
         self.clear_params(device);
+        for (_, b) in self.ada_w_lo.drain() {
+            b.destroy(device);
+        }
         for slot in self.lora_z.iter_mut().chain(self.lora_dz.iter_mut()) {
             if let Some(b) = slot.take() {
                 b.destroy(device);
             }
         }
-        for slot in [&mut self.extra_x, &mut self.tf_a, &mut self.tf_b, &mut self.tf_c, &mut self.sum_sq_out] {
+        for slot in [
+            &mut self.extra_x,
+            &mut self.tf_a,
+            &mut self.tf_b,
+            &mut self.tf_c,
+            &mut self.sum_sq_out,
+            &mut self.ada_v,
+            &mut self.ada_w_lo_paged,
+            &mut self.ada_h_acc,
+            &mut self.ada_dw,
+            &mut self.ada_row_g2,
+            &mut self.ada_col_part,
+            &mut self.ada_rfac,
+            &mut self.ada_cfac,
+            &mut self.ada_urms_part,
+            &mut self.ada_stats,
+        ] {
             if let Some(b) = slot.take() {
                 b.destroy(device);
             }
         }
+        self.ada_v_id = 0;
+        self.ada_v_elems = 0;
     }
 }
 
@@ -665,6 +808,16 @@ impl Bf16Backing for VkResidentSlice {
     fn as_slice(&self) -> &[u16] {
         debug_assert!(self.elem_offset + self.len <= self.slab.len_u16);
         unsafe { std::slice::from_raw_parts(self.slab.ptr.add(self.elem_offset), self.len) }
+    }
+
+    #[inline]
+    fn as_mut_ptr_opt(&self) -> Option<*mut u16> {
+        if self.slab.ptr.is_null() {
+            None
+        } else {
+            debug_assert!(self.elem_offset + self.len <= self.slab.len_u16);
+            Some(unsafe { self.slab.ptr.add(self.elem_offset) })
+        }
     }
 }
 
@@ -5553,6 +5706,1031 @@ impl GlimmerVulkan {
         st.counters.dispatches += 1;
         Ok(copy_f32_to_f64_vec(st.train.lora_dz[0].as_ref().unwrap().ptr as *const f32, n_items * in_d))
     }
+
+    /// Compute `C[m, n] = alpha * A[k, m]^T @ B[k, n]` on the Vulkan GPU using the tiled
+    /// `glimmer_f32_mm` compute shader (`F32_MM_TRANS_A`) into the reusable UMA scratch buffer
+    /// `tf_c`, then pass the mapped `&[f32]` slice directly to `f` with zero extra copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_at_b_f32_with<F, R>(
+        &self,
+        a: &[f64],
+        b: &[f64],
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        f: F,
+    ) -> Result<R>
+    where
+        F: FnOnce(&[f32]) -> R,
+    {
+        if m == 0 || n == 0 {
+            return Ok(f(&[]));
+        }
+        if a.len() != k * m || b.len() != k * n {
+            anyhow::bail!(
+                "matmul_at_b_f32_with shape mismatch: a={} (expect {}), b={} (expect {})",
+                a.len(),
+                k * m,
+                b.len(),
+                k * n
+            );
+        }
+        let prefer_host = [
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ];
+        let mut st = self.state.borrow_mut();
+        let a_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_a, (k * m).max(1) * 4, &prefer_host)?.buf;
+        let b_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_b, (k * n).max(1) * 4, &prefer_host)?.buf;
+        let c_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_c, (m * n).max(1) * 4, &prefer_host)?.buf;
+        copy_f64_to_f32(a, st.train.tf_a.as_ref().unwrap().ptr as *mut f32);
+        copy_f64_to_f32(b, st.train.tf_b.as_ref().unwrap().ptr as *mut f32);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        let dev = &self.gpu.device;
+        unsafe {
+            dev.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| anyhow::anyhow!("reset_command_buffer(at_b): {e:?}"))?;
+            dev.begin_command_buffer(
+                self.cmd_buf,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| anyhow::anyhow!("begin_command_buffer(at_b): {e:?}"))?;
+            self.record_f32_mm(
+                0,
+                a_buf,
+                b_buf,
+                c_buf,
+                F32MmParams {
+                    m: m as u32,
+                    n: n as u32,
+                    k: k as u32,
+                    flags: F32_MM_TRANS_A,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    alpha,
+                },
+            );
+            let end_b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            dev.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &end_b,
+                &[],
+                &[],
+            );
+        }
+        self.submit_and_wait_cmd()?;
+        st.counters.dispatches += 1;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let c_ptr = st.train.tf_c.as_ref().unwrap().ptr as *const f32;
+        let c_slice = unsafe { std::slice::from_raw_parts(c_ptr, m * n) };
+        Ok(f(c_slice))
+    }
+
+    /// Total bytes allocated across per-matrix Split-FP32 low-mantissa (`u16_lo`) GPU buffers.
+    pub fn ada_w_lo_bytes(&self) -> usize {
+        self.state
+            .borrow()
+            .train
+            .ada_w_lo
+            .values()
+            .map(|b| b.bytes)
+            .sum()
+    }
+
+    /// Snapshot a per-matrix Split-FP32 `u16_lo` GPU buffer back to host RAM (for `--max-held-kl` best checkpoints).
+    pub fn download_ada_w_lo(&self, mat_id: u64, len_u16: usize) -> Result<Option<Vec<u16>>> {
+        let mut st = self.state.borrow_mut();
+        let Some((buf, ptr, bytes)) = st
+            .train
+            .ada_w_lo
+            .get(&mat_id)
+            .map(|b| (b.buf, b.ptr, b.bytes))
+        else {
+            return Ok(None);
+        };
+        let need = len_u16.saturating_mul(2);
+        if bytes < need {
+            bail!("ada_w_lo[{mat_id}] bytes ({bytes}) < requested {need}");
+        }
+        let mut out = vec![0u16; len_u16];
+        if !ptr.is_null() {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr as *const u16, out.as_mut_ptr(), len_u16);
+            }
+        } else {
+            let dst_bytes =
+                unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, need) };
+            self.download_bytes_staged(&mut st, buf, 0, dst_bytes)?;
+        }
+        Ok(Some(out))
+    }
+
+    /// Restore a per-matrix Split-FP32 `u16_lo` GPU buffer from a host snapshot.
+    pub fn upload_ada_w_lo(&self, mat_id: u64, src_u16: &[u16]) -> Result<()> {
+        if src_u16.is_empty() {
+            return Ok(());
+        }
+        let need = src_u16.len() * 2;
+        let req = need.max(64).next_multiple_of(16);
+        let mut st = self.state.borrow_mut();
+        let need_alloc = st.train.ada_w_lo.get(&mat_id).is_none_or(|b| b.bytes < req);
+        if need_alloc {
+            if let Some(old) = st.train.ada_w_lo.remove(&mat_id) {
+                old.destroy(&self.gpu.device);
+            }
+            let b = self.alloc_train_buf(req)?;
+            st.train.ada_w_lo.insert(mat_id, b);
+        }
+        let (buf, ptr) = {
+            let b = st.train.ada_w_lo.get(&mat_id).unwrap();
+            (b.buf, b.ptr)
+        };
+        let src_bytes =
+            unsafe { std::slice::from_raw_parts(src_u16.as_ptr() as *const u8, need) };
+        if !ptr.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), ptr, need);
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        } else {
+            self.upload_bytes_staged(&mut st, buf, 0, src_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Accumulate `H += alpha * X^T @ X` (`X` is `[k, n]` row-major `f32`, `H` is `[n, n]` `f32`)
+    /// directly inside persistent `DEVICE_LOCAL` VRAM (`ada_h_acc`, up to `19968x19968` = `1.49 GiB`),
+    /// used by `glimmer-exl3-hessian` to capture exact full per-layer activation Hessians at GPU speed.
+    pub fn accum_xt_x_f32(&self, x_f32: &[f32], k: usize, n: usize, alpha: f32, reset: bool) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        if x_f32.len() != k * n {
+            bail!("accum_xt_x_f32 len {} != k*n ({k}*{n})", x_f32.len());
+        }
+        let h_bytes = n
+            .checked_mul(n)
+            .and_then(|e| e.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("Hessian byte size overflow"))?
+            .max(64)
+            .next_multiple_of(16);
+        let mut need_zero = reset;
+        let h_buf = {
+            let mut st = self.state.borrow_mut();
+            if st.train.ada_h_acc.as_ref().is_none_or(|b| b.bytes < h_bytes) {
+                if let Some(old) = st.train.ada_h_acc.take() {
+                    old.destroy(&self.gpu.device);
+                }
+                st.train.ada_h_acc = Some(self.alloc_train_buf(h_bytes)?);
+                need_zero = true;
+            }
+            st.train.ada_h_acc.as_ref().unwrap().buf
+        };
+        if need_zero {
+            self.zero_buffers_gpu(&[h_buf])?;
+        }
+        if k == 0 {
+            return Ok(());
+        }
+        let prefer_host = [
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ];
+        let max_chunk_k = ((128usize << 20) / (n * 4).max(1)).max(256);
+        let mut k0 = 0usize;
+        while k0 < k {
+            let ck = (k - k0).min(max_chunk_k);
+            let mut st = self.state.borrow_mut();
+            let a_buf =
+                ensure_head_buf(&self.gpu, &mut st.train.tf_a, ck * n * 4, &prefer_host)?.buf;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    x_f32.as_ptr().add(k0 * n),
+                    st.train.tf_a.as_ref().unwrap().ptr as *mut f32,
+                    ck * n,
+                );
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let d = &self.gpu.device;
+            unsafe {
+                d.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| anyhow::anyhow!("reset_command_buffer(xtx): {e:?}"))?;
+                d.begin_command_buffer(
+                    self.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| anyhow::anyhow!("begin_command_buffer(xtx): {e:?}"))?;
+                self.record_f32_mm(
+                    0,
+                    a_buf,
+                    a_buf,
+                    h_buf,
+                    F32MmParams {
+                        m: n as u32,
+                        n: n as u32,
+                        k: ck as u32,
+                        flags: F32_MM_TRANS_A | F32_MM_ACC_OUT,
+                        a_off: 0,
+                        b_off: 0,
+                        c_off: 0,
+                        alpha,
+                    },
+                );
+                let end_b = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ)];
+                d.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &end_b,
+                    &[],
+                    &[],
+                );
+            }
+            self.submit_and_wait_cmd()?;
+            st.counters.dispatches += 1;
+            k0 += ck;
+        }
+        Ok(())
+    }
+
+    /// Download the accumulated `[n, n]` `f32` Hessian buffer from `ada_h_acc` to host RAM.
+    pub fn read_xt_x_f32(&self, n: usize) -> Result<Vec<f32>> {
+        let elems = n
+            .checked_mul(n)
+            .ok_or_else(|| anyhow::anyhow!("Hessian element overflow"))?;
+        if elems == 0 {
+            return Ok(Vec::new());
+        }
+        let need = elems * 4;
+        let mut st = self.state.borrow_mut();
+        let (buf, ptr, bytes) = st
+            .train
+            .ada_h_acc
+            .as_ref()
+            .map(|b| (b.buf, b.ptr, b.bytes))
+            .ok_or_else(|| anyhow::anyhow!("ada_h_acc buffer was not initialized"))?;
+        if bytes < need {
+            bail!("ada_h_acc bytes ({bytes}) < requested {need}");
+        }
+        let mut out = vec![0.0f32; elems];
+        if !ptr.is_null() {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr as *const f32, out.as_mut_ptr(), elems);
+            }
+        } else {
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, need) };
+            self.download_bytes_staged(&mut st, buf, 0, dst)?;
+        }
+        Ok(out)
+    }
+
+    /// Single-item wrapper calling `accum_dw_and_adafactor_step_bf16` with Split-FP32 master residual enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dw_and_adafactor_step_bf16(
+        &self,
+        dy: &[f64],
+        x: &[f64],
+        m: usize,
+        n: usize,
+        k: usize,
+        w_bf16: &[u16],
+        opt_run_id: u64,
+        v_row_off: usize,
+        v_col_off: usize,
+        total_v_elems: usize,
+        lr: f64,
+        beta2: f64,
+        eps1: f64,
+        clip_threshold: f64,
+        weight_decay: f64,
+        step: usize,
+        seed: u64,
+        mat_id: u64,
+    ) -> Result<Option<(f64, f64, f64)>> {
+        self.accum_dw_and_adafactor_step_bf16(
+            &[(dy, x, k)],
+            m,
+            n,
+            w_bf16,
+            opt_run_id,
+            v_row_off,
+            v_col_off,
+            total_v_elems,
+            lr,
+            beta2,
+            eps1,
+            clip_threshold,
+            weight_decay,
+            step,
+            seed,
+            mat_id,
+            true,
+        )
+    }
+
+    /// Fused pure-GPU `dW = sum_i dY_i^T @ X_i` across `1..=K` micro-batch items + factored
+    /// Shazeer-Stern AdaFactor + Split-FP32 `(bf16_hi, u16_lo)` master update (or deterministic
+    /// BF16 stochastic rounding when `use_master_lo == false`) directly on GPU-resident `VkSlab`
+    /// BF16 weights.
+    ///
+    /// Eliminates ~68 GB/step of CPU/USWC traffic across 20 unfrozen 30B layers while supporting
+    /// arbitrary `--grad-accum K` micro-batching and 24-bit FP32 mantissa retention for `.001/.000N`
+    /// learning rates (`lr = 2e-7 .. 2e-6`).
+    /// Returns `Ok(None)` if `w_bf16` is not backed by an even-aligned resident `VkSlab`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accum_dw_and_adafactor_step_bf16(
+        &self,
+        micro_items: &[(&[f64], &[f64], usize)],
+        m: usize,
+        n: usize,
+        w_bf16: &[u16],
+        opt_run_id: u64,
+        v_row_off: usize,
+        v_col_off: usize,
+        total_v_elems: usize,
+        lr: f64,
+        beta2: f64,
+        eps1: f64,
+        clip_threshold: f64,
+        weight_decay: f64,
+        step: usize,
+        seed: u64,
+        mat_id: u64,
+        use_master_lo: bool,
+    ) -> Result<Option<(f64, f64, f64)>> {
+        self.accum_dw_and_adafactor_step_bf16_paged(
+            micro_items,
+            m,
+            n,
+            w_bf16,
+            opt_run_id,
+            v_row_off,
+            v_col_off,
+            total_v_elems,
+            lr,
+            beta2,
+            eps1,
+            clip_threshold,
+            weight_decay,
+            step,
+            seed,
+            mat_id,
+            use_master_lo,
+            None,
+        )
+    }
+
+    /// Same as `accum_dw_and_adafactor_step_bf16`, optionally paging the `u16_lo` Split-FP32
+    /// low-mantissa residual through a single reusable `266 MiB` host-visible buffer (`paged_lo`)
+    /// so whole 52-layer 30B unfrozen training holds `32.00 bpw` Split-FP32 master precision
+    /// on NVMe (`DiskMasterLo`) without allocating `46.87 GiB` of resident `ada_w_lo` UMA buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accum_dw_and_adafactor_step_bf16_paged(
+        &self,
+        micro_items: &[(&[f64], &[f64], usize)],
+        m: usize,
+        n: usize,
+        w_bf16: &[u16],
+        opt_run_id: u64,
+        v_row_off: usize,
+        v_col_off: usize,
+        total_v_elems: usize,
+        lr: f64,
+        beta2: f64,
+        eps1: f64,
+        clip_threshold: f64,
+        weight_decay: f64,
+        step: usize,
+        seed: u64,
+        mat_id: u64,
+        use_master_lo: bool,
+        mut paged_lo: Option<&mut [u16]>,
+    ) -> Result<Option<(f64, f64, f64)>> {
+        if micro_items.is_empty() || m == 0 || n == 0 || (n & 1) != 0 {
+            return Ok(None);
+        }
+        if w_bf16.len() != m * n {
+            bail!(
+                "accum_dw_and_adafactor_step_bf16 w len {} != m*n ({m}*{n})",
+                w_bf16.len()
+            );
+        }
+        if let Some(ref lo_slice) = paged_lo {
+            if lo_slice.len() != m * n {
+                bail!(
+                    "accum_dw_and_adafactor_step_bf16_paged paged_lo len {} != m*n ({m}*{n})",
+                    lo_slice.len()
+                );
+            }
+        }
+        let mut total_k = 0usize;
+        for (idx, &(dy, x, k)) in micro_items.iter().enumerate() {
+            if dy.len() != k * m || x.len() != k * n {
+                bail!(
+                    "accum_dw_and_adafactor_step_bf16 item[{idx}] shape mismatch: dy={} (expect {}), x={} (expect {})",
+                    dy.len(),
+                    k * m,
+                    x.len(),
+                    k * n
+                );
+            }
+            total_k += k;
+        }
+        if total_k == 0 {
+            return Ok(None);
+        }
+
+        let w_key = (w_bf16.as_ptr() as usize, w_bf16.len());
+        let (w_buf, w_elem_off) = {
+            let st_r = self.state.borrow();
+            let Some(res) = st_r
+                .resident
+                .get(&w_key)
+                .and_then(|r| r.slab.upgrade().map(|s| (r.buf, r.elem_offset, !s.ptr.is_null())))
+            else {
+                return Ok(None);
+            };
+            if !res.2 || (res.1 & 1) != 0 {
+                return Ok(None);
+            }
+            (res.0, res.1)
+        };
+
+        // Ensure persistent GPU AdaFactor second-moment buffer `ada_v` and per-matrix Split-FP32
+        // `ada_w_lo` buffer (when not disk-paged) are allocated and zeroed once per `opt_run_id`.
+        let need_v_bytes = total_v_elems.max(16) * 4;
+        let need_lo_bytes = (m * n * 2).max(64).next_multiple_of(16);
+        let use_paged_lo = use_master_lo && paged_lo.is_some();
+        let mut bufs_to_zero: Vec<vk::Buffer> = Vec::new();
+        {
+            let mut st = self.state.borrow_mut();
+            let new_run = st.train.ada_v_id != opt_run_id || st.train.ada_v_elems != total_v_elems;
+            if new_run {
+                for (_, old_lo) in st.train.ada_w_lo.drain() {
+                    old_lo.destroy(&self.gpu.device);
+                }
+            }
+            if st.train.ada_v.as_ref().is_none_or(|b| b.bytes < need_v_bytes) {
+                if let Some(old) = st.train.ada_v.take() {
+                    old.destroy(&self.gpu.device);
+                }
+                let vb = self.alloc_train_buf(need_v_bytes)?;
+                bufs_to_zero.push(vb.buf);
+                st.train.ada_v = Some(vb);
+            } else if new_run {
+                bufs_to_zero.push(st.train.ada_v.as_ref().unwrap().buf);
+            }
+            st.train.ada_v_id = opt_run_id;
+            st.train.ada_v_elems = total_v_elems;
+
+            if use_master_lo && !use_paged_lo {
+                let need_alloc_lo = st
+                    .train
+                    .ada_w_lo
+                    .get(&mat_id)
+                    .is_none_or(|b| b.bytes < need_lo_bytes);
+                if need_alloc_lo {
+                    if let Some(old) = st.train.ada_w_lo.remove(&mat_id) {
+                        old.destroy(&self.gpu.device);
+                    }
+                    let lob = self.alloc_train_buf(need_lo_bytes)?;
+                    bufs_to_zero.push(lob.buf);
+                    st.train.ada_w_lo.insert(mat_id, lob);
+                }
+            }
+        }
+        if !bufs_to_zero.is_empty() {
+            self.zero_buffers_gpu(&bufs_to_zero)?;
+        }
+
+        // Partition `micro_items` into token-bounded chunks (<= ~4096 tokens per chunk) so
+        // `tf_a`/`tf_b` scratch stays compact regardless of `--grad-accum`.
+        let max_chunk_toks = 4096usize;
+        let mut chunks: Vec<(usize, usize, usize)> = Vec::new(); // (start_item, end_item, sum_k)
+        let mut ci = 0usize;
+        while ci < micro_items.len() {
+            while ci < micro_items.len() && micro_items[ci].2 == 0 {
+                ci += 1;
+            }
+            if ci >= micro_items.len() {
+                break;
+            }
+            let start = ci;
+            let mut ck = micro_items[ci].2;
+            ci += 1;
+            while ci < micro_items.len() {
+                let nk = micro_items[ci].2;
+                if nk > 0 && ck + nk > max_chunk_toks {
+                    break;
+                }
+                ck += nk;
+                ci += 1;
+            }
+            chunks.push((start, ci, ck));
+        }
+
+        let prefer_host = [
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ];
+        let ensure_dev = |slot: &mut Option<OwnedVkBuf>, bytes: usize| -> Result<vk::Buffer> {
+            let req = bytes.max(64).next_multiple_of(16);
+            if slot.as_ref().is_none_or(|b| b.bytes < req) {
+                if let Some(old) = slot.take() {
+                    old.destroy(&self.gpu.device);
+                }
+                *slot = Some(self.alloc_train_buf(req)?);
+            }
+            Ok(slot.as_ref().unwrap().buf)
+        };
+
+        let max_ck = chunks.iter().map(|c| c.2).max().unwrap_or(1);
+        let mut st = self.state.borrow_mut();
+        let a_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_a, (max_ck * m) * 4, &prefer_host)?.buf;
+        let b_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_b, (max_ck * n) * 4, &prefer_host)?.buf;
+        let stats_buf = ensure_head_buf(&self.gpu, &mut st.train.ada_stats, 16, &prefer_host)?.buf;
+        let ada_v_buf = st.train.ada_v.as_ref().unwrap().buf;
+        let w_lo_buf = if use_paged_lo {
+            let p_buf = ensure_head_buf(&self.gpu, &mut st.train.ada_w_lo_paged, need_lo_bytes, &prefer_host)?;
+            let src_u16 = paged_lo.as_deref().unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_u16.as_ptr(), p_buf.ptr as *mut u16, m * n);
+            }
+            p_buf.buf
+        } else if use_master_lo {
+            st.train.ada_w_lo.get(&mat_id).unwrap().buf
+        } else {
+            stats_buf
+        };
+        let dw_buf = ensure_dev(&mut st.train.ada_dw, m * n * 4)?;
+        let row_g2_buf = ensure_dev(&mut st.train.ada_row_g2, m * 4)?;
+        let col_part_buf = ensure_dev(&mut st.train.ada_col_part, (ADA_SPLIT_M as usize) * n * 4)?;
+        let rfac_buf = ensure_dev(&mut st.train.ada_rfac, m * 4)?;
+        let cfac_buf = ensure_dev(&mut st.train.ada_cfac, n * 4)?;
+        let urms_part_buf = ensure_dev(&mut st.train.ada_urms_part, 256 * 4)?;
+
+        let d = &self.gpu.device;
+        // Pre-accumulate leading chunks if `total_k > max_chunk_toks`.
+        let n_chunks = chunks.len();
+        for (chunk_idx, &(s_it, e_it, ck)) in chunks[..n_chunks - 1].iter().enumerate() {
+            let t_cvt = Instant::now();
+            let a_base = st.train.tf_a.as_ref().unwrap().ptr as *mut f32;
+            let b_base = st.train.tf_b.as_ref().unwrap().ptr as *mut f32;
+            let mut tok_off = 0usize;
+            for &(dy_i, x_i, k_i) in &micro_items[s_it..e_it] {
+                if k_i == 0 {
+                    continue;
+                }
+                copy_f64_to_f32(dy_i, unsafe { a_base.add(tok_off * m) });
+                copy_f64_to_f32(x_i, unsafe { b_base.add(tok_off * n) });
+                tok_off += k_i;
+            }
+            st.counters.cvt_ms += t_cvt.elapsed().as_secs_f64() * 1e3;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+            let mm_flags = if chunk_idx == 0 {
+                F32_MM_TRANS_A
+            } else {
+                F32_MM_TRANS_A | F32_MM_ACC_OUT
+            };
+            unsafe {
+                d.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| anyhow::anyhow!("reset_command_buffer(ada_acc): {e:?}"))?;
+                d.begin_command_buffer(
+                    self.cmd_buf,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|e| anyhow::anyhow!("begin_command_buffer(ada_acc): {e:?}"))?;
+                self.record_f32_mm(
+                    0,
+                    a_buf,
+                    b_buf,
+                    dw_buf,
+                    F32MmParams {
+                        m: m as u32,
+                        n: n as u32,
+                        k: ck as u32,
+                        flags: mm_flags,
+                        a_off: 0,
+                        b_off: 0,
+                        c_off: 0,
+                        alpha: 1.0,
+                    },
+                );
+                let mid = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                d.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &mid,
+                    &[],
+                    &[],
+                );
+            }
+            self.submit_and_wait_cmd()?;
+            st.counters.dispatches += 1;
+        }
+
+        // Final (or sole) chunk: pack micro-items, compute/accumulate dW, and run full AdaFactor + Split-FP32 update in ONE submit.
+        let (last_s, last_e, last_ck) = chunks[n_chunks - 1];
+        let t_cvt = Instant::now();
+        {
+            let a_base = st.train.tf_a.as_ref().unwrap().ptr as *mut f32;
+            let b_base = st.train.tf_b.as_ref().unwrap().ptr as *mut f32;
+            let mut tok_off = 0usize;
+            for &(dy_i, x_i, k_i) in &micro_items[last_s..last_e] {
+                if k_i == 0 {
+                    continue;
+                }
+                copy_f64_to_f32(dy_i, unsafe { a_base.add(tok_off * m) });
+                copy_f64_to_f32(x_i, unsafe { b_base.add(tok_off * n) });
+                tok_off += k_i;
+            }
+        }
+        st.counters.cvt_ms += t_cvt.elapsed().as_secs_f64() * 1e3;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        update_storage_desc_set(d, self.extra.ds_ada_row_stats, &[dw_buf, row_g2_buf]);
+        update_storage_desc_set(d, self.extra.ds_ada_col_stats, &[dw_buf, col_part_buf]);
+        update_storage_desc_set(
+            d,
+            self.extra.ds_ada_factors,
+            &[row_g2_buf, col_part_buf, ada_v_buf, rfac_buf, cfac_buf, stats_buf],
+        );
+        update_storage_desc_set(
+            d,
+            self.extra.ds_ada_urms,
+            &[dw_buf, rfac_buf, cfac_buf, urms_part_buf],
+        );
+        update_storage_desc_set(d, self.extra.ds_ada_clip, &[urms_part_buf, stats_buf]);
+        update_storage_desc_set(
+            d,
+            self.extra.ds_ada_step_bf16,
+            &[w_buf, dw_buf, rfac_buf, cfac_buf, stats_buf, w_lo_buf],
+        );
+
+        let base_seed = seed
+            ^ mat_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (step as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let n_pairs = (n / 2) as u32;
+        let row_params = AdaRowStatsParams { m: m as u32, n: n as u32 };
+        let col_params = AdaColStatsParams {
+            m: m as u32,
+            n: n as u32,
+            split_m: ADA_SPLIT_M,
+        };
+        let fac_params = AdaFactorsParams {
+            m: m as u32,
+            n: n as u32,
+            split_m: ADA_SPLIT_M,
+            v_row_off: v_row_off as u32,
+            v_col_off: v_col_off as u32,
+            beta2: beta2 as f32,
+            eps1: eps1 as f32,
+        };
+        let clip_params = AdaClipParams {
+            m: m as u32,
+            n: n as u32,
+            lr: lr as f32,
+            clip_threshold: clip_threshold as f32,
+        };
+        let step_params = AdaStepBf16Params {
+            m: m as u32,
+            n_pairs,
+            w_u32_off: w_elem_off >> 1,
+            wd_keep: (1.0 - lr * weight_decay) as f32,
+            seed_lo: (base_seed & 0xFFFF_FFFF) as u32,
+            seed_hi: (base_seed >> 32) as u32,
+            use_master_lo: u32::from(use_master_lo),
+        };
+        let last_mm_flags = if n_chunks == 1 {
+            F32_MM_TRANS_A
+        } else {
+            F32_MM_TRANS_A | F32_MM_ACC_OUT
+        };
+
+        unsafe {
+            d.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| anyhow::anyhow!("reset_command_buffer(ada): {e:?}"))?;
+            d.begin_command_buffer(
+                self.cmd_buf,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| anyhow::anyhow!("begin_command_buffer(ada): {e:?}"))?;
+
+            // 1. dW[m, n] = (+=) dY[last_ck, m]^T @ X[last_ck, n]
+            self.record_f32_mm(
+                0,
+                a_buf,
+                b_buf,
+                dw_buf,
+                F32MmParams {
+                    m: m as u32,
+                    n: n as u32,
+                    k: last_ck as u32,
+                    flags: last_mm_flags,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    alpha: 1.0,
+                },
+            );
+
+            let mid = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+            d.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &mid,
+                &[],
+                &[],
+            );
+
+            // 2a. Per-row sum(dw^2) & 2b. Tiled per-col sum(dw^2) (concurrent on GPU, no barrier between)
+            let r_pb = std::slice::from_raw_parts(
+                &row_params as *const AdaRowStatsParams as *const u8,
+                std::mem::size_of::<AdaRowStatsParams>(),
+            );
+            d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.ada_row_stats.pipe);
+            d.cmd_bind_descriptor_sets(
+                self.cmd_buf,
+                vk::PipelineBindPoint::COMPUTE,
+                self.extra.ada_row_stats.pipe_layout,
+                0,
+                &[self.extra.ds_ada_row_stats],
+                &[],
+            );
+            d.cmd_push_constants(
+                self.cmd_buf,
+                self.extra.ada_row_stats.pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                r_pb,
+            );
+            d.cmd_dispatch(
+                self.cmd_buf,
+                (m as u32).min(32_768).max(1),
+                (m as u32).div_ceil(32_768).max(1),
+                1,
+            );
+
+            let c_pb = std::slice::from_raw_parts(
+                &col_params as *const AdaColStatsParams as *const u8,
+                std::mem::size_of::<AdaColStatsParams>(),
+            );
+            d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.ada_col_stats.pipe);
+            d.cmd_bind_descriptor_sets(
+                self.cmd_buf,
+                vk::PipelineBindPoint::COMPUTE,
+                self.extra.ada_col_stats.pipe_layout,
+                0,
+                &[self.extra.ds_ada_col_stats],
+                &[],
+            );
+            d.cmd_push_constants(
+                self.cmd_buf,
+                self.extra.ada_col_stats.pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                c_pb,
+            );
+            d.cmd_dispatch(self.cmd_buf, (n as u32).div_ceil(32).max(1), ADA_SPLIT_M, 1);
+
+            d.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &mid,
+                &[],
+                &[],
+            );
+
+            // 3. Update persistent GPU v_row/v_col and materialize r_fac, c_fac, grad_rms
+            let f_pb = std::slice::from_raw_parts(
+                &fac_params as *const AdaFactorsParams as *const u8,
+                std::mem::size_of::<AdaFactorsParams>(),
+            );
+            d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.ada_factors.pipe);
+            d.cmd_bind_descriptor_sets(
+                self.cmd_buf,
+                vk::PipelineBindPoint::COMPUTE,
+                self.extra.ada_factors.pipe_layout,
+                0,
+                &[self.extra.ds_ada_factors],
+                &[],
+            );
+            d.cmd_push_constants(
+                self.cmd_buf,
+                self.extra.ada_factors.pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                f_pb,
+            );
+            d.cmd_dispatch(self.cmd_buf, 1, 1, 1);
+
+            d.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &mid,
+                &[],
+                &[],
+            );
+
+            // 4. Coalesced 2D u^2 partial reduction across 256 workgroups (4 x 64)
+            d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.ada_urms.pipe);
+            d.cmd_bind_descriptor_sets(
+                self.cmd_buf,
+                vk::PipelineBindPoint::COMPUTE,
+                self.extra.ada_urms.pipe_layout,
+                0,
+                &[self.extra.ds_ada_urms],
+                &[],
+            );
+            d.cmd_push_constants(
+                self.cmd_buf,
+                self.extra.ada_urms.pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                r_pb,
+            );
+            d.cmd_dispatch(self.cmd_buf, 4, 64, 1);
+
+            d.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &mid,
+                &[],
+                &[],
+            );
+
+            // 5. Finalize u_rms, clip_scale, eff_lr
+            let cl_pb = std::slice::from_raw_parts(
+                &clip_params as *const AdaClipParams as *const u8,
+                std::mem::size_of::<AdaClipParams>(),
+            );
+            d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.ada_clip.pipe);
+            d.cmd_bind_descriptor_sets(
+                self.cmd_buf,
+                vk::PipelineBindPoint::COMPUTE,
+                self.extra.ada_clip.pipe_layout,
+                0,
+                &[self.extra.ds_ada_clip],
+                &[],
+            );
+            d.cmd_push_constants(
+                self.cmd_buf,
+                self.extra.ada_clip.pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                cl_pb,
+            );
+            d.cmd_dispatch(self.cmd_buf, 1, 1, 1);
+
+            d.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &mid,
+                &[],
+                &[],
+            );
+
+            // 6. In-place Split-FP32 (bf16_hi, u16_lo) or BF16-SR weight update
+            let st_pb = std::slice::from_raw_parts(
+                &step_params as *const AdaStepBf16Params as *const u8,
+                std::mem::size_of::<AdaStepBf16Params>(),
+            );
+            d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.ada_step_bf16.pipe);
+            d.cmd_bind_descriptor_sets(
+                self.cmd_buf,
+                vk::PipelineBindPoint::COMPUTE,
+                self.extra.ada_step_bf16.pipe_layout,
+                0,
+                &[self.extra.ds_ada_step_bf16],
+                &[],
+            );
+            d.cmd_push_constants(
+                self.cmd_buf,
+                self.extra.ada_step_bf16.pipe_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                st_pb,
+            );
+            d.cmd_dispatch(
+                self.cmd_buf,
+                n_pairs.div_ceil(256).max(1),
+                (m as u32).min(32_768).max(1),
+                (m as u32).div_ceil(32_768).max(1),
+            );
+
+            let end_b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::HOST_READ,
+                )];
+            d.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &end_b,
+                &[],
+                &[],
+            );
+        }
+        self.submit_and_wait_cmd()?;
+        st.counters.dispatches += 1;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        if use_paged_lo {
+            let src_ptr = st.train.ada_w_lo_paged.as_ref().unwrap().ptr as *const u16;
+            let dst_u16 = paged_lo.as_deref_mut().unwrap();
+            unsafe {
+                std::ptr::copy_nonoverlapping(src_ptr, dst_u16.as_mut_ptr(), m * n);
+            }
+        }
+        let stats_ptr = st.train.ada_stats.as_ref().unwrap().ptr as *const f32;
+        let stats = unsafe { std::slice::from_raw_parts(stats_ptr, 4) };
+        Ok(Some((stats[0] as f64, stats[1] as f64, stats[2] as f64)))
+    }
+
+    /// Explicitly release reusable GPU training scratch buffers (`tf_a`, `tf_b`, `tf_c`, etc.)
+    /// once training completes (e.g. before safetensors export) to return UMA/VRAM headroom.
+    pub fn release_train_scratch(&self) {
+        let d = &self.gpu.device;
+        unsafe {
+            let _ = d.device_wait_idle();
+        }
+        let mut st = self.state.borrow_mut();
+        let tr = &mut st.train;
+        for (_, b) in tr.ada_w_lo.drain() {
+            b.destroy(d);
+        }
+        for slot in tr.lora_z.iter_mut().chain(tr.lora_dz.iter_mut()) {
+            if let Some(b) = slot.take() {
+                b.destroy(d);
+            }
+        }
+        for slot in [
+            &mut tr.extra_x,
+            &mut tr.tf_a,
+            &mut tr.tf_b,
+            &mut tr.tf_c,
+            &mut tr.sum_sq_out,
+            &mut tr.ada_v,
+            &mut tr.ada_w_lo_paged,
+            &mut tr.ada_h_acc,
+            &mut tr.ada_dw,
+            &mut tr.ada_row_g2,
+            &mut tr.ada_col_part,
+            &mut tr.ada_rfac,
+            &mut tr.ada_cfac,
+            &mut tr.ada_urms_part,
+            &mut tr.ada_stats,
+        ] {
+            if let Some(b) = slot.take() {
+                b.destroy(d);
+            }
+        }
+        tr.ada_v_id = 0;
+        tr.ada_v_elems = 0;
+    }
 }
 
 impl Drop for GlimmerVulkan {
@@ -5932,6 +7110,54 @@ mod tests {
         // Verify drop ordering: dropping `vk` before `draft` keeps `VkSlab` alive safely.
         drop(vk);
         assert_eq!(draft.lm_head.data.len(), cfg.vocab_size * cfg.hidden_size);
+    }
+
+    #[test]
+    fn vk_tail_ce_kl_matches_cpu() {
+        let Some(vk) = try_open_vk() else { return };
+        use crate::glimmer::body::{
+            forward_embed_norm, tail_ce_kl_loss_and_grads_on, tail_eval_ce_kl_on, GlimmerBackend,
+            GlimmerBody, GlimmerLora, GlimmerLoraTargets,
+        };
+        use crate::glimmer::config::GlimmerConfig;
+
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 444);
+        let mut lora = GlimmerLora::init_layers(&cfg, 2, 3, 4, 8.0, &GlimmerLoraTargets::o_proj_only(), 9);
+        lora.for_each_mut(|m| {
+            for (i, b) in m.b.iter_mut().enumerate() {
+                *b = ((i % 7) as f32 - 3.0) * 0.05;
+            }
+        });
+        let tokens = vec![1, 7, 13, 19, 2];
+        let mask = vec![false, true, true, true, false];
+        let h0 = forward_embed_norm(&cfg, &body.embed_tokens, &tokens).unwrap();
+
+        let (cc, kc, nc, gc) = tail_ce_kl_loss_and_grads_on(
+            &cfg, 0, &body.layers, &body.output_norm, &body.lm_head, &tokens, &mask, &h0,
+            &lora, None, 0.25, true, GlimmerBackend::Cpu,
+        ).unwrap();
+        let (ec, ek, en) = tail_eval_ce_kl_on(
+            &cfg, 0, &body.layers, &body.output_norm, &body.lm_head, &tokens, &mask, &h0,
+            &lora, None, GlimmerBackend::Cpu,
+        ).unwrap();
+        assert_eq!(nc, en);
+        assert!(
+            (cc - ec).abs() < 1e-12 && (kc - ek).abs() < 1e-12 && kc > 1e-6,
+            "ce=({cc},{ec}) kl=({kc},{ek})"
+        );
+
+        let (cv, kv, nv, gv) = tail_ce_kl_loss_and_grads_on(
+            &cfg, 0, &body.layers, &body.output_norm, &body.lm_head, &tokens, &mask, &h0,
+            &lora, None, 0.25, true, GlimmerBackend::Vulkan(&vk),
+        ).unwrap();
+        assert_eq!(nc, nv);
+        assert!((cc - cv).abs() < 1e-4, "ce mismatch cpu={cc:.6} vk={cv:.6}");
+        assert!((kc - kv).abs() < 1e-4, "kl mismatch cpu={kc:.6} vk={kv:.6}");
+        let gb_c = &gc.layers[3].o.as_ref().unwrap().b;
+        let gb_v = &gv.layers[3].o.as_ref().unwrap().b;
+        let max_g = gb_c.iter().zip(gb_v).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_g < 1e-4, "kl grad mismatch max={max_g:.3e}");
     }
 
     #[test]

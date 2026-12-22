@@ -95,6 +95,9 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
         "glimmer_head_topk",
         "glimmer_attn_fwd", "glimmer_attn_bwd_dq", "glimmer_attn_bwd_dkv",
         "glimmer_f32_mm", "glimmer_f32_mm_skinny", "glimmer_adamw", "glimmer_sum_sq",
+        "glimmer_adafactor_row_stats", "glimmer_adafactor_col_stats",
+        "glimmer_adafactor_factors", "glimmer_adafactor_urms",
+        "glimmer_adafactor_clip", "glimmer_adafactor_step_bf16",
     ];
 
     let mut jobs: Vec<(String, String, bool)> = Vec::new();
