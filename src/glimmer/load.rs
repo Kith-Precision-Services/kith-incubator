@@ -81,6 +81,19 @@ impl ShardedSafetensors {
     fn ensure_shard(&mut self, shard_file: &str) -> Result<&Mmap> {
         if !self.shards.contains_key(shard_file) {
             let path = self.root.join(shard_file);
+            let part_path = self.root.join(format!("{shard_file}.part"));
+            let wait_staging = std::env::var("INCUBATOR_WAIT_FOR_STAGING")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if wait_staging && (!path.is_file() || part_path.is_file()) {
+                eprintln!(
+                    "ShardedSafetensors: waiting for staged shard {}...",
+                    path.display()
+                );
+                while !path.is_file() || part_path.is_file() {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            }
             let mmap = mmap_file(&path)?;
             self.shards.insert(shard_file.to_string(), mmap);
         }
