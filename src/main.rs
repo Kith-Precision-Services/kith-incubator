@@ -123,6 +123,8 @@ enum Verb {
     GlimmerExl3Hessian(incubator::glimmer::GlimmerExl3HessianCli),
     /// Quantize & witness Muse Glimmer 1.5 dense (`2.780 bpw`) or BTX MoE (`2.610 bpw`) Blended House + EXL3/QTIP Mix-A
     GlimmerExl3Quant(incubator::glimmer::GlimmerExl3QuantCli),
+    /// Pack a canonical `"FTQ2"` (FITQ 2.0) Muse Glimmer 1.5 GGUF from safetensors layers + BF16 mouth/norms
+    GlimmerFitq2Pack(incubator::glimmer::GlimmerFitq2PackCli),
     /// Stream frozen Muse Glimmer 1.5 prefix layers `0..split_layer` into a BF16 hidden cache for fast tail sits
     GlimmerCache(incubator::glimmer::GlimmerCacheCli),
     /// Stream Muse Glimmer 1.5 layers once to cache draft-layer KV and teacher top-K probabilities for SoloSpec
@@ -4862,6 +4864,10 @@ fn main() -> ExitCode {
         Verb::GlimmerExl3Quant(a) => match incubator::glimmer::run_exl3_quant_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
             Err(e) => { eprintln!("glimmer-exl3-quant: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerFitq2Pack(a) => match incubator::glimmer::run_fitq2_pack_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-fitq2-pack: FAILED: {e:#}"); 1 }
         },
         Verb::GlimmerCache(a) => match incubator::glimmer::run_cache_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }

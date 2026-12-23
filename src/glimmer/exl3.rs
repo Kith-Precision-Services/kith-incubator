@@ -2717,6 +2717,9 @@ pub fn quantize_matrix_exl3_opts(
 /// Dequantize a packed `EXL3T16\0` or `EXL3I8\0\0` byte slice back to `[out_dim, in_dim]` `f32`
 /// in the original weight basis.
 pub fn dequantize_matrix_exl3(bytes: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
+    if bytes.len() >= 4 && &bytes[0..4] == crate::glimmer::fitq2::FITQ2_MAGIC {
+        return crate::glimmer::fitq2::dequantize_matrix_fitq2(bytes);
+    }
     if bytes.len() < 24 {
         bail!("invalid EXL3 header (len < 24)");
     }

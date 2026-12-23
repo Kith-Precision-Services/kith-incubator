@@ -22,6 +22,7 @@ pub mod care_gate;
 pub mod cli;
 pub mod config;
 pub mod exl3;
+pub mod fitq2;
 pub mod litetree;
 pub mod load;
 pub mod loop_unfrozen;
@@ -64,6 +65,12 @@ pub use exl3::{
     GlimmerExl3HessianCli, GlimmerExl3QuantCli, KlSensitivityTable, MixABitPlan, MixABitPlanMode,
     MixAKind, MixAPlanOptions, DEFAULT_BTX3_MIXA_TARGET_BPW, DEFAULT_DENSE_MIXA_TARGET_BPW,
     EXL3_I8_L_BITS, EXL3_I8_MAGIC, HARD_SUB3_BPW_CEILING,
+};
+pub use fitq2::{
+    dequantize_matrix_fitq2, extract_msb_ring_state, fitq2_syav_decode_u8x4,
+    fitq2_t3p5_decode_u8x4, fitq2_t3p5_u8x4_to_i8x4, pack_fine_words_f2_tile, pack_fitq2_matrix,
+    pack_q8_0_with_alpha, repack_lsb_syms_to_msb_ring_words, run_fitq2_pack_cli,
+    symbols_to_msb_ring_words_tile, Fitq2Code, Fitq2Header, GlimmerFitq2PackCli, FITQ2_MAGIC,
 };
 pub use litetree::{
     collect_litetree_samples_from_cache, eval_litetree_metrics, load_samples_jsonl,
