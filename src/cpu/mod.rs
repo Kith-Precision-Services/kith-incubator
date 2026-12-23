@@ -6,6 +6,8 @@
 
 pub mod device;
 pub mod kernels;
+pub mod logit_split_kd;
+pub mod matryoshka_embed_kd;
 pub mod mutant;
 pub mod real;
 

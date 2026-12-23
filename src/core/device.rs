@@ -40,6 +40,16 @@ pub trait Device {
 
     fn download(&self, t: &Tensor) -> Result<Vec<f64>>;
 
+    /// Read `f32` host values directly from a `DType::F32` buffer without widening through `Vec<f64>`.
+    fn download_f32(&self, t: &Tensor) -> Result<Vec<f32>> {
+        Ok(self.download(t)?.into_iter().map(|v| v as f32).collect())
+    }
+
+    /// Flush any lazily batched device work so freed temporary buffers can be reclaimed promptly.
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// `out = op(ins)`; `out` is already allocated at `op.out_shape`.
     fn forward(&mut self, op: &Op, ins: &[&Tensor], out: &Tensor) -> Result<()>;
 

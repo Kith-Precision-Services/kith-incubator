@@ -258,3 +258,15 @@ int32_t mtl_batch_commit_wait(MtlBatch *batch, char *err_buf, size_t err_cap) {
     }
     return rc;
 }
+
+void mtl_batch_abort(MtlBatch *batch) {
+    if (!batch) return;
+    @autoreleasepool {
+        if (batch->enc) {
+            [batch->enc endEncoding];
+            batch->enc = nil;
+        }
+        batch->cmd = nil;
+        free(batch);
+    }
+}

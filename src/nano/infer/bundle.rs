@@ -36,6 +36,12 @@ pub struct TrunkConfig {
     pub rope_theta: f64,
     #[serde(default = "default_dtype")]
     pub dtype: String,
+    /// Optional number of KV heads for GQA (`None` => MHA where `n_kv_heads == n_heads`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_kv_heads: Option<usize>,
+    /// Optional per-head RMSNorm on Q and K before RoPE (Qwen3 `q_norm` / `k_norm`).
+    #[serde(default)]
+    pub qk_norm: bool,
 }
 
 fn default_rms_eps() -> f64 { 1e-5 }
@@ -44,6 +50,11 @@ fn default_rope_theta() -> f64 { 10000.0 }
 fn default_dtype() -> String { "bfloat16".to_string() }
 
 impl TrunkConfig {
+    /// Effective number of KV heads (`n_kv_heads`, defaulting to `n_heads` for MHA).
+    pub fn effective_n_kv_heads(&self) -> usize {
+        self.n_kv_heads.unwrap_or(self.n_heads)
+    }
+
     /// Convert to `body::Cfg` for interoperability with training/shared code.
     pub fn to_body_cfg(&self) -> super::super::body::Cfg {
         super::super::body::Cfg {
@@ -51,10 +62,12 @@ impl TrunkConfig {
             hidden: self.hidden_size,
             layers: self.n_layers,
             heads: self.n_heads,
+            kv_heads: self.effective_n_kv_heads(),
             head_dim: self.head_dim,
             ffn: self.intermediate_size,
             eps: self.rms_eps,
             theta: self.rope_theta,
+            qk_norm: self.qk_norm,
         }
     }
 
@@ -63,6 +76,13 @@ impl TrunkConfig {
             || self.n_heads == 0 || self.head_dim == 0 || self.intermediate_size == 0
         {
             bail!("trunk config dimensions must all be > 0: {self:?}");
+        }
+        let n_kv = self.effective_n_kv_heads();
+        if n_kv == 0 || self.n_heads % n_kv != 0 {
+            bail!(
+                "trunk config n_heads ({}) must be a positive multiple of n_kv_heads ({n_kv})",
+                self.n_heads
+            );
         }
         if self.n_heads * self.head_dim != self.hidden_size {
             bail!(
@@ -87,25 +107,70 @@ impl TrunkConfig {
     }
 }
 
-/// Default per-organ temperatures and pool settings (`config.json -> default_temps`).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct DefaultTemps {
-    #[serde(default = "default_score_temp")]
-    pub score: f64,
-    #[serde(default = "default_noul_temp")]
-    pub noul: f64,
-    #[serde(default = "default_choice_temp")]
-    pub choice: f64,
-    #[serde(default = "default_choice_pool")]
-    pub choice_pool: String,
-    #[serde(default = "default_true")]
-    pub choice_temp_linear: bool,
-    #[serde(default = "default_urgency_temp")]
-    pub urgency: f64,
-    #[serde(default = "default_ns_temp")]
-    pub ns: f64,
+/// Raw serde helper for `DefaultTemps` so Nano v3 (`choice_lm`) can distinguish
+/// operator-configured per-organ temperatures from legacy v2.0 defaults.
+#[derive(Deserialize)]
+struct DefaultTempsRaw {
     #[serde(default)]
+    score: Option<f64>,
+    #[serde(default)]
+    noul: Option<f64>,
+    #[serde(default)]
+    choice: Option<f64>,
+    #[serde(default)]
+    choice_pool: Option<String>,
+    #[serde(default)]
+    choice_temp_linear: Option<bool>,
+    #[serde(default)]
+    urgency: Option<f64>,
+    #[serde(default)]
+    ns: Option<f64>,
+    #[serde(default)]
+    noul_pairm_temp_base: Option<f64>,
+}
+
+/// Default per-organ temperatures and pool settings (`config.json -> default_temps`).
+/// Note: `Serialize` always emits all numeric temperature fields, so serializing `DefaultTemps::default()`
+/// and deserializing it back marks those fields as explicit (`*_explicit = true`); Nano v3 bundles
+/// should either omit `default_temps` in JSON or use `DefaultTemps::v3_unit()`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(from = "DefaultTempsRaw")]
+pub struct DefaultTemps {
+    pub score: f64,
+    pub noul: f64,
+    pub choice: f64,
+    pub choice_pool: String,
+    pub choice_temp_linear: bool,
+    pub urgency: f64,
+    pub ns: f64,
     pub noul_pairm_temp_base: Option<f64>,
+    #[serde(skip)]
+    score_explicit: bool,
+    #[serde(skip)]
+    noul_explicit: bool,
+    #[serde(skip)]
+    choice_explicit: bool,
+    #[serde(skip)]
+    urgency_explicit: bool,
+}
+
+impl From<DefaultTempsRaw> for DefaultTemps {
+    fn from(raw: DefaultTempsRaw) -> Self {
+        Self {
+            score: raw.score.unwrap_or_else(default_score_temp),
+            noul: raw.noul.unwrap_or_else(default_noul_temp),
+            choice: raw.choice.unwrap_or_else(default_choice_temp),
+            choice_pool: raw.choice_pool.unwrap_or_else(default_choice_pool),
+            choice_temp_linear: raw.choice_temp_linear.unwrap_or_else(default_true),
+            urgency: raw.urgency.unwrap_or_else(default_urgency_temp),
+            ns: raw.ns.unwrap_or_else(default_ns_temp),
+            noul_pairm_temp_base: raw.noul_pairm_temp_base,
+            score_explicit: raw.score.is_some(),
+            noul_explicit: raw.noul.is_some(),
+            choice_explicit: raw.choice.is_some(),
+            urgency_explicit: raw.urgency.is_some(),
+        }
+    }
 }
 
 fn default_score_temp() -> f64 { 0.23 }
@@ -127,11 +192,45 @@ impl Default for DefaultTemps {
             urgency: default_urgency_temp(),
             ns: default_ns_temp(),
             noul_pairm_temp_base: None,
+            score_explicit: false,
+            noul_explicit: false,
+            choice_explicit: false,
+            urgency_explicit: false,
         }
     }
 }
 
 impl DefaultTemps {
+    /// Unit (`1.0`) per-organ multipliers suitable for calibrated Nano v3 (`choice_lm`) bundles.
+    pub fn v3_unit() -> Self {
+        Self {
+            score: 1.0,
+            noul: 1.0,
+            choice: 1.0,
+            choice_pool: default_choice_pool(),
+            choice_temp_linear: true,
+            urgency: 1.0,
+            ns: 1.0,
+            noul_pairm_temp_base: None,
+            score_explicit: true,
+            noul_explicit: true,
+            choice_explicit: true,
+            urgency_explicit: true,
+        }
+    }
+
+    /// Pre-serve temperature multiplier on top of calibrated `choice_lm.tau()` for `organ`.
+    /// Returns `1.0` unless the operator explicitly set `config.default_temps.<organ>`.
+    pub fn choice_lm_scale(&self, organ: &str) -> f64 {
+        match organ {
+            "choice" if self.choice_explicit => self.choice,
+            "noul" if self.noul_explicit => self.noul,
+            "score" if self.score_explicit => self.score,
+            "urgency" if self.urgency_explicit => self.urgency,
+            _ => 1.0,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         for (name, v) in [
             ("default_temps.score", self.score),
@@ -237,6 +336,548 @@ pub struct ProfilesConfig {
     pub triggers: Option<String>,
 }
 
+/// Optional upper-layer latent loop configuration (`config.json -> gemma4.upper_loop`).
+/// Enables configurable multi-pass refinement (`passes in 1..=max_passes`) over the upper
+/// layers `[start_layer..end_layer)` while keeping `passes == 1` an exact identity pass.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Gemma4UpperLoopConfig {
+    #[serde(default = "default_upper_loop_start")]
+    pub start_layer: usize,
+    #[serde(default = "default_upper_loop_end")]
+    pub end_layer: usize,
+    #[serde(default = "default_upper_loop_default_passes")]
+    pub default_passes: usize,
+    #[serde(default = "default_upper_loop_max_passes")]
+    pub max_passes: usize,
+    #[serde(default = "default_upper_loop_damping")]
+    pub damping_alpha: f64,
+    #[serde(default)]
+    pub has_g_res: bool,
+}
+
+fn default_upper_loop_start() -> usize { 15 }
+fn default_upper_loop_end() -> usize { 35 }
+fn default_upper_loop_default_passes() -> usize { 1 }
+fn default_upper_loop_max_passes() -> usize { 4 }
+fn default_upper_loop_damping() -> f64 { 0.25 }
+
+impl Default for Gemma4UpperLoopConfig {
+    fn default() -> Self {
+        Self {
+            start_layer: default_upper_loop_start(),
+            end_layer: default_upper_loop_end(),
+            default_passes: default_upper_loop_default_passes(),
+            max_passes: default_upper_loop_max_passes(),
+            damping_alpha: default_upper_loop_damping(),
+            has_g_res: false,
+        }
+    }
+}
+
+impl Gemma4UpperLoopConfig {
+    pub fn validate(
+        &self,
+        num_hidden_layers: usize,
+        first_kv_shared: usize,
+        archive_has_g_res: bool,
+    ) -> Result<()> {
+        if self.start_layer >= self.end_layer || self.end_layer > num_hidden_layers {
+            bail!(
+                "gemma4.upper_loop layer range [{}..{}) invalid for num_hidden_layers={num_hidden_layers}",
+                self.start_layer,
+                self.end_layer
+            );
+        }
+        if self.max_passes > 1 && self.start_layer < first_kv_shared {
+            bail!(
+                "gemma4.upper_loop start_layer ({}) must be >= first_kv_shared_layer_idx ({first_kv_shared}) when max_passes={} > 1",
+                self.start_layer,
+                self.max_passes
+            );
+        }
+        if self.default_passes == 0 || self.max_passes < self.default_passes {
+            bail!(
+                "gemma4.upper_loop invalid pass bounds default={} max={}",
+                self.default_passes,
+                self.max_passes
+            );
+        }
+        if !self.damping_alpha.is_finite() || self.damping_alpha < 0.0 || self.damping_alpha > 1.0 {
+            bail!(
+                "gemma4.upper_loop damping_alpha must be in [0.0, 1.0], got {}",
+                self.damping_alpha
+            );
+        }
+        if self.max_passes > 1 && self.damping_alpha == 0.0 && !archive_has_g_res {
+            bail!(
+                "gemma4.upper_loop damping_alpha=0.0 requires trained upper_loop.g_res when max_passes={} > 1",
+                self.max_passes
+            );
+        }
+        Ok(())
+    }
+
+    pub fn resolve_passes(&self, req: Option<usize>) -> Result<usize> {
+        let p = req.unwrap_or(self.default_passes);
+        if p == 0 || p > self.max_passes {
+            bail!(
+                "requested loop_passes={p} outside allowed range 1..={}",
+                self.max_passes
+            );
+        }
+        Ok(p)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Gemma4RopeParams {
+    #[serde(default = "default_vision_rope_theta")]
+    pub rope_theta: f64,
+}
+
+impl Default for Gemma4RopeParams {
+    fn default() -> Self {
+        Self {
+            rope_theta: default_vision_rope_theta(),
+        }
+    }
+}
+
+fn default_vision_hidden_size() -> usize { 768 }
+fn default_vision_layers() -> usize { 16 }
+fn default_vision_heads() -> usize { 12 }
+fn default_vision_head_dim() -> usize { 64 }
+fn default_vision_intermediate() -> usize { 3072 }
+fn default_vision_patch_size() -> usize { 16 }
+fn default_vision_pool_kernel() -> usize { 3 }
+fn default_vision_pos_emb_size() -> usize { 10240 }
+fn default_vision_max_soft_tokens() -> usize { 280 }
+fn default_vision_rms_eps() -> f64 { 1e-6 }
+fn default_vision_rope_theta() -> f64 { 100.0 }
+fn default_gelu_tanh() -> String { "gelu_pytorch_tanh".to_string() }
+
+/// Gemma-4 vision-tower configuration (`vision_config`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Gemma4VisionConfig {
+    #[serde(default = "default_vision_hidden_size")]
+    pub hidden_size: usize,
+    #[serde(default = "default_vision_layers")]
+    pub num_hidden_layers: usize,
+    #[serde(default = "default_vision_heads")]
+    pub num_attention_heads: usize,
+    #[serde(default = "default_vision_heads")]
+    pub num_key_value_heads: usize,
+    #[serde(default = "default_vision_head_dim")]
+    pub head_dim: usize,
+    #[serde(default = "default_vision_intermediate")]
+    pub intermediate_size: usize,
+    #[serde(default = "default_vision_patch_size")]
+    pub patch_size: usize,
+    #[serde(default = "default_vision_pool_kernel")]
+    pub pooling_kernel_size: usize,
+    #[serde(default = "default_vision_pos_emb_size")]
+    pub position_embedding_size: usize,
+    #[serde(default = "default_vision_max_soft_tokens", alias = "default_output_length")]
+    pub max_soft_tokens: usize,
+    #[serde(default = "default_vision_rms_eps")]
+    pub rms_norm_eps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_theta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_parameters: Option<Gemma4RopeParams>,
+    #[serde(default = "default_true")]
+    pub use_clipped_linears: bool,
+    #[serde(default)]
+    pub standardize: bool,
+    #[serde(default = "default_gelu_tanh")]
+    pub hidden_activation: String,
+}
+
+impl Default for Gemma4VisionConfig {
+    fn default() -> Self {
+        Self {
+            hidden_size: default_vision_hidden_size(),
+            num_hidden_layers: default_vision_layers(),
+            num_attention_heads: default_vision_heads(),
+            num_key_value_heads: default_vision_heads(),
+            head_dim: default_vision_head_dim(),
+            intermediate_size: default_vision_intermediate(),
+            patch_size: default_vision_patch_size(),
+            pooling_kernel_size: default_vision_pool_kernel(),
+            position_embedding_size: default_vision_pos_emb_size(),
+            max_soft_tokens: default_vision_max_soft_tokens(),
+            rms_norm_eps: default_vision_rms_eps(),
+            rope_theta: Some(default_vision_rope_theta()),
+            rope_parameters: None,
+            use_clipped_linears: true,
+            standardize: false,
+            hidden_activation: default_gelu_tanh(),
+        }
+    }
+}
+
+impl Gemma4VisionConfig {
+    pub fn effective_rope_theta(&self) -> f64 {
+        self.rope_theta
+            .or_else(|| self.rope_parameters.as_ref().map(|p| p.rope_theta))
+            .unwrap_or_else(default_vision_rope_theta)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.hidden_size == 0
+            || self.num_hidden_layers == 0
+            || self.num_attention_heads == 0
+            || self.num_key_value_heads == 0
+            || self.head_dim == 0
+            || self.intermediate_size == 0
+            || self.patch_size == 0
+            || self.pooling_kernel_size == 0
+            || self.position_embedding_size == 0
+            || self.max_soft_tokens == 0
+        {
+            bail!("gemma4 vision_config dimensions must all be > 0");
+        }
+        if self.head_dim % 4 != 0 {
+            bail!("gemma4 vision_config head_dim ({}) must be divisible by 4 for 2D axial RoPE", self.head_dim);
+        }
+        if self.num_attention_heads % self.num_key_value_heads != 0 {
+            bail!("gemma4 vision_config num_attention_heads must divide by num_key_value_heads");
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            bail!("gemma4 vision_config rms_norm_eps must be finite > 0");
+        }
+        let theta = self.effective_rope_theta();
+        if !theta.is_finite() || theta <= 0.0 {
+            bail!("gemma4 vision_config rope_theta must be finite > 0");
+        }
+        Ok(())
+    }
+}
+
+fn default_audio_hidden_size() -> usize { 1024 }
+fn default_audio_layers() -> usize { 12 }
+fn default_audio_heads() -> usize { 8 }
+fn default_audio_head_dim() -> usize { 128 }
+fn default_audio_subsampling_channels() -> Vec<usize> { vec![128, 32] }
+fn default_audio_conv_kernel() -> usize { 5 }
+fn default_audio_chunk_size() -> usize { 12 }
+fn default_audio_context_left() -> usize { 13 }
+fn default_audio_logit_cap() -> f64 { 50.0 }
+fn default_audio_residual_weight() -> f64 { 0.5 }
+fn default_audio_grad_clip() -> f64 { 1e10 }
+fn default_audio_rms_eps() -> f64 { 1e-6 }
+fn default_audio_output_proj() -> usize { 1536 }
+fn default_audio_input_feat() -> usize { 128 }
+fn default_audio_max_mel_frames() -> usize { 1500 }
+
+/// Gemma-4 conformer audio-tower configuration (`audio_config`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Gemma4AudioConfig {
+    #[serde(default = "default_audio_hidden_size")]
+    pub hidden_size: usize,
+    #[serde(default = "default_audio_layers")]
+    pub num_hidden_layers: usize,
+    #[serde(default = "default_audio_heads")]
+    pub num_attention_heads: usize,
+    #[serde(default = "default_audio_head_dim")]
+    pub head_dim: usize,
+    #[serde(default = "default_audio_subsampling_channels")]
+    pub subsampling_conv_channels: Vec<usize>,
+    #[serde(default = "default_audio_conv_kernel")]
+    pub conv_kernel_size: usize,
+    #[serde(default = "default_audio_chunk_size")]
+    pub attention_chunk_size: usize,
+    #[serde(default = "default_audio_context_left")]
+    pub attention_context_left: usize,
+    #[serde(default)]
+    pub attention_context_right: usize,
+    #[serde(default = "default_audio_logit_cap")]
+    pub attention_logit_cap: f64,
+    #[serde(default = "default_audio_residual_weight")]
+    pub residual_weight: f64,
+    #[serde(default = "default_audio_grad_clip")]
+    pub gradient_clipping: f64,
+    #[serde(default = "default_audio_rms_eps")]
+    pub rms_norm_eps: f64,
+    #[serde(default = "default_true")]
+    pub use_clipped_linears: bool,
+    #[serde(default = "default_audio_output_proj")]
+    pub output_proj_dims: usize,
+    #[serde(default = "default_audio_input_feat")]
+    pub input_feat_size: usize,
+    #[serde(default = "default_audio_max_mel_frames")]
+    pub max_mel_frames: usize,
+}
+
+impl Default for Gemma4AudioConfig {
+    fn default() -> Self {
+        Self {
+            hidden_size: default_audio_hidden_size(),
+            num_hidden_layers: default_audio_layers(),
+            num_attention_heads: default_audio_heads(),
+            head_dim: default_audio_head_dim(),
+            subsampling_conv_channels: default_audio_subsampling_channels(),
+            conv_kernel_size: default_audio_conv_kernel(),
+            attention_chunk_size: default_audio_chunk_size(),
+            attention_context_left: default_audio_context_left(),
+            attention_context_right: 0,
+            attention_logit_cap: default_audio_logit_cap(),
+            residual_weight: default_audio_residual_weight(),
+            gradient_clipping: default_audio_grad_clip(),
+            rms_norm_eps: default_audio_rms_eps(),
+            use_clipped_linears: true,
+            output_proj_dims: default_audio_output_proj(),
+            input_feat_size: default_audio_input_feat(),
+            max_mel_frames: default_audio_max_mel_frames(),
+        }
+    }
+}
+
+impl Gemma4AudioConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.hidden_size == 0
+            || self.num_hidden_layers == 0
+            || self.num_attention_heads == 0
+            || self.head_dim == 0
+            || self.conv_kernel_size == 0
+            || self.attention_chunk_size == 0
+            || self.output_proj_dims == 0
+            || self.input_feat_size == 0
+            || self.max_mel_frames == 0
+        {
+            bail!("gemma4 audio_config dimensions must all be > 0");
+        }
+        if self.subsampling_conv_channels.len() != 2 {
+            bail!(
+                "gemma4 audio_config subsampling_conv_channels must have length 2, got {}",
+                self.subsampling_conv_channels.len()
+            );
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            bail!("gemma4 audio_config rms_norm_eps must be finite > 0");
+        }
+        if !self.attention_logit_cap.is_finite() || self.attention_logit_cap <= 0.0 {
+            bail!("gemma4 audio_config attention_logit_cap must be finite > 0");
+        }
+        Ok(())
+    }
+}
+
+/// Gemma-4 text-tower architecture config (`config.json -> gemma4`), supporting per-layer
+/// embeddings (PLE), hybrid sliding/full attention with distinct head dimensions, proportional
+/// RoPE on full layers, double-wide KV-shared upper layers, optional upper-layer loop depth,
+/// optional vision/audio towers, and final logit softcapping.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Gemma4TextConfig {
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub global_head_dim: usize,
+    pub intermediate_size: usize,
+    pub hidden_size_per_layer_input: usize,
+    pub vocab_size_per_layer_input: usize,
+    pub num_kv_shared_layers: usize,
+    #[serde(default)]
+    pub use_double_wide_mlp: bool,
+    pub sliding_window: usize,
+    #[serde(default = "default_gemma4_rms_eps")]
+    pub rms_norm_eps: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_logit_softcapping: Option<f64>,
+    #[serde(default = "default_gemma4_slide_theta")]
+    pub sliding_rope_theta: f64,
+    #[serde(default = "default_gemma4_full_theta")]
+    pub full_rope_theta: f64,
+    #[serde(default = "default_gemma4_partial_rotary")]
+    pub full_partial_rotary_factor: f64,
+    pub layer_types: Vec<String>,
+    #[serde(default = "default_gemma4_max_seq")]
+    pub max_seq: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bos_token_id: Option<u32>,
+    /// Prompt framing for `choice_lm`: `"base"` (clean completion, default) or `"gemma4-chat"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_loop: Option<Gemma4UpperLoopConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_config: Option<Gemma4VisionConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_config: Option<Gemma4AudioConfig>,
+    #[serde(default = "default_gemma4_pad_id")]
+    pub pad_token_id: u32,
+    #[serde(default = "default_gemma4_boi_id")]
+    pub boi_token_id: u32,
+    #[serde(default = "default_gemma4_image_id")]
+    pub image_token_id: u32,
+    #[serde(default = "default_gemma4_eoi_id")]
+    pub eoi_token_id: u32,
+    #[serde(default = "default_gemma4_boa_id")]
+    pub boa_token_id: u32,
+    #[serde(default = "default_gemma4_audio_id")]
+    pub audio_token_id: u32,
+    #[serde(default = "default_gemma4_eoa_id")]
+    pub eoa_token_id: u32,
+}
+
+fn default_gemma4_rms_eps() -> f64 { 1e-6 }
+fn default_gemma4_slide_theta() -> f64 { 10000.0 }
+fn default_gemma4_full_theta() -> f64 { 1000000.0 }
+fn default_gemma4_partial_rotary() -> f64 { 0.25 }
+fn default_gemma4_max_seq() -> usize { 4096 }
+fn default_gemma4_pad_id() -> u32 { 0 }
+fn default_gemma4_boi_id() -> u32 { 255_999 }
+fn default_gemma4_image_id() -> u32 { 258_880 }
+fn default_gemma4_eoi_id() -> u32 { 258_882 }
+fn default_gemma4_boa_id() -> u32 { 256_000 }
+fn default_gemma4_audio_id() -> u32 { 258_881 }
+fn default_gemma4_eoa_id() -> u32 { 258_883 }
+
+impl Gemma4TextConfig {
+    pub fn first_kv_shared_layer_idx(&self) -> usize {
+        self.num_hidden_layers.saturating_sub(self.num_kv_shared_layers)
+    }
+
+    pub fn is_kv_shared_layer(&self, layer_idx: usize) -> bool {
+        layer_idx >= self.first_kv_shared_layer_idx()
+    }
+
+    pub fn is_full_layer(&self, layer_idx: usize) -> bool {
+        self.layer_types
+            .get(layer_idx)
+            .is_some_and(|s| s == "full_attention")
+    }
+
+    pub fn head_dim_for_layer(&self, layer_idx: usize) -> usize {
+        if self.is_full_layer(layer_idx) {
+            self.global_head_dim
+        } else {
+            self.head_dim
+        }
+    }
+
+    pub fn mlp_dim_for_layer(&self, layer_idx: usize) -> usize {
+        if self.use_double_wide_mlp && self.is_kv_shared_layer(layer_idx) {
+            self.intermediate_size * 2
+        } else {
+            self.intermediate_size
+        }
+    }
+
+    /// Last non-KV-shared layer index of `layer_type` (`"sliding_attention"` or `"full_attention"`).
+    pub fn last_kv_source_layer(&self, is_full: bool) -> Option<usize> {
+        let limit = self.first_kv_shared_layer_idx();
+        (0..limit).rev().find(|&i| self.is_full_layer(i) == is_full)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.vocab_size == 0
+            || self.hidden_size == 0
+            || self.num_hidden_layers == 0
+            || self.num_attention_heads == 0
+            || self.num_key_value_heads == 0
+            || self.head_dim == 0
+            || self.global_head_dim == 0
+            || self.intermediate_size == 0
+            || self.sliding_window == 0
+            || self.max_seq == 0
+        {
+            bail!("gemma4 config dimensions must all be > 0: {self:?}");
+        }
+        if self.num_attention_heads % self.num_key_value_heads != 0 {
+            bail!(
+                "gemma4 num_attention_heads ({}) must be a multiple of num_key_value_heads ({})",
+                self.num_attention_heads,
+                self.num_key_value_heads
+            );
+        }
+        if self.head_dim % 2 != 0 || self.global_head_dim % 2 != 0 {
+            bail!(
+                "gemma4 head_dim ({}) and global_head_dim ({}) must be even",
+                self.head_dim,
+                self.global_head_dim
+            );
+        }
+        if self.layer_types.len() != self.num_hidden_layers {
+            bail!(
+                "gemma4 layer_types len ({}) != num_hidden_layers ({})",
+                self.layer_types.len(),
+                self.num_hidden_layers
+            );
+        }
+        for (i, lt) in self.layer_types.iter().enumerate() {
+            if lt != "sliding_attention" && lt != "full_attention" {
+                bail!("gemma4 layer_types[{i}] invalid: {lt:?}");
+            }
+        }
+        if self.num_kv_shared_layers >= self.num_hidden_layers {
+            bail!(
+                "gemma4 num_kv_shared_layers ({}) must be < num_hidden_layers ({})",
+                self.num_kv_shared_layers,
+                self.num_hidden_layers
+            );
+        }
+        let first_shared = self.first_kv_shared_layer_idx();
+        for i in first_shared..self.num_hidden_layers {
+            let is_full = self.is_full_layer(i);
+            if self.last_kv_source_layer(is_full).is_none() {
+                bail!(
+                    "gemma4 kv-shared layer {i} ({}) has no prior non-shared source layer",
+                    self.layer_types[i]
+                );
+            }
+        }
+        if self.hidden_size_per_layer_input > 0 && self.vocab_size_per_layer_input == 0 {
+            bail!("gemma4 vocab_size_per_layer_input must be > 0 when hidden_size_per_layer_input > 0");
+        }
+        if !self.rms_norm_eps.is_finite() || self.rms_norm_eps <= 0.0 {
+            bail!("gemma4 rms_norm_eps must be finite > 0, got {}", self.rms_norm_eps);
+        }
+        if !self.sliding_rope_theta.is_finite() || self.sliding_rope_theta <= 0.0 {
+            bail!("gemma4 sliding_rope_theta must be finite > 0");
+        }
+        if !self.full_rope_theta.is_finite() || self.full_rope_theta <= 0.0 {
+            bail!("gemma4 full_rope_theta must be finite > 0");
+        }
+        if !self.full_partial_rotary_factor.is_finite()
+            || self.full_partial_rotary_factor <= 0.0
+            || self.full_partial_rotary_factor > 1.0
+        {
+            bail!(
+                "gemma4 full_partial_rotary_factor must be in (0, 1], got {}",
+                self.full_partial_rotary_factor
+            );
+        }
+        if let Some(cap) = self.final_logit_softcapping {
+            if !cap.is_finite() || cap <= 0.0 {
+                bail!("gemma4 final_logit_softcapping must be finite > 0, got {cap}");
+            }
+        }
+        if let Some(ref ps) = self.prompt_style {
+            if ps != "base" && ps != "gemma4-chat" {
+                bail!("gemma4 prompt_style must be 'base' or 'gemma4-chat', got {ps:?}");
+            }
+        }
+        if let Some(ref ul) = self.upper_loop {
+            ul.validate(
+                self.num_hidden_layers,
+                self.first_kv_shared_layer_idx(),
+                ul.has_g_res,
+            )?;
+        }
+        if let Some(ref vc) = self.vision_config {
+            vc.validate()?;
+        }
+        if let Some(ref ac) = self.audio_config {
+            ac.validate()?;
+        }
+        Ok(())
+    }
+}
+
 /// Top-level bundle `config.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct BundleConfig {
@@ -246,6 +887,8 @@ pub struct BundleConfig {
     #[serde(default = "default_fmt_ver")]
     pub format_version: u32,
     pub trunk: TrunkConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemma4: Option<Gemma4TextConfig>,
     #[serde(rename = "loop", default)]
     pub loop_cfg: Option<LoopConfig>,
     #[serde(default)]
@@ -272,12 +915,37 @@ pub struct BundleConfig {
 fn default_fmt_ver() -> u32 { 1 }
 
 impl BundleConfig {
+    pub fn is_gemma4(&self) -> bool {
+        self.gemma4.is_some()
+    }
+
     pub fn has_active_head(&self, name: &str) -> bool {
         self.active_heads.iter().any(|h| h == name)
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.trunk.validate()?;
+        if let Some(ref g4) = self.gemma4 {
+            if self.loop_cfg.is_some() {
+                bail!("gemma4 config cannot be combined with loop_cfg (unsupported combination)");
+            }
+            g4.validate()?;
+            if self.trunk.hidden_size != g4.hidden_size
+                || self.trunk.vocab_size != g4.vocab_size
+                || self.trunk.max_seq != g4.max_seq
+            {
+                bail!(
+                    "gemma4 config mismatch with trunk summary: trunk=({}, {}, {}) vs gemma4=({}, {}, {})",
+                    self.trunk.vocab_size,
+                    self.trunk.hidden_size,
+                    self.trunk.max_seq,
+                    g4.vocab_size,
+                    g4.hidden_size,
+                    g4.max_seq
+                );
+            }
+        } else {
+            self.trunk.validate()?;
+        }
         if let Some(ref lc) = self.loop_cfg {
             lc.validate(self.trunk.n_layers)?;
         }
@@ -373,6 +1041,27 @@ impl MmapArchive {
 
     pub fn shape(&self, name: &str) -> Result<Vec<usize>> {
         Ok(self.meta(name)?.shape.clone())
+    }
+
+    /// Zero-copy view of a tensor's `(dtype, shape, raw_bytes)` straight from the memory map.
+    pub fn raw_tensor(&self, name: &str) -> Result<(StDtype, &[usize], &[u8])> {
+        let m = self.meta(name)?;
+        let raw = self
+            .mmap
+            .get(m.start..m.end)
+            .with_context(|| format!("tensor {name} slice out of bounds"))?;
+        Ok((m.dtype, m.shape.as_slice(), raw))
+    }
+
+    /// Return safetensors `__metadata__` key-value pairs (empty map if absent).
+    pub fn metadata(&self) -> Result<BTreeMap<String, String>> {
+        let (_, meta_hdr) = SafeTensors::read_metadata(&self.mmap)
+            .with_context(|| format!("read safetensors metadata {}", self.path.display()))?;
+        Ok(meta_hdr
+            .metadata()
+            .as_ref()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default())
     }
 
     /// Read a tensor whole as `f32` (supports `F32`, `BF16`, `F16`, `F64`), validating expected shape if given.
@@ -627,21 +1316,74 @@ impl NanoBundle {
         }
         let cfg_text = std::fs::read_to_string(&cfg_path)
             .with_context(|| format!("read {}", cfg_path.display()))?;
-        let config: BundleConfig = serde_json::from_str(&cfg_text)
+        let raw_cfg: serde_json::Value = serde_json::from_str(&cfg_text)
+            .with_context(|| format!("parse raw json {}", cfg_path.display()))?;
+        let mut config: BundleConfig = serde_json::from_value(raw_cfg.clone())
             .with_context(|| format!("parse {}", cfg_path.display()))?;
-        config.validate()?;
+        if let (Some(g4), Some(obj)) = (config.gemma4.as_mut(), raw_cfg.as_object()) {
+            if g4.upper_loop.is_none() {
+                if let Some(v) = obj.get("upper_loop") {
+                    g4.upper_loop = Some(serde_json::from_value(v.clone()).context("parse top-level upper_loop")?);
+                }
+            }
+            if g4.vision_config.is_none() {
+                if let Some(v) = obj.get("vision_config") {
+                    g4.vision_config = Some(serde_json::from_value(v.clone()).context("parse top-level vision_config")?);
+                }
+            }
+            if g4.audio_config.is_none() {
+                if let Some(v) = obj.get("audio_config") {
+                    g4.audio_config = Some(serde_json::from_value(v.clone()).context("parse top-level audio_config")?);
+                }
+            }
+            let merge_u32 = |field: &mut u32, key: &str| {
+                if let Some(val) = obj.get(key).and_then(|v| v.as_u64()) {
+                    if let Ok(id) = u32::try_from(val) {
+                        *field = id;
+                    }
+                }
+            };
+            merge_u32(&mut g4.pad_token_id, "pad_token_id");
+            merge_u32(&mut g4.boi_token_id, "boi_token_id");
+            merge_u32(&mut g4.image_token_id, "image_token_id");
+            merge_u32(&mut g4.eoi_token_id, "eoi_token_id");
+            merge_u32(&mut g4.boa_token_id, "boa_token_id");
+            merge_u32(&mut g4.audio_token_id, "audio_token_id");
+            merge_u32(&mut g4.eoa_token_id, "eoa_token_id");
+        }
 
         let model_path = resolve_rel_path(&root, &config.weights.model, "weights.model")?;
         let model = MmapArchive::open(&model_path)?;
+        if let Some(ref mut g4) = config.gemma4 {
+            let archive_has_g_res = model.contains("upper_loop.g_res")
+                || model.contains("upper_loop.g_res.weight");
+            if let Some(ref mut ul) = g4.upper_loop {
+                if ul.has_g_res && !archive_has_g_res {
+                    bail!("gemma4.upper_loop sets has_g_res=true but upper_loop.g_res weight is absent");
+                }
+                ul.has_g_res = archive_has_g_res;
+            }
+        }
+        config.validate()?;
         // Validate core trunk embedding & final norm shapes immediately
-        let emb_shape = model.shape("embed.weight")?;
+        let emb_key = if config.is_gemma4() {
+            "model.language_model.embed_tokens.weight"
+        } else {
+            "embed.weight"
+        };
+        let emb_shape = model.shape(emb_key)?;
         let want_emb = [config.trunk.vocab_size, config.trunk.hidden_size];
         if emb_shape.as_slice() != want_emb {
             bail!("embed.weight shape {emb_shape:?} != expected {want_emb:?}");
         }
-        let fn_shape = model.shape("final_norm.weight")?;
+        let fn_key = if config.is_gemma4() {
+            "model.language_model.norm.weight"
+        } else {
+            "final_norm.weight"
+        };
+        let fn_shape = model.shape(fn_key)?;
         if fn_shape.as_slice() != [config.trunk.hidden_size] {
-            bail!("final_norm.weight shape {fn_shape:?} != [{}]", config.trunk.hidden_size);
+            bail!("{fn_key} shape {fn_shape:?} != [{}]", config.trunk.hidden_size);
         }
 
         // Load trunk tokenizer (config path or fallback directories)
@@ -652,7 +1394,8 @@ impl NanoBundle {
         } else {
             root.join("gemma-4-tok")
         };
-        let trunk_tok = load_tokenizer_from_dir(&trunk_tok_dir, "trunk tokenizer")?;
+        let mut trunk_tok = load_tokenizer_from_dir(&trunk_tok_dir, "trunk tokenizer")?;
+        let _ = trunk_tok.with_truncation(None);
         let trunk_pad_id = resolve_pad_token_id(&trunk_tok, &trunk_tok_dir);
 
         // Optional DeBERTa NLI encoder archive, config, and pre-configured tokenizer
@@ -737,20 +1480,162 @@ impl NanoBundle {
         })
     }
 
-    /// Encode text with the trunk tokenizer without special tokens (`add_special_tokens=False`),
-    /// truncated to `max_seq`, falling back to `[trunk_pad_id]` when empty.
-    pub fn encode_trunk_ids(&self, text: &str) -> Result<Vec<u32>> {
+    /// Encode text with the trunk tokenizer without special tokens (`add_special_tokens=False`)
+    /// and WITHOUT truncating to `max_seq` or inserting `[trunk_pad_id]` for empty input.
+    pub fn encode_trunk_ids_raw_with_offsets(
+        &self,
+        text: &str,
+    ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
         let enc = self
             .trunk_tok
             .encode(text, false)
             .map_err(|e| anyhow::anyhow!("trunk tokenizer encode failed: {e}"))?;
-        let mut ids = enc.get_ids().to_vec();
+        Ok((enc.get_ids().to_vec(), enc.get_offsets().to_vec()))
+    }
+
+    /// Encode text with the trunk tokenizer without special tokens (`add_special_tokens=False`)
+    /// and WITHOUT truncating to `max_seq`, returning `(ids, byte_offsets)` where each offset is
+    /// `(start_byte, end_byte)` in UTF-8 bytes of `text`. Falls back to `([trunk_pad_id], [(0, 0)])`
+    /// when empty.
+    pub fn encode_trunk_ids_with_offsets_untruncated(
+        &self,
+        text: &str,
+    ) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+        let (mut ids, mut offsets) = self.encode_trunk_ids_raw_with_offsets(text)?;
+        if ids.is_empty() {
+            ids.push(self.trunk_pad_id);
+            offsets.push((0, 0));
+        }
+        Ok((ids, offsets))
+    }
+
+    /// Encode text with the trunk tokenizer without special tokens (`add_special_tokens=False`)
+    /// and WITHOUT truncating to `max_seq`, falling back to `[trunk_pad_id]` when empty.
+    pub fn encode_trunk_ids_untruncated(&self, text: &str) -> Result<Vec<u32>> {
+        Ok(self.encode_trunk_ids_with_offsets_untruncated(text)?.0)
+    }
+
+    /// Encode text with the trunk tokenizer without special tokens (`add_special_tokens=False`),
+    /// truncated to `max_seq`, falling back to `[trunk_pad_id]` when empty.
+    pub fn encode_trunk_ids(&self, text: &str) -> Result<Vec<u32>> {
+        let mut ids = self.encode_trunk_ids_untruncated(text)?;
         if ids.len() > self.config.trunk.max_seq {
             ids.truncate(self.config.trunk.max_seq);
         }
-        if ids.is_empty() {
-            ids.push(self.trunk_pad_id);
-        }
         Ok(ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_gemma4_cfg() -> Gemma4TextConfig {
+        Gemma4TextConfig {
+            vocab_size: 256,
+            hidden_size: 16,
+            num_hidden_layers: 35,
+            num_attention_heads: 4,
+            num_key_value_heads: 1,
+            head_dim: 4,
+            global_head_dim: 8,
+            intermediate_size: 32,
+            hidden_size_per_layer_input: 4,
+            vocab_size_per_layer_input: 256,
+            num_kv_shared_layers: 20,
+            use_double_wide_mlp: true,
+            sliding_window: 16,
+            rms_norm_eps: 1e-6,
+            final_logit_softcapping: Some(30.0),
+            sliding_rope_theta: 10000.0,
+            full_rope_theta: 1000000.0,
+            full_partial_rotary_factor: 0.25,
+            layer_types: (0..35)
+                .map(|i| if (i + 1) % 5 == 0 { "full_attention".to_string() } else { "sliding_attention".to_string() })
+                .collect(),
+            max_seq: 128,
+            bos_token_id: Some(2),
+            prompt_style: Some("base".to_string()),
+            upper_loop: None,
+            vision_config: None,
+            audio_config: None,
+            pad_token_id: 0,
+            boi_token_id: 255_999,
+            image_token_id: 258_880,
+            eoi_token_id: 258_882,
+            boa_token_id: 256_000,
+            audio_token_id: 258_881,
+            eoa_token_id: 258_883,
+        }
+    }
+
+    #[test]
+    fn gemma4_upper_loop_validation_fail_closed() {
+        let mut g4 = sample_gemma4_cfg();
+        g4.upper_loop = Some(Gemma4UpperLoopConfig {
+            start_layer: 15,
+            end_layer: 35,
+            default_passes: 1,
+            max_passes: 4,
+            damping_alpha: 0.25,
+            has_g_res: false,
+        });
+        g4.validate().expect("valid default upper_loop passes");
+
+        // Fail closed if damping_alpha == 0.0 without trained g_res when max_passes > 1
+        g4.upper_loop.as_mut().unwrap().damping_alpha = 0.0;
+        let err = g4.validate().unwrap_err().to_string();
+        assert!(err.contains("upper_loop.g_res"), "unexpected error: {err}");
+
+        // Allowed if g_res exists
+        g4.upper_loop.as_mut().unwrap().has_g_res = true;
+        g4.validate().expect("valid with g_res");
+
+        // Allowed if max_passes == 1 even when damping_alpha == 0.0
+        g4.upper_loop.as_mut().unwrap().has_g_res = false;
+        g4.upper_loop.as_mut().unwrap().max_passes = 1;
+        g4.validate().expect("valid when max_passes=1");
+
+        // Bad layer bounds
+        g4.upper_loop.as_mut().unwrap().end_layer = 36;
+        assert!(g4.validate().is_err());
+
+        // start_layer < first_kv_shared_layer_idx when max_passes > 1 must fail closed
+        g4.upper_loop = Some(Gemma4UpperLoopConfig {
+            start_layer: 14,
+            end_layer: 35,
+            default_passes: 1,
+            max_passes: 2,
+            damping_alpha: 0.25,
+            has_g_res: false,
+        });
+        assert!(g4.validate().is_err());
+    }
+
+    #[test]
+    fn gemma4_backwards_compatible_json_without_multimodal_or_loop() {
+        let json = serde_json::json!({
+            "vocab_size": 256,
+            "hidden_size": 16,
+            "num_hidden_layers": 35,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "head_dim": 4,
+            "global_head_dim": 8,
+            "intermediate_size": 32,
+            "hidden_size_per_layer_input": 4,
+            "vocab_size_per_layer_input": 256,
+            "num_kv_shared_layers": 20,
+            "sliding_window": 16,
+            "layer_types": vec!["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
+                .into_iter().cycle().take(35).collect::<Vec<_>>()
+        });
+        let cfg: Gemma4TextConfig = serde_json::from_value(json).expect("deserializes text-only json");
+        assert!(cfg.upper_loop.is_none());
+        assert!(cfg.vision_config.is_none());
+        assert!(cfg.audio_config.is_none());
+        assert_eq!(cfg.image_token_id, 258_880);
+        assert_eq!(cfg.audio_token_id, 258_881);
+        cfg.validate().unwrap();
     }
 }

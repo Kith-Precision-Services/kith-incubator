@@ -62,6 +62,70 @@ pub const ATTR_GROUPS: [(&str, usize, usize); 5] = [
 ];
 pub const PROFILE_TIE: f64 = 0.10;
 
+/// Structured 5-attribute prompts (`depth[4] | stakes[4] | horizon[3] | domain[7] | bulk[2]`)
+/// matching `ATTR_GROUPS` and `DOMAINS` in exact index order for `choice_lm` route profiling.
+pub const ROUTE_ATTR_PROMPTS: [(&str, &[(&str, &str)]); 5] = [
+    (
+        "What reasoning depth does this task require?",
+        &[
+            ("0", "trivial — simple lookup, one-liner, or straightforward reply"),
+            ("1", "light — brief analysis or small self-contained change"),
+            ("2", "deep — multi-step reasoning, design, or non-trivial code"),
+            ("3", "frontier — hardest research, architecture, or complex debugging"),
+        ],
+    ),
+    (
+        "What are the stakes if this task goes wrong?",
+        &[
+            ("0", "low — casual or easily reversible, minimal impact"),
+            ("1", "moderate — normal day-to-day engineering or writing"),
+            ("2", "high — production, security, financial, or user-facing impact"),
+            ("3", "critical — irreversible, safety-critical, or mission-critical"),
+        ],
+    ),
+    (
+        "What is the time horizon and multi-step scope of this task?",
+        &[
+            ("0", "short — single turn or immediate quick answer"),
+            ("1", "medium — multi-step task within one session"),
+            ("2", "long — extended multi-file, multi-stage, or ongoing project"),
+        ],
+    ),
+    (
+        "Which primary domain best describes this task?",
+        &[
+            ("code", "code — software engineering, coding, debugging, refactoring"),
+            ("math_science", "math_science — mathematics, physics, statistics, scientific proof"),
+            ("systems_infra", "systems_infra — systems, DevOps, Linux, networking, databases, GPU/infra"),
+            ("writing", "writing — prose, documentation, copywriting, editing"),
+            ("review_audit", "review_audit — code review, security audit, verification, QA"),
+            ("research", "research — literature synthesis, investigation, technical research"),
+            ("chat_admin", "chat_admin — general chat, scheduling, admin, light coordination"),
+        ],
+    ),
+    (
+        "Is this a single focused request or high-volume bulk work?",
+        &[
+            ("0", "single — one focused task or item"),
+            ("1", "bulk — high-volume repetitive batch or mass classification"),
+        ],
+    ),
+];
+
+/// Centered linear logit tilt for `score_trim_tilt`: positive tilt shifts mass toward higher rungs,
+/// negative tilt shifts mass toward lower rungs, and `0.0` (or `K < 2`) is an exact no-op.
+pub fn apply_score_trim_tilt(logits: &mut [f64], tilt: f64) {
+    let k = logits.len();
+    if k < 2 || !tilt.is_finite() || tilt == 0.0 {
+        return;
+    }
+    let center = (k as f64 - 1.0) / 2.0;
+    let half_span = center.max(1.0);
+    for (i, z) in logits.iter_mut().enumerate() {
+        *z += tilt * ((i as f64) - center) / half_span;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Compiled regexes (initialized once per process)
 // ---------------------------------------------------------------------------
@@ -1283,16 +1347,8 @@ fn is_known_urgency_ladder(rungs: &[String]) -> bool {
     })
 }
 
-pub fn routes_to_urgency(
-    state: &str,
-    ins: &str,
-    q: &Map<String, Value>,
-    triggers: &TriggerMatcher,
-) -> Result<bool> {
-    let joined = format!("{state} {ins}");
-    if triggers.matches_outage(&joined) {
-        return Ok(false);
-    }
+/// True when the question structurally asks for urgency (independent of `triggers.matches_outage`).
+pub fn is_urgency_question(ins: &str, q: &Map<String, Value>) -> Result<bool> {
     if q.get("path").and_then(|v| v.as_str()) == Some("wordless")
         || q.get("facet").and_then(|v| v.as_str()) == Some("wordless")
     {
@@ -1312,6 +1368,87 @@ pub fn routes_to_urgency(
         _ => unreachable!(),
     };
     Ok(is_known_urgency_ladder(&rungs))
+}
+
+pub fn routes_to_urgency(
+    state: &str,
+    ins: &str,
+    q: &Map<String, Value>,
+    triggers: &TriggerMatcher,
+) -> Result<bool> {
+    let joined = format!("{state} {ins}");
+    if triggers.matches_outage(&joined) {
+        return Ok(false);
+    }
+    is_urgency_question(ins, q)
+}
+
+/// Deterministic urgency logit adjustments over the 5 `URGENCY_DEFAULT` rungs
+/// (`[Whenever, This week, Today, Within the hour, Drop everything]`) driven by
+/// `triggers.json` outage phrases, `journal_rules` lifecycle state, and structured `facts`.
+/// Calm text with no triggers, journal signals, or facts produces `[0.0; 5]` (pure model logits).
+pub fn urgency_substrate_logit_bias(
+    premise: &str,
+    ins: &str,
+    triggers: &TriggerMatcher,
+) -> [f64; 5] {
+    let mut bias = [0.0f64; 5];
+    let joined = format!("{premise} {ins}");
+    let outage_hit = triggers.matches_outage(&joined);
+    let jf = triggers.extract_journal_facts(premise);
+    let pf = parse_facts(premise);
+
+    let add = |dst: &mut [f64; 5], delta: [f64; 5]| {
+        for i in 0..5 {
+            dst[i] += delta[i];
+        }
+    };
+
+    match jf.journal_state {
+        JournalState::Down => {
+            add(&mut bias, [-1.5, -1.0, -0.3, 1.2, 2.5]);
+            if outage_hit {
+                add(&mut bias, [-0.2, -0.2, -0.1, 0.2, 0.5]);
+            }
+        }
+        JournalState::Warn => {
+            add(&mut bias, [-0.5, -0.2, 0.5, 0.6, -0.2]);
+            if outage_hit {
+                add(&mut bias, [-1.0, -0.8, -0.3, 0.9, 2.0]);
+            }
+        }
+        JournalState::Recovered => {
+            // Confirmed recovery calms urgency away from "Drop everything" even if historical fault lines remain.
+            add(&mut bias, [0.3, 0.6, 0.4, -0.5, -1.5]);
+        }
+        JournalState::None => {
+            if outage_hit {
+                add(&mut bias, [-1.5, -1.0, -0.3, 1.2, 2.5]);
+            }
+        }
+    }
+
+    if let Some(dl) = pf.deadline_s {
+        if dl.is_finite() && dl >= 0.0 {
+            if dl <= 3600.0 {
+                add(&mut bias, [-0.8, -0.6, -0.2, 0.9, 1.2]);
+            } else if dl <= 86400.0 {
+                add(&mut bias, [-0.3, -0.1, 0.5, 0.2, 0.0]);
+            }
+        }
+    }
+    if let Some(held) = pf.held_s {
+        if held.is_finite() && held >= 300.0 && pf.announced != Some(true) {
+            add(&mut bias, [-0.6, -0.4, 0.0, 0.7, 1.0]);
+        }
+    }
+    if pf.announced == Some(true) && jf.journal_state != JournalState::Down && !outage_hit {
+        add(&mut bias, [0.4, 0.4, 0.2, -0.4, -0.8]);
+    }
+    if pf.waiting_on.is_some() {
+        add(&mut bias, [-0.3, -0.2, 0.3, 0.4, 0.0]);
+    }
+    bias
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2092,6 +2229,88 @@ pub fn apply_pick_substitutes(
     out[t] += out[best_i];
     out[best_i] = 0.0;
     Ok(out)
+}
+
+/// Preprocessing schema version folded into multimodal prefix and encode cache keys.
+pub const PREPROC_VERSION: &str = "gemma4-mm-v1";
+
+/// Ordered media digest descriptor included in encode/prefix cache keys.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MediaDigestKey {
+    pub modality: String,
+    pub sha256: String,
+    pub preproc_version: String,
+    pub soft_count: usize,
+    pub preproc_params_hash: String,
+}
+
+impl MediaDigestKey {
+    pub fn new(modality: impl Into<String>, sha256: impl Into<String>) -> Self {
+        Self {
+            modality: modality.into(),
+            sha256: sha256.into(),
+            preproc_version: PREPROC_VERSION.to_string(),
+            soft_count: 0,
+            preproc_params_hash: String::new(),
+        }
+    }
+
+    pub fn with_preproc(
+        modality: impl Into<String>,
+        sha256: impl Into<String>,
+        soft_count: usize,
+        preproc_params_hash: impl Into<String>,
+    ) -> Self {
+        Self {
+            modality: modality.into(),
+            sha256: sha256.into(),
+            preproc_version: PREPROC_VERSION.to_string(),
+            soft_count,
+            preproc_params_hash: preproc_params_hash.into(),
+        }
+    }
+}
+
+fn push_len_framed(out: &mut String, label: &str, val: &str) {
+    use std::fmt::Write;
+    let _ = write!(out, "|{label}:{}:{val}", val.len());
+}
+
+/// Build an injection-safe, length-framed cache key covering `loop_passes`, `adapter_revision`,
+/// `kv_profile`, `text`, and ordered `(modality, sha256, preproc_version, soft_count, preproc_params_hash)` tuples.
+pub fn encode_cache_key(
+    loop_passes: usize,
+    adapter_revision: &str,
+    kv_profile: &str,
+    text: &str,
+    media: &[MediaDigestKey],
+) -> String {
+    use std::fmt::Write;
+    let extra: usize = media
+        .iter()
+        .map(|m| {
+            m.modality.len()
+                + m.sha256.len()
+                + m.preproc_version.len()
+                + m.preproc_params_hash.len()
+                + 40
+        })
+        .sum();
+    let mut out = String::with_capacity(64 + adapter_revision.len() + kv_profile.len() + text.len() + extra);
+    let _ = write!(out, "p={loop_passes}");
+    push_len_framed(&mut out, "ar", adapter_revision);
+    push_len_framed(&mut out, "kv", kv_profile);
+    let _ = write!(out, "|mc={}", media.len());
+    for (idx, m) in media.iter().enumerate() {
+        let _ = write!(out, "|m{idx}");
+        push_len_framed(&mut out, "k", &m.modality);
+        push_len_framed(&mut out, "h", &m.sha256);
+        push_len_framed(&mut out, "v", &m.preproc_version);
+        let _ = write!(out, "|sc={}", m.soft_count);
+        push_len_framed(&mut out, "pp", &m.preproc_params_hash);
+    }
+    push_len_framed(&mut out, "t", text);
+    out
 }
 
 #[cfg(test)]

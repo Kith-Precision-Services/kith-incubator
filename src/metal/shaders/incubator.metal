@@ -110,28 +110,40 @@ kernel void matmul_simd_f32(
     simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint k0 = 0; k0 < p.K; k0 += BK) {
-        // 128 threads load 32*32 = 1024 floats (8 floats per thread)
-        for (uint e = tid_in_tg; e < BM * BK; e += 128) {
-            uint r = e / BK;
-            uint k = e % BK;
-            uint gr = row0 + r;
-            uint gk = k0 + k;
-            float v = 0.0f;
-            if (gr < p.M && gk < p.K) {
-                v = p.ta ? A[a_off + gk * p.M + gr] : A[a_off + gr * p.K + gk];
+        // 128 threads load 32*32 = 1024 floats (8 floats per thread) with contiguous global reads
+        if (p.ta) {
+            for (uint e = tid_in_tg; e < BM * BK; e += 128) {
+                uint k = e / BM;
+                uint r = e % BM;
+                uint gr = row0 + r;
+                uint gk = k0 + k;
+                As[r * BK + k] = (gr < p.M && gk < p.K) ? A[a_off + gk * p.M + gr] : 0.0f;
             }
-            As[e] = v;
+        } else {
+            for (uint e = tid_in_tg; e < BM * BK; e += 128) {
+                uint r = e / BK;
+                uint k = e % BK;
+                uint gr = row0 + r;
+                uint gk = k0 + k;
+                As[r * BK + k] = (gr < p.M && gk < p.K) ? A[a_off + gr * p.K + gk] : 0.0f;
+            }
         }
-        for (uint e = tid_in_tg; e < BK * BN; e += 128) {
-            uint k = e / BN;
-            uint c = e % BN;
-            uint gk = k0 + k;
-            uint gc = col0 + c;
-            float v = 0.0f;
-            if (gk < p.K && gc < p.N) {
-                v = p.tb ? B[b_off + gc * p.K + gk] : B[b_off + gk * p.N + gc];
+        if (p.tb) {
+            for (uint e = tid_in_tg; e < BK * BN; e += 128) {
+                uint c = e / BK;
+                uint k = e % BK;
+                uint gk = k0 + k;
+                uint gc = col0 + c;
+                Bs[k * BN + c] = (gk < p.K && gc < p.N) ? B[b_off + gc * p.K + gk] : 0.0f;
             }
-            Bs[e] = v;
+        } else {
+            for (uint e = tid_in_tg; e < BK * BN; e += 128) {
+                uint k = e / BN;
+                uint c = e % BN;
+                uint gk = k0 + k;
+                uint gc = col0 + c;
+                Bs[k * BN + c] = (gk < p.K && gc < p.N) ? B[b_off + gk * p.N + gc] : 0.0f;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -168,6 +180,197 @@ kernel void matmul_simd_f32(
             } else {
                 C[idx] = As[e];
             }
+        }
+    }
+}
+
+// Fast coalesced GEMV for M=1, B=1, ta=0, tb=1: C[n] = sum_k A[k] * B[n * K + k].
+// 4 simdgroups (128 threads) per threadgroup; each simdgroup computes 1 output element with
+// 32-lane contiguous loads across K and hardware simd_sum reduction.
+kernel void matvec_tb_f32(
+    device const float *A [[buffer(0)]],
+    device const float *B [[buffer(1)]],
+    device float *C [[buffer(2)]],
+    constant MmParams &p [[buffer(3)]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint gid [[threadgroup_position_in_grid]]
+) {
+    uint n = gid * 4 + sg_id;
+    if (n >= p.N) return;
+    device const float *brow = B + (ulong)n * (ulong)p.K;
+    float acc = 0.0f;
+    uint k = lane;
+    uint k4_end = (p.K / 128) * 128;
+    for (; k < k4_end; k += 128) {
+        acc += A[k] * brow[k]
+             + A[k + 32] * brow[k + 32]
+             + A[k + 64] * brow[k + 64]
+             + A[k + 96] * brow[k + 96];
+    }
+    for (; k < p.K; k += 32) {
+        acc += A[k] * brow[k];
+    }
+    float sum = simd_sum(acc);
+    if (lane == 0) {
+        if (p.accum) {
+            C[n] += sum;
+        } else {
+            C[n] = sum;
+        }
+    }
+}
+
+// Fallback mixed-precision F32 x F16^T -> F32 matmul for edge shapes (N < 32 or K < 32), B = 1, ta = 0, tb = 1.
+kernel void matmul_f32_f16_tb(
+    device const float *A [[buffer(0)]],
+    device const half *B [[buffer(1)]],
+    device float *C [[buffer(2)]],
+    constant MmParams &p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint row = gid.y;
+    if (row >= p.M || col >= p.N) return;
+    device const float *arow = A + (ulong)row * (ulong)p.K;
+    device const half *brow = B + (ulong)col * (ulong)p.K;
+    float acc = 0.0f;
+    for (uint k = 0; k < p.K; ++k) {
+        acc += arow[k] * float(brow[k]);
+    }
+    ulong idx = (ulong)row * (ulong)p.N + (ulong)col;
+    if (p.accum) {
+        C[idx] += acc;
+    } else {
+        C[idx] = acc;
+    }
+}
+
+// Hardware-accelerated 32x32x32 mixed-precision GEMM (`simdgroup_half8x8` x `simdgroup_half8x8` -> `simdgroup_float8x8`)
+// for F32 activations x F16 weights^T -> F32. Halves weight VRAM & bandwidth, halves threadgroup operand footprint,
+// and unlocks 2x Apple Silicon half-precision MMA throughput while keeping exact F32 accumulation. B = 1, ta = 0, tb = 1.
+kernel void matmul_simd_f32_f16_tb(
+    device const float *A [[buffer(0)]],
+    device const half *B [[buffer(1)]],
+    device float *C [[buffer(2)]],
+    constant MmParams &p [[buffer(3)]],
+    uint tid_in_tg [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 gid [[threadgroup_position_in_grid]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+
+    uint row0 = gid.y * BM;
+    uint col0 = gid.x * BN;
+
+    threadgroup half As[BM * BK];
+    threadgroup half Bs[BK * BN];
+    threadgroup float Cs[BM * BN];
+
+    uint sg_r = (sg_id >> 1) * 16;
+    uint sg_c = (sg_id & 1) * 16;
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        for (uint e = tid_in_tg; e < BM * BK; e += 128) {
+            uint r = e / BK;
+            uint k = e % BK;
+            uint gr = row0 + r;
+            uint gk = k0 + k;
+            As[r * BK + k] = (gr < p.M && gk < p.K) ? half(A[(ulong)gr * (ulong)p.K + (ulong)gk]) : half(0.0h);
+        }
+        for (uint e = tid_in_tg; e < BK * BN; e += 128) {
+            uint c = e / BK;
+            uint k = e % BK;
+            uint gk = k0 + k;
+            uint gc = col0 + c;
+            Bs[k * BN + c] = (gk < p.K && gc < p.N) ? B[(ulong)gc * (ulong)p.K + (ulong)gk] : half(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_half8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, As + (sg_r + 0) * BK + kk, BK);
+            simdgroup_load(a1, As + (sg_r + 8) * BK + kk, BK);
+            simdgroup_load(b0, Bs + kk * BN + (sg_c + 0), BN);
+            simdgroup_load(b1, Bs + kk * BN + (sg_c + 8), BN);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, Cs + (sg_r + 0) * BN + (sg_c + 0), BN);
+    simdgroup_store(acc01, Cs + (sg_r + 0) * BN + (sg_c + 8), BN);
+    simdgroup_store(acc10, Cs + (sg_r + 8) * BN + (sg_c + 0), BN);
+    simdgroup_store(acc11, Cs + (sg_r + 8) * BN + (sg_c + 8), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = tid_in_tg; e < BM * BN; e += 128) {
+        uint r = e / BN;
+        uint c = e % BN;
+        uint gr = row0 + r;
+        uint gc = col0 + c;
+        if (gr < p.M && gc < p.N) {
+            ulong idx = (ulong)gr * (ulong)p.N + (ulong)gc;
+            if (p.accum) {
+                C[idx] += Cs[e];
+            } else {
+                C[idx] = Cs[e];
+            }
+        }
+    }
+}
+
+// Fast coalesced GEMV for M=1, B=1, ta=0, tb=1 with F16 weights: C[n] = sum_k A[k] * float(B[n * K + k]).
+// 4 simdgroups (128 threads) per threadgroup; uses vectorized float4/half4 loads when K % 4 == 0.
+kernel void matvec_f32_f16_tb(
+    device const float *A [[buffer(0)]],
+    device const half *B [[buffer(1)]],
+    device float *C [[buffer(2)]],
+    constant MmParams &p [[buffer(3)]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint gid [[threadgroup_position_in_grid]]
+) {
+    uint n = gid * 4 + sg_id;
+    if (n >= p.N) return;
+    device const half *brow = B + (ulong)n * (ulong)p.K;
+    float acc = 0.0f;
+    if ((p.K & 3u) == 0u) {
+        uint k4_n = p.K >> 2;
+        device const float4 *a4 = (device const float4 *)A;
+        device const half4 *b4 = (device const half4 *)brow;
+        uint k = lane;
+        uint k_unroll = (k4_n / 128u) * 128u;
+        for (; k < k_unroll; k += 128u) {
+            acc += dot(a4[k], float4(b4[k]))
+                 + dot(a4[k + 32u], float4(b4[k + 32u]))
+                 + dot(a4[k + 64u], float4(b4[k + 64u]))
+                 + dot(a4[k + 96u], float4(b4[k + 96u]));
+        }
+        for (; k < k4_n; k += 32u) {
+            acc += dot(a4[k], float4(b4[k]));
+        }
+    } else {
+        for (uint k = lane; k < p.K; k += 32u) {
+            acc += A[k] * float(brow[k]);
+        }
+    }
+    float sum = simd_sum(acc);
+    if (lane == 0) {
+        if (p.accum) {
+            C[n] += sum;
+        } else {
+            C[n] = sum;
         }
     }
 }

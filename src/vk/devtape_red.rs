@@ -143,7 +143,7 @@ fn live_grads(vk: &mut VkDevice, wants: &[&[bool]], only_two: bool, check_counts
             let ry = rel(&vy, &cy);
             let rg: Vec<f64> = vg.iter().zip(&cg).map(|(v, c)| match (v, c) { (Some(v), Some(c)) => rel(v, c), _ => 0.0 }).collect();
             let worst = rg.iter().copied().fold(ry, f64::max);
-            let wanted = init.iter().filter(|w| w.is_some()).count() as u64;
+            let want_flags: Vec<bool> = init.iter().map(Option::is_some).collect();
             lines.push(format!("{label} ({}) want {want:?}: y {ry:e}, grads {rg:?} (bar {b:e}; dispatches fwd {fd} bwd {bd})", op.name()));
             if !(worst <= b) {
                 red.push(format!("{label} ({}) {shapes:?} want {want:?}: y {ry:e}, grads {rg:?} over {b:e}", op.name()));
@@ -171,7 +171,7 @@ fn live_grads(vk: &mut VkDevice, wants: &[&[bool]], only_two: bool, check_counts
                     .count() as u64,
                 _ => 0,
             };
-            let (of, ob) = owed_dispatches(&op, &shapes, wanted);
+            let (of, ob) = owed_dispatches(&op, &shapes, &want_flags);
             // a forward on the thin kernel with its K split owes its slab sum too (devtape::thin_splits); a reshape is a view of
             // its input's buffer (VkDevice::views): nothing dispatched, no buffer made, so no poison fill either
             let (of, fill) = match &op {

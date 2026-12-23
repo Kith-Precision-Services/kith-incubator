@@ -5,7 +5,7 @@
 //! `EncodeCache`, and declarative substrates (`RouteProfile`, `TriggerMatcher`) to serve
 //! `/v1/decide` and `/v1/advise` requests identically across CPU, Apple Metal, and Vulkan.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use anyhow::{bail, Result};
@@ -13,17 +13,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::core::Device;
+use crate::nano::choice_body::{
+    build_lm_choice_prompt_mm, encode_text_with_media_slots, parse_state_media_segments,
+    MediaKind, MediaSlotSpec,
+};
+use crate::nano::gemma4::{decode_media_input, DecodedMedia, MediaEmbedSpan};
+pub use crate::nano::gemma4::MediaInput;
 
 use super::bundle::NanoBundle;
 use super::deberta::DebertaEncoder;
-use super::heads::NanoHeads;
+use super::heads::{ChoiceLmHead, NanoHeads};
 use super::substrates::{
-    apply_pick_substitutes, caller_temp, canonical_entry, competing_log_odds, fact_vec,
-    fold_to_ladder, is_one_row_retrieval, is_retrieval_shape, is_tool_picker, ladder_of,
-    noul_segments, noul_text, ns_route, parse_finite_f64, parse_task_kind, resolve_route_options,
-    retrieval_route_sign, round6, route_profile_model_probs, route_substitutes, routes_to_urgency,
-    softmax_f64, split_score_state, stamp_temp, trim_order, validate_criteria, with_facts,
-    JournalFacts, RouteProfile, TriggerMatcher, ATTR_GROUPS, LEVELS_5, ORGANS, ROUTE_ASK, WT_ASK,
+    apply_pick_substitutes, apply_score_trim_tilt, caller_temp, canonical_entry,
+    competing_log_odds, fact_vec, fold_to_ladder, is_one_row_retrieval, is_retrieval_shape,
+    is_tool_picker, is_urgency_question, ladder_of, noul_segments, noul_text, ns_route,
+    parse_finite_f64, parse_task_kind, resolve_route_options, retrieval_route_sign, round6,
+    route_profile_model_probs, route_substitutes, routes_to_urgency, softmax_f64,
+    split_score_state, stamp_temp, trim_order, urgency_substrate_logit_bias, validate_criteria,
+    with_facts, JournalFacts, MediaDigestKey, RouteProfile, TriggerMatcher, ATTR_GROUPS,
+    LEVELS_5, ORGANS, PREPROC_VERSION, ROUTE_ASK, ROUTE_ATTR_PROMPTS, URGENCY_DEFAULT, WT_ASK,
     WT_KEYS,
 };
 use super::trunk::{AdapterMode, EncodeCache, PooledEncode, TrunkInfer};
@@ -83,6 +91,19 @@ pub struct AdviseRequest {
     pub temps: Option<Map<String, Value>>,
     #[serde(default)]
     pub want_why: Option<bool>,
+    #[serde(default)]
+    pub media: Vec<MediaInput>,
+    #[serde(default, alias = "upper_loop_depth")]
+    pub loop_passes: Option<usize>,
+}
+
+const MEDIA_CACHE_CAP: usize = 64;
+
+#[derive(Default)]
+struct PreparedMediaContext {
+    keys: Vec<MediaDigestKey>,
+    slots: Vec<MediaSlotSpec>,
+    embeds: Vec<Vec<f32>>,
 }
 
 /// Token usage and latency telemetry returned alongside answers.
@@ -124,6 +145,8 @@ pub struct NanoEngine<D: Device> {
     pub choice_pair_enabled: bool,
     pub room_neg_gate: bool,
     pub loop_passes: usize,
+    media_cache: BTreeMap<String, (usize, Vec<f32>)>,
+    media_order: VecDeque<String>,
 }
 
 impl<D: Device> NanoEngine<D> {
@@ -173,9 +196,22 @@ impl<D: Device> NanoEngine<D> {
             },
         };
 
-        let loop_passes = match &bundle.config.loop_cfg {
-            Some(lc) => lc.resolve_passes(opts.loop_passes)?,
-            None => match opts.loop_passes {
+        let loop_passes = match (&bundle.config.loop_cfg, &bundle.config.gemma4) {
+            (Some(lc), _) => lc.resolve_passes(opts.loop_passes)?,
+            (None, Some(g4)) => {
+                if let Some(ref ul) = g4.upper_loop {
+                    ul.resolve_passes(opts.loop_passes)?
+                } else {
+                    match opts.loop_passes {
+                        None | Some(1) => 1,
+                        Some(0) => bail!("--loop-passes must be >= 1"),
+                        Some(p) => bail!(
+                            "--loop-passes {p} requires a bundle with loop or gemma4.upper_loop in config.json"
+                        ),
+                    }
+                }
+            }
+            (None, None) => match opts.loop_passes {
                 None | Some(1) => 1,
                 Some(0) => bail!("--loop-passes must be >= 1"),
                 Some(p) => bail!("--loop-passes {p} requires a bundle with loop weights in config.json"),
@@ -200,7 +236,116 @@ impl<D: Device> NanoEngine<D> {
             choice_pair_enabled: opts.choice_pair_enabled,
             room_neg_gate,
             loop_passes,
+            media_cache: BTreeMap::new(),
+            media_order: VecDeque::new(),
         })
+    }
+
+    fn resolve_request_loop_passes(&self, req_passes: Option<usize>) -> Result<usize> {
+        let candidate = Some(req_passes.unwrap_or(self.loop_passes));
+        if let Some(ref lc) = self.bundle.config.loop_cfg {
+            return lc.resolve_passes(candidate);
+        }
+        if let Some(ref g4) = self.bundle.config.gemma4 {
+            if let Some(ref ul) = g4.upper_loop {
+                return ul.resolve_passes(candidate);
+            }
+        }
+        match candidate {
+            Some(1) => Ok(1),
+            Some(p) => bail!("requested loop_passes={p} outside allowed range 1..=1"),
+            None => Ok(1),
+        }
+    }
+
+    fn prepare_media(&mut self, state: &str, media: &[MediaInput]) -> Result<PreparedMediaContext> {
+        if media.is_empty() {
+            return Ok(PreparedMediaContext::default());
+        }
+        if !self.bundle.config.is_gemma4() {
+            bail!("multimodal media requires a gemma4 bundle");
+        }
+        // 1. Decode all inputs and validate placeholder alignment BEFORE running encoders or caching
+        let mut decoded = Vec::with_capacity(media.len());
+        let mut kinds = Vec::with_capacity(media.len());
+        for m in media {
+            let (dec, sha) = decode_media_input(m)?;
+            let kind = match &dec {
+                DecodedMedia::Image(_) => {
+                    if !self.trunk.has_vision() {
+                        bail!("bundle does not have vision tower weights loaded for image input");
+                    }
+                    MediaKind::Image
+                }
+                DecodedMedia::Audio(_) => {
+                    if !self.trunk.has_audio() {
+                        bail!("bundle does not have audio tower weights loaded for audio input");
+                    }
+                    MediaKind::Audio
+                }
+            };
+            kinds.push(kind);
+            decoded.push((m, dec, sha, kind));
+        }
+        parse_state_media_segments(state, &kinds)?;
+
+        // 2. Encode each item using bounded LRU media cache (only inserting on full success)
+        let mut ctx_out = PreparedMediaContext {
+            keys: Vec::with_capacity(decoded.len()),
+            slots: Vec::with_capacity(decoded.len()),
+            embeds: Vec::with_capacity(decoded.len()),
+        };
+        for (inp, dec, sha, kind) in decoded {
+            let (mod_str, sb) = match kind {
+                MediaKind::Image => ("image", inp.num_soft_tokens.unwrap_or(0)),
+                MediaKind::Audio => ("audio", 0usize),
+            };
+            let params_str = format!(
+                "fmt={};w={};h={};sr={};sb={}",
+                inp.format.as_deref().unwrap_or("").trim().to_ascii_lowercase(),
+                inp.width.unwrap_or(0),
+                inp.height.unwrap_or(0),
+                inp.sample_rate.unwrap_or(0),
+                sb
+            );
+            let params_hash: String = {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(params_str.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            };
+            let mkey = format!("{mod_str}:{sha}:{PREPROC_VERSION}:pp={params_hash}");
+            let (n_soft, embeds) = if let Some(hit) = self.media_cache.get(&mkey).cloned() {
+                hit
+            } else {
+                let encoded = match &dec {
+                    DecodedMedia::Image(img) => {
+                        self.trunk.encode_image_tokens(&mut self.ctx, img, inp.num_soft_tokens)?
+                    }
+                    DecodedMedia::Audio(aud) => self.trunk.encode_audio_tokens(&mut self.ctx, aud)?,
+                };
+                if !self.media_cache.contains_key(&mkey) && self.media_cache.len() >= MEDIA_CACHE_CAP {
+                    while let Some(oldest) = self.media_order.pop_front() {
+                        if self.media_cache.remove(&oldest).is_some() {
+                            break;
+                        }
+                    }
+                }
+                self.media_cache.insert(mkey.clone(), encoded.clone());
+                self.media_order.push_back(mkey);
+                encoded
+            };
+            ctx_out
+                .keys
+                .push(MediaDigestKey::with_preproc(mod_str, sha, n_soft, params_hash));
+            ctx_out.slots.push(MediaSlotSpec {
+                kind,
+                soft_count: n_soft,
+            });
+            ctx_out.embeds.push(embeds);
+        }
+        Ok(ctx_out)
     }
 
     /// Health payload matching `GET /health`.
@@ -220,7 +365,17 @@ impl<D: Device> NanoEngine<D> {
             .loop_cfg
             .as_ref()
             .map(|c| c.max_passes)
+            .or_else(|| {
+                self.bundle
+                    .config
+                    .gemma4
+                    .as_ref()
+                    .and_then(|g| g.upper_loop.as_ref())
+                    .map(|u| u.max_passes)
+            })
             .unwrap_or(1);
+        let has_vis = self.trunk.has_vision();
+        let has_aud = self.trunk.has_audio();
         json!({
             "status": "ok",
             "form": "nano",
@@ -231,6 +386,9 @@ impl<D: Device> NanoEngine<D> {
             "ns_organ": if self.deberta.is_some() { "on" } else { "off" },
             "loop_passes": self.loop_passes,
             "loop_max_passes": loop_max_passes,
+            "vision": has_vis,
+            "audio": has_aud,
+            "multimodal": has_vis || has_aud,
             "max_seq": self.bundle.config.trunk.max_seq,
             "lanes": lanes,
         })
@@ -262,6 +420,8 @@ impl<D: Device> NanoEngine<D> {
     /// (`/v1/decide` contract).
     pub fn decide(&mut self, req: &AdviseRequest) -> Result<AdviseResponse> {
         let t0 = std::time::Instant::now();
+        let eff_passes = self.resolve_request_loop_passes(req.loop_passes)?;
+        let mm = self.prepare_media(&req.state, &req.media)?;
         let temps_ref = req.temps.as_ref();
         // Validate top-level request temps even when req.questions is empty
         if let Some(tm) = temps_ref {
@@ -314,9 +474,9 @@ impl<D: Device> NanoEngine<D> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let rec = match typ {
-                "score" => self.answer_score(&req.state, ins, q, temps_ref)?,
-                "choice" => self.answer_choice(qid, &req.state, ins, q, temps_ref)?,
-                "noul" => self.answer_noul(&req.state, ins, q, temps_ref)?,
+                "score" => self.answer_score(&req.state, ins, q, temps_ref, eff_passes, &mm)?,
+                "choice" => self.answer_choice(qid, &req.state, ins, q, temps_ref, eff_passes, &mm)?,
+                "noul" => self.answer_noul(&req.state, ins, q, temps_ref, eff_passes, &mm)?,
                 other => json!({
                     "type": "unrouted",
                     "confidence": 0.0,
@@ -327,14 +487,25 @@ impl<D: Device> NanoEngine<D> {
             answers.insert(qid.clone(), rec);
         }
 
-        let ntok = self.bundle.encode_trunk_ids(&req.state)?.len();
+        let ntok = if mm.slots.is_empty() {
+            self.bundle.encode_trunk_ids(&req.state)?.len()
+        } else {
+            encode_text_with_media_slots(
+                &self.bundle,
+                &req.state,
+                &mm.slots,
+                self.bundle.config.trunk.max_seq,
+            )?
+            .0
+            .len()
+        };
         let latency_ms = (t0.elapsed().as_secs_f64() * 1e3 * 1000.0).round() / 1000.0;
         Ok(AdviseResponse {
             answers,
             usage: UsageStats {
                 input_tokens: ntok,
                 output_tokens: 0,
-                loop_passes: Some(self.loop_passes),
+                loop_passes: Some(eff_passes),
                 latency_ms: Some(latency_ms),
             },
             journal_facts: None,
@@ -370,20 +541,62 @@ impl<D: Device> NanoEngine<D> {
     // Internal trunk encode helper (normalizes adapter mode when LoRA is off)
     // -----------------------------------------------------------------------
 
-    fn encode_text(&mut self, text: &str, adapter: AdapterMode) -> Result<PooledEncode> {
-        let eff = match adapter {
+    fn resolve_adapter(&self, adapter: AdapterMode) -> AdapterMode {
+        match adapter {
             AdapterMode::None => AdapterMode::None,
             AdapterMode::Well if self.trunk.well_lora_open() => AdapterMode::Well,
             AdapterMode::Route if self.trunk.route_lora_open() => AdapterMode::Route,
+            AdapterMode::Choice if self.trunk.choice_lora_open() => AdapterMode::Choice,
             _ => AdapterMode::None,
-        };
-        self.cache.get_or_encode_with_passes(
+        }
+    }
+
+    fn encode_text_with_passes_and_media(
+        &mut self,
+        text: &str,
+        adapter: AdapterMode,
+        passes: usize,
+        mm: Option<&PreparedMediaContext>,
+    ) -> Result<PooledEncode> {
+        let eff = self.resolve_adapter(adapter);
+        if let Some(m) = mm.filter(|m| !m.slots.is_empty()) {
+            self.cache.get_or_encode_with_media_and_passes(
+                &mut self.ctx,
+                &self.bundle,
+                &self.trunk,
+                text,
+                eff,
+                passes,
+                &m.keys,
+                &m.slots,
+                &m.embeds,
+            )
+        } else {
+            self.cache.get_or_encode_with_passes(
+                &mut self.ctx,
+                &self.bundle,
+                &self.trunk,
+                text,
+                eff,
+                passes,
+            )
+        }
+    }
+
+    fn encode_text_batch_with_passes(
+        &mut self,
+        texts: &[String],
+        adapter: AdapterMode,
+        passes: usize,
+    ) -> Result<Vec<PooledEncode>> {
+        let eff = self.resolve_adapter(adapter);
+        self.cache.get_or_encode_batch_with_passes(
             &mut self.ctx,
             &self.bundle,
             &self.trunk,
-            text,
+            texts,
             eff,
-            self.loop_passes,
+            passes,
         )
     }
 
@@ -393,6 +606,82 @@ impl<D: Device> NanoEngine<D> {
         } else {
             &enc.last
         }
+    }
+
+    fn choice_lm_active(&self) -> bool {
+        self.heads.choice_lm.as_ref().is_some_and(|c| c.active)
+    }
+
+    fn choice_lm_seat_temp(&self, seat_tau: f64, organ: &str) -> f64 {
+        (seat_tau * self.bundle.config.default_temps.choice_lm_scale(organ)).max(1e-3)
+    }
+
+    /// Run a single-pass `choice_lm` letter-logit forward over `options` (`<= 26`) and return
+    /// `(raw_logits, seat_tau)`. Shared across `choice`, `noul`, `score`, `urgency`, and `route_model`.
+    fn choice_lm_raw_logits(
+        &mut self,
+        state: &str,
+        ask: &str,
+        options: &[(String, String)],
+        eff_passes: usize,
+        mm: &PreparedMediaContext,
+    ) -> Result<(Vec<f64>, f64)> {
+        if options.is_empty() {
+            bail!("choice_lm requires at least 1 option");
+        }
+        if options.len() > ChoiceLmHead::MAX_OPTIONS {
+            bail!(
+                "choice criteria count {} exceeds choice_lm limit of {} options",
+                options.len(),
+                ChoiceLmHead::MAX_OPTIONS
+            );
+        }
+        let max_seq = self.bundle.config.trunk.max_seq;
+        let lm_p = build_lm_choice_prompt_mm(
+            &self.bundle,
+            state,
+            ask,
+            options,
+            max_seq,
+            &mm.slots,
+        )?;
+        if lm_p.ids.is_empty() {
+            bail!("choice_lm prompt tokenized to 0 tokens");
+        }
+        if lm_p.ids.len() > max_seq {
+            bail!(
+                "choice criteria exceed trunk max_seq ({} > {max_seq} tokens)",
+                lm_p.ids.len()
+            );
+        }
+        let media_spans: Vec<MediaEmbedSpan> = lm_p
+            .placements
+            .into_iter()
+            .map(|p| MediaEmbedSpan {
+                start_pos: p.soft_start,
+                count: p.soft_count,
+                embeds: mm.embeds[p.slot_idx].clone(),
+            })
+            .collect();
+        let eff = self.resolve_adapter(AdapterMode::Choice);
+        let last_pos = lm_p.ids.len() - 1;
+        let h_last = self.trunk.encode_positions_mm(
+            &mut self.ctx,
+            &self.bundle.model,
+            &lm_p.ids,
+            &[last_pos],
+            eff,
+            eff_passes,
+            &media_spans,
+        )?;
+        let c_lm = self
+            .heads
+            .choice_lm
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("choice_lm head is not loaded in this bundle"))?;
+        let raw = c_lm.raw_logits(&h_last, options.len())?;
+        let seat_tau = c_lm.tau().max(1e-3);
+        Ok((raw, seat_tau))
     }
 
     // -----------------------------------------------------------------------
@@ -405,6 +694,8 @@ impl<D: Device> NanoEngine<D> {
         ins: &str,
         q: &Map<String, Value>,
         temps: Option<&Map<String, Value>>,
+        eff_passes: usize,
+        mm: &PreparedMediaContext,
     ) -> Result<Value> {
         let crit = q.get("criteria");
         validate_criteria(crit)?;
@@ -440,15 +731,105 @@ impl<D: Device> NanoEngine<D> {
             };
             let u_probs = self.urgency_probs(state, q.get("facts"), t_eff)?;
             probs_opt = Some(fold_to_ladder(&u_probs, n_rungs));
+        } else if self.deberta.is_none()
+            && self.heads.score_pairm.is_none()
+            && self.choice_lm_active()
+            && is_urgency_question(ins, q)?
+        {
+            // 1b. Native Nano v3 urgency via `choice_lm` + deterministic `triggers.json` / `journal_rules` / `facts`
+            let premise = with_facts(state, q.get("facts"))?;
+            let ask = if ins.trim().is_empty() {
+                "How urgent is this?"
+            } else {
+                ins
+            };
+            const URGENCY_DESCS: [&str; 5] = [
+                "Whenever — no time pressure, backlog or informational",
+                "This week — routine follow-up within several days",
+                "Today — should be handled today during normal work",
+                "Within the hour — active degradation or near-term deadline",
+                "Drop everything — immediate critical outage or emergency",
+            ];
+            let urg_opts: Vec<(String, String)> = URGENCY_DEFAULT
+                .iter()
+                .zip(URGENCY_DESCS.iter())
+                .map(|(k, d)| ((*k).to_string(), (*d).to_string()))
+                .collect();
+            let (raw, seat_tau) = self.choice_lm_raw_logits(&premise, ask, &urg_opts, eff_passes, mm)?;
+            let t_call = caller_temp(temps, q, "urgency")?;
+            let t_seat = self.choice_lm_seat_temp(seat_tau, "urgency");
+            let t_eff = t_call.unwrap_or(t_seat).max(1e-3);
+            temp_rec = Some((t_eff, if t_call.is_some() { "caller" } else { "seat" }));
+
+            let bias = urgency_substrate_logit_bias(&premise, ins, &self.triggers);
+            let logits: Vec<f64> = raw
+                .iter()
+                .enumerate()
+                .map(|(i, &z)| z / t_eff + bias[i])
+                .collect();
+            let u_probs = softmax_f64(&logits);
+            let crit_non_empty = match crit {
+                Some(Value::Array(a)) => !a.is_empty(),
+                Some(Value::Object(o)) => !o.is_empty(),
+                _ => false,
+            };
+            let n_rungs = if crit_non_empty {
+                ladder_of(q)?.len()
+            } else {
+                5
+            };
+            probs_opt = Some(fold_to_ladder(&u_probs, n_rungs));
         }
 
-        // 2. General ladder-reading score_pairm (+ optional score_trim)
+        // 2. General ladder-reading score_pairm (+ optional score_trim), or Nano v3 `choice_lm` + `score_trim_tilt`
         let probs = match probs_opt {
             Some(p) => p,
+            None if self.heads.score_pairm.is_none() && self.choice_lm_active() => {
+                let pairs: Vec<(String, String)> = match crit {
+                    Some(Value::Object(o)) if !o.is_empty() => o
+                        .iter()
+                        .map(|(k, v)| {
+                            let desc = match v {
+                                Value::String(s) => s.clone(),
+                                Value::Null => k.clone(),
+                                other => other.to_string(),
+                            };
+                            (k.clone(), desc)
+                        })
+                        .collect(),
+                    _ => ladder_of(q)?
+                        .into_iter()
+                        .map(|r| (r.clone(), r))
+                        .collect(),
+                };
+                let ask = if ins.trim().is_empty() {
+                    "Choose the best matching rating."
+                } else {
+                    ins
+                };
+                let (raw, seat_tau) = self.choice_lm_raw_logits(state, ask, &pairs, eff_passes, mm)?;
+                let t_call = caller_temp(temps, q, "score")?;
+                let t_seat = self.choice_lm_seat_temp(seat_tau, "score");
+                let t_eff = t_call.unwrap_or(t_seat).max(1e-3);
+                temp_rec = Some((t_eff, if t_call.is_some() { "caller" } else { "seat" }));
+                let mut logits: Vec<f64> = raw.iter().map(|&z| z / t_eff).collect();
+                if let Some(tilt) = self.bundle.config.score_trim_tilt {
+                    apply_score_trim_tilt(&mut logits, tilt);
+                }
+                softmax_f64(&logits)
+            }
             None => {
+                if !mm.slots.is_empty() {
+                    bail!("multimodal media is not supported with legacy score_pairm organ");
+                }
                 let rungs = ladder_of(q)?;
                 let t_call = caller_temp(temps, q, "score")?;
-                let t_seat = self.heads.score_pairm.temp as f64;
+                let sp_head = self
+                    .heads
+                    .score_pairm
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("score_pairm head is not loaded in this bundle"))?;
+                let t_seat = sp_head.temp as f64;
                 let t_eff = t_call.unwrap_or(t_seat).max(1e-3);
                 temp_rec = Some(match t_call {
                     Some(tc) => (tc, "caller"),
@@ -456,17 +837,17 @@ impl<D: Device> NanoEngine<D> {
                 });
 
                 let (hd_t, tl_t) = split_score_state(state, ins);
-                let hd_enc = self.encode_text(&hd_t, AdapterMode::None)?;
-                let tl_enc = self.encode_text(&tl_t, AdapterMode::None)?;
+                let hd_enc = self.encode_text_with_passes_and_media(&hd_t, AdapterMode::None, eff_passes, Some(mm))?;
+                let tl_enc = self.encode_text_with_passes_and_media(&tl_t, AdapterMode::None, eff_passes, Some(mm))?;
                 let a_text = if ins.is_empty() { "(empty)" } else { ins };
-                let a_enc = self.encode_text(a_text, AdapterMode::None)?;
+                let a_enc = self.encode_text_with_passes_and_media(a_text, AdapterMode::None, eff_passes, None)?;
                 let mt = self
                     .heads
                     .score_pairm_match(&self.bundle.model, &hd_enc.ids, &tl_enc.ids)?;
                 let mut rung_vecs = Vec::with_capacity(rungs.len());
                 for g in &rungs {
                     let gt = if g.is_empty() { "(empty)" } else { g.as_str() };
-                    rung_vecs.push(self.encode_text(gt, AdapterMode::None)?.mean);
+                    rung_vecs.push(self.encode_text_with_passes_and_media(gt, AdapterMode::None, eff_passes, None)?.mean);
                 }
                 let raw = self.heads.score_pairm_raw(
                     &hd_enc.mean,
@@ -606,6 +987,8 @@ impl<D: Device> NanoEngine<D> {
         ins: &str,
         q: &Map<String, Value>,
         temps: Option<&Map<String, Value>>,
+        eff_passes: usize,
+        mm: &PreparedMediaContext,
     ) -> Result<Value> {
         // 1. One-line NS entailment organ
         if self.deberta.is_some() && ns_route(state, ins, Some(q)) {
@@ -631,6 +1014,56 @@ impl<D: Device> NanoEngine<D> {
         }
 
         let t_call = caller_temp(temps, q, "noul")?;
+
+        // 1b. Native Nano v3 binary `noul` via `choice_lm` when legacy `noul_pairm` is not loaded
+        if self.heads.noul_pairm.is_none() && self.choice_lm_active() {
+            validate_criteria(q.get("criteria"))?;
+            let ask = if ins.trim().is_empty() {
+                "(empty)"
+            } else {
+                ins.trim()
+            };
+            let (yes_desc, no_desc) = noul_choice_lm_rubrics(q.get("criteria"));
+            let opts = vec![
+                (
+                    "yes".to_string(),
+                    if yes_desc.is_empty() {
+                        "Yes".to_string()
+                    } else {
+                        format!("Yes — {yes_desc}")
+                    },
+                ),
+                (
+                    "no".to_string(),
+                    if no_desc.is_empty() {
+                        "No".to_string()
+                    } else {
+                        format!("No — {no_desc}")
+                    },
+                ),
+            ];
+            let (raw, seat_tau) = self.choice_lm_raw_logits(state, ask, &opts, eff_passes, mm)?;
+            let t_seat = self.choice_lm_seat_temp(seat_tau, "noul");
+            let t_eff = t_call.unwrap_or(t_seat).max(1e-3);
+            let probs = softmax_f64(&[raw[0] / t_eff, raw[1] / t_eff]);
+            let pyes = probs[0];
+            let p = [probs[1], pyes];
+
+            let mut rec = Map::new();
+            rec.insert("type".into(), Value::String("noul".into()));
+            rec.insert("noul".into(), Value::from(pyes));
+            rec.insert("p".into(), json!([p[0], p[1]]));
+            rec.insert("confidence".into(), Value::from(p[0].max(p[1])));
+            rec.insert("sure".into(), Value::from(competing_log_odds(&p)));
+            rec.insert("shape".into(), Value::String("legacy".into()));
+            stamp_temp(
+                &mut rec,
+                t_call.unwrap_or(t_seat),
+                if t_call.is_some() { "caller" } else { "seat" },
+            );
+            return Ok(Value::Object(rec));
+        }
+
         let v2_on = self.heads.noul_pairm_v2;
         let roomgate = self.heads.noul_pairm_roomgate;
         let retrieval = is_retrieval_shape(state, Some(q));
@@ -639,8 +1072,8 @@ impl<D: Device> NanoEngine<D> {
         let a_text = if ins.is_empty() { "(empty)" } else { ins };
 
         let (z, seat_t): (f32, f64) = if v2_on && roomgate && !retrieval {
-            let s_enc = self.encode_text(s_text, AdapterMode::None)?;
-            let a_enc = self.encode_text(a_text, AdapterMode::None)?;
+            let s_enc = self.encode_text_with_passes_and_media(s_text, AdapterMode::None, eff_passes, Some(mm))?;
+            let a_enc = self.encode_text_with_passes_and_media(a_text, AdapterMode::None, eff_passes, None)?;
             let mut z = self.heads.noul_pairm_score(&s_enc.mean, &a_enc.mean)?;
             if self.room_neg_gate {
                 let n_str = if ins.trim().is_empty() { "(empty)" } else { ins.trim() };
@@ -656,8 +1089,8 @@ impl<D: Device> NanoEngine<D> {
             } else {
                 AdapterMode::None
             };
-            let s_enc = self.encode_text(s_text, adapter)?;
-            let a_enc = self.encode_text(a_text, adapter)?;
+            let s_enc = self.encode_text_with_passes_and_media(s_text, adapter, eff_passes, Some(mm))?;
+            let a_enc = self.encode_text_with_passes_and_media(a_text, adapter, eff_passes, None)?;
             let (hd, tg) = noul_segments(state, ins);
             let q_str = noul_text(ins, q.get("criteria"));
             let n_str = if ins.trim().is_empty() { "(empty)" } else { ins.trim() };
@@ -699,8 +1132,8 @@ impl<D: Device> NanoEngine<D> {
             }
             (z, self.heads.noul_pairm_temp as f64)
         } else {
-            let s_enc = self.encode_text(s_text, AdapterMode::None)?;
-            let a_enc = self.encode_text(a_text, AdapterMode::None)?;
+            let s_enc = self.encode_text_with_passes_and_media(s_text, AdapterMode::None, eff_passes, Some(mm))?;
+            let a_enc = self.encode_text_with_passes_and_media(a_text, AdapterMode::None, eff_passes, None)?;
             let z = self.heads.noul_pairm_score(&s_enc.mean, &a_enc.mean)?;
             (z, self.heads.noul_pairm_temp as f64)
         };
@@ -736,6 +1169,8 @@ impl<D: Device> NanoEngine<D> {
         ins: &str,
         q: &Map<String, Value>,
         temps: Option<&Map<String, Value>>,
+        eff_passes: usize,
+        mm: &PreparedMediaContext,
     ) -> Result<Value> {
         let crit = q.get("criteria");
         validate_criteria(crit)?;
@@ -783,7 +1218,9 @@ impl<D: Device> NanoEngine<D> {
         let mut logits: Vec<f64> = Vec::with_capacity(keys.len());
         let mut profile_route = false;
         let mut profile_attr = false;
+        let mut lm_route_profile = false;
         let mut lin_t: Option<f64> = None;
+        let mut choice_v2_t: Option<f64> = None;
 
         let gloss_for = |k: &String| -> String {
             if let Some(m) = crit_map {
@@ -799,7 +1236,7 @@ impl<D: Device> NanoEngine<D> {
 
         if wt_on {
             let prompt = format!("{state}\n{ins}");
-            let enc = self.encode_text(&prompt, AdapterMode::None)?;
+            let enc = self.encode_text_with_passes_and_media(&prompt, AdapterMode::None, eff_passes, Some(mm))?;
             let zw = self
                 .heads
                 .which_tool_logit(&enc.mean, t_call.is_none())? as f64;
@@ -808,7 +1245,7 @@ impl<D: Device> NanoEngine<D> {
             }
         } else if route {
             let req_text = format!("{state}\n{ins}");
-            let req_enc = self.encode_text(&req_text, AdapterMode::Route)?;
+            let req_enc = self.encode_text_with_passes_and_media(&req_text, AdapterMode::Route, eff_passes, Some(mm))?;
             let h_req = self.choice_pair_feat(&req_enc).to_vec();
             let task_kind = parse_task_kind(state);
             let mapped = self
@@ -864,7 +1301,12 @@ impl<D: Device> NanoEngine<D> {
                                     cg.to_string()
                                 };
                                 let opt_text = format!("OPTION {ck}: {gloss}");
-                                let opt_enc = self.encode_text(&opt_text, AdapterMode::Route)?;
+                                let opt_enc = self.encode_text_with_passes_and_media(
+                                    &opt_text,
+                                    AdapterMode::Route,
+                                    eff_passes,
+                                    None,
+                                )?;
                                 let h_opt = self.choice_pair_feat(&opt_enc);
                                 self.heads
                                     .route_pair_score(&h_req, h_opt, t_call.is_none())? as f64
@@ -895,7 +1337,12 @@ impl<D: Device> NanoEngine<D> {
             } else {
                 for k in &keys {
                     let opt_text = format!("OPTION {k}: {}", gloss_for(k));
-                    let opt_enc = self.encode_text(&opt_text, AdapterMode::Route)?;
+                    let opt_enc = self.encode_text_with_passes_and_media(
+                        &opt_text,
+                        AdapterMode::Route,
+                        eff_passes,
+                        None,
+                    )?;
                     let h_opt = self.choice_pair_feat(&opt_enc);
                     let z = self
                         .heads
@@ -908,11 +1355,11 @@ impl<D: Device> NanoEngine<D> {
             }
         } else if pair {
             let req_text = format!("{state}\n{ins}");
-            let req_enc = self.encode_text(&req_text, AdapterMode::None)?;
+            let req_enc = self.encode_text_with_passes_and_media(&req_text, AdapterMode::None, eff_passes, Some(mm))?;
             let h_req = self.choice_pair_feat(&req_enc).to_vec();
             for k in &keys {
                 let opt_text = format!("OPTION {k}: {}", gloss_for(k));
-                let opt_enc = self.encode_text(&opt_text, AdapterMode::None)?;
+                let opt_enc = self.encode_text_with_passes_and_media(&opt_text, AdapterMode::None, eff_passes, None)?;
                 let h_opt = self.choice_pair_feat(&opt_enc);
                 let z = self
                     .heads
@@ -923,20 +1370,208 @@ impl<D: Device> NanoEngine<D> {
                 });
             }
         } else {
-            // Linear choice head (uses LAST token pooled representation, matching the Python reference)
-            for k in &keys {
-                let opt = format!("{state}\n{ins}\nOPTION {k}: {}", gloss_for(k));
-                let enc = self.encode_text(&opt, AdapterMode::None)?;
-                let z = self.heads.choice_linear_score(&enc.last)? as f64;
-                logits.push(z);
-            }
-            if t_call.is_none() && self.bundle.config.default_temps.choice_temp_linear {
-                lin_t = Some(self.bundle.config.default_temps.choice);
+            // General choice priority:
+            //   1. Pretrained tied-`lm_head` letter-logit organ (`choice_lm`, Nano v3)
+            //   2. Set-centered calibrated `choice_v2` (+ task-scoped `lora_choice`, Nano v2.1–v2.3)
+            //   3. Legacy linear `choice_head` (100% v2.0 backwards-compatible)
+            let c_lm_active = self.heads.choice_lm.as_ref().is_some_and(|c| c.active);
+            let c2_active = self.heads.choice_v2.as_ref().is_some_and(|c| c.active);
+            let c2_span = self.heads.choice_v2.as_ref().is_some_and(|c| c.active && c.span);
+            let c2_joint = self.heads.choice_v2.as_ref().is_some_and(|c| c.active && c.joint);
+            if c_lm_active {
+                // Native Nano v3 `route_model`: score the 5 structured attributes via `choice_lm`
+                // (+ optional `route_attr.3.bias`) and marginalize exactly over `route_profile.json`
+                // + conditional `substitutes` when `>= 2` unique entries map cleanly.
+                let want_lm_route = self.heads.route_pair.is_none()
+                    && self.route_path != "direct"
+                    && (qid == "route_model" || ins.trim() == ROUTE_ASK);
+                if want_lm_route {
+                    let task_kind = parse_task_kind(state);
+                    let mapped = self
+                        .route_profile
+                        .as_ref()
+                        .map(|p| resolve_route_options(&keys, p, task_kind.as_deref()))
+                        .unwrap_or_default();
+                    let uniq_eids: BTreeSet<String> = mapped.values().cloned().collect();
+                    if let Some(prof) = self.route_profile.clone().filter(|_| {
+                        !mapped.is_empty() && uniq_eids.len() >= 2 && uniq_eids.len() == mapped.len()
+                    }) {
+                        let subs = route_substitutes(
+                            &prof,
+                            self.route_substitutes.as_deref(),
+                            self.route_profile_variant.as_deref(),
+                        );
+                        let mut gp: [Vec<f64>; 5] = Default::default();
+                        for gi in 0..5 {
+                            let (_, lo, hi) = ATTR_GROUPS[gi];
+                            let (attr_ask, attr_opts_raw) = ROUTE_ATTR_PROMPTS[gi];
+                            let attr_opts: Vec<(String, String)> = attr_opts_raw
+                                .iter()
+                                .map(|(k, d)| ((*k).to_string(), (*d).to_string()))
+                                .collect();
+                            let (raw_g, seat_tau) =
+                                self.choice_lm_raw_logits(state, attr_ask, &attr_opts, eff_passes, mm)?;
+                            let scaled_g: Vec<f64> = raw_g
+                                .iter()
+                                .enumerate()
+                                .map(|(j, &z)| {
+                                    let bias = self
+                                        .heads
+                                        .route_attr_bias
+                                        .as_ref()
+                                        .map_or(0.0, |b| b[lo + j] as f64);
+                                    z / seat_tau + bias
+                                })
+                                .collect();
+                            debug_assert_eq!(scaled_g.len(), hi - lo);
+                            gp[gi] = softmax_f64(&scaled_g);
+                        }
+                        let pm = route_profile_model_probs(
+                            &gp,
+                            &prof,
+                            Some(&uniq_eids),
+                            task_kind.as_deref(),
+                            Some(&subs),
+                        );
+                        for k in &keys {
+                            let z = match mapped.get(k) {
+                                None => -30.0,
+                                Some(eid) => pm.get(eid).copied().unwrap_or(0.0).max(1e-9).ln(),
+                            };
+                            logits.push(match t_call {
+                                Some(tc) => z / tc,
+                                None => z,
+                            });
+                        }
+                        if !subs.is_empty() {
+                            let pr = softmax_f64(&logits);
+                            let np = apply_pick_substitutes(
+                                &pr,
+                                &keys,
+                                &mapped,
+                                &prof,
+                                &subs,
+                                task_kind.as_deref(),
+                            )?;
+                            if np != pr {
+                                logits = np.iter().map(|&x| x.max(1e-9).ln()).collect();
+                            }
+                        }
+                        profile_route = true;
+                        profile_attr = true;
+                        lm_route_profile = true;
+                    }
+                }
+                if !lm_route_profile {
+                    let pairs: Vec<(String, String)> = keys
+                        .iter()
+                        .map(|k| (k.clone(), gloss_for(k)))
+                        .collect();
+                    let (raw, seat_tau) = self.choice_lm_raw_logits(state, ins, &pairs, eff_passes, mm)?;
+                    let t_seat = self.choice_lm_seat_temp(seat_tau, "choice");
+                    choice_v2_t = Some(t_seat);
+                    for z in raw {
+                        logits.push(match t_call {
+                            Some(tc) => z / tc,
+                            None => z / t_seat,
+                        });
+                    }
+                }
+            } else if c2_span {
+                let pairs: Vec<(String, String)> = keys
+                    .iter()
+                    .map(|k| (k.clone(), gloss_for(k)))
+                    .collect();
+                let max_seq = self.bundle.config.trunk.max_seq;
+                let sp = crate::nano::choice_body::build_span_choice_prompt(
+                    &self.bundle,
+                    state,
+                    ins,
+                    &pairs,
+                    max_seq,
+                )?;
+                if sp.ids.len() > max_seq {
+                    bail!(
+                        "choice criteria exceed trunk max_seq ({} > {max_seq} tokens)",
+                        sp.ids.len()
+                    );
+                }
+                let mut positions = Vec::with_capacity(sp.opt_positions.len() + 1);
+                positions.extend_from_slice(&sp.opt_positions);
+                positions.push(sp.dec_pos);
+                let eff = self.resolve_adapter(AdapterMode::Choice);
+                let gathered = self.trunk.encode_positions(
+                    &mut self.ctx,
+                    &self.bundle.model,
+                    &sp.ids,
+                    &positions,
+                    eff,
+                    eff_passes,
+                )?;
+                let h = self.bundle.config.trunk.hidden_size;
+                let k = sp.opt_positions.len();
+                let h_opt_refs: Vec<&[f32]> = (0..k).map(|i| &gathered[i * h..(i + 1) * h]).collect();
+                let h_dec = &gathered[k * h..(k + 1) * h];
+                let c2 = self.heads.choice_v2.as_ref().expect("checked above");
+                let raw = c2.raw_logits_span(&h_opt_refs, h_dec)?;
+                let seat_tau = c2.tau().max(1e-3);
+                choice_v2_t = Some(seat_tau);
+                for z in raw {
+                    logits.push(match t_call {
+                        Some(tc) => z / tc,
+                        None => z / seat_tau,
+                    });
+                }
+            } else {
+                let adapter = if c2_active {
+                    AdapterMode::Choice
+                } else {
+                    AdapterMode::None
+                };
+                let opts: Vec<String> = if c2_joint {
+                    let pairs: Vec<(String, String)> = keys
+                        .iter()
+                        .map(|k| (k.clone(), gloss_for(k)))
+                        .collect();
+                    crate::nano::choice_body::build_joint_choice_prompts(
+                        &self.bundle,
+                        state,
+                        ins,
+                        &pairs,
+                        self.bundle.config.trunk.max_seq,
+                    )?
+                } else {
+                    keys.iter()
+                        .map(|k| format!("{state}\n{ins}\nOPTION {k}: {}", gloss_for(k)))
+                        .collect()
+                };
+                let encs = self.encode_text_batch_with_passes(&opts, adapter, eff_passes)?;
+                if c2_active {
+                    let c2 = self.heads.choice_v2.as_ref().expect("checked above");
+                    let h_refs: Vec<&[f32]> = encs.iter().map(|e| e.last.as_slice()).collect();
+                    let raw = c2.raw_logits(&h_refs)?;
+                    let seat_tau = c2.tau().max(1e-3);
+                    choice_v2_t = Some(seat_tau);
+                    for z in raw {
+                        logits.push(match t_call {
+                            Some(tc) => z / tc,
+                            None => z / seat_tau,
+                        });
+                    }
+                } else {
+                    for enc in &encs {
+                        let z = self.heads.choice_linear_score(&enc.last)? as f64;
+                        logits.push(z);
+                    }
+                    if t_call.is_none() && self.bundle.config.default_temps.choice_temp_linear {
+                        lin_t = Some(self.bundle.config.default_temps.choice);
+                    }
+                }
             }
         }
 
         if let Some(tc) = t_call {
-            if !pair && !route {
+            if !pair && !route && !lm_route_profile && choice_v2_t.is_none() {
                 for z in &mut logits {
                     *z /= tc;
                 }
@@ -960,9 +1595,11 @@ impl<D: Device> NanoEngine<D> {
                     .unwrap_or(1.0),
                 "seat",
             )
+        } else if let Some(c2t) = choice_v2_t {
+            (c2t, "seat")
         } else if let Some(lt) = lin_t {
             (lt, "seat")
-        } else if route && profile_route {
+        } else if (route || lm_route_profile) && profile_route {
             if profile_attr {
                 (1.0, "seat")
             } else {
@@ -997,8 +1634,42 @@ impl<D: Device> NanoEngine<D> {
         rec.insert("probabilities".into(), Value::Object(dist));
         rec.insert("confidence".into(), Value::from(best_p.max(0.0)));
         rec.insert("sure".into(), Value::from(competing_log_odds(&p)));
+        if lm_route_profile {
+            rec.insert("profile_route".into(), Value::Bool(profile_route));
+            rec.insert("profile_attr".into(), Value::Bool(profile_attr));
+        }
         stamp_temp(&mut rec, temp_rec.0, temp_rec.1);
         Ok(Value::Object(rec))
+    }
+}
+
+/// Extract optional `(yes_desc, no_desc)` rubric strings for Nano v3 `choice_lm` `noul`
+/// supporting both `{"yes": ..., "no": ...}` and `{"true": ..., "false": ...}` (case-insensitive)
+/// as well as 2-element arrays `[yes_desc, no_desc]`.
+fn noul_choice_lm_rubrics(criteria: Option<&Value>) -> (String, String) {
+    let val_str = |v: &Value| -> String {
+        match v {
+            Value::Null => String::new(),
+            Value::String(s) => s.trim().to_string(),
+            other => other.to_string().trim().to_string(),
+        }
+    };
+    match criteria {
+        Some(Value::Object(obj)) => {
+            let mut yes_desc = String::new();
+            let mut no_desc = String::new();
+            for (k, v) in obj {
+                let kl = k.trim().to_ascii_lowercase();
+                if yes_desc.is_empty() && (kl == "yes" || kl == "true") {
+                    yes_desc = val_str(v);
+                } else if no_desc.is_empty() && (kl == "no" || kl == "false") {
+                    no_desc = val_str(v);
+                }
+            }
+            (yes_desc, no_desc)
+        }
+        Some(Value::Array(arr)) if arr.len() >= 2 => (val_str(&arr[0]), val_str(&arr[1])),
+        _ => (String::new(), String::new()),
     }
 }
 

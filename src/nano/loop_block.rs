@@ -709,10 +709,12 @@ mod tests {
             hidden: 16,
             layers: 4,
             heads: 2,
+            kv_heads: 2,
             head_dim: 8,
             ffn: 32,
             eps: 1e-5,
             theta: 10000.0,
+            qk_norm: false,
         }
     }
 

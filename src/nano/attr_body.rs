@@ -366,7 +366,7 @@ mod tests {
     use crate::cpu::CpuDevice;
 
     fn tiny_cfg() -> Cfg {
-        Cfg { vocab: 40, hidden: 16, layers: 4, heads: 2, head_dim: 8, ffn: 24, eps: 1e-5, theta: 10000.0 }
+        Cfg { vocab: 40, hidden: 16, layers: 4, heads: 2, kv_heads: 2, head_dim: 8, ffn: 24, eps: 1e-5, theta: 10000.0, qk_norm: false }
     }
 
     fn tiny_body(cfg: &Cfg) -> BTreeMap<String, tensors::T64> {

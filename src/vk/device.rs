@@ -97,7 +97,8 @@ impl Instance {
     }
 
     /// The device Incubator works on: explicit index if given, else INCUBATOR_VK_DEVICE (an index) if named,
-    /// else the first integrated or discrete GPU, else the first device listed.
+    /// else the discrete GPU with largest `DEVICE_LOCAL` heap, else the integrated GPU with largest
+    /// `DEVICE_LOCAL` heap, else the first device listed.
     pub fn pick(&self) -> VkRes<(usize, vk::PhysicalDevice)> {
         self.pick_index(None)
     }
@@ -115,13 +116,44 @@ impl Instance {
             let i: usize = i.parse().map_err(|_| format!("INCUBATOR_VK_DEVICE={i} is not an index"))?;
             return pds.get(i).map(|p| (i, *p)).ok_or(format!("INCUBATOR_VK_DEVICE={i}: only {} devices", pds.len()));
         }
-        let gpu = pds.iter().position(|p| {
-            let t = unsafe { self.instance.get_physical_device_properties(*p) }.device_type;
-            t == vk::PhysicalDeviceType::INTEGRATED_GPU || t == vk::PhysicalDeviceType::DISCRETE_GPU
-        });
-        let i = gpu.unwrap_or(0);
+        let candidates: Vec<(vk::PhysicalDeviceType, u64)> = pds
+            .iter()
+            .map(|p| {
+                let props = unsafe { self.instance.get_physical_device_properties(*p) };
+                let mem = unsafe { self.instance.get_physical_device_memory_properties(*p) };
+                let vram_bytes: u64 = mem.memory_heaps[..mem.memory_heap_count as usize]
+                    .iter()
+                    .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .fold(0u64, |acc, h| acc.saturating_add(h.size));
+                (props.device_type, vram_bytes)
+            })
+            .collect();
+        let i = select_preferred_gpu_index(&candidates).unwrap_or(0);
         Ok((i, pds[i]))
     }
+}
+
+/// Pure device selector: prefer `DISCRETE_GPU` (largest `DEVICE_LOCAL` heap, tie-breaking by lowest
+/// index) over `INTEGRATED_GPU` (largest `DEVICE_LOCAL` heap), falling back to index `0`.
+pub fn select_preferred_gpu_index(candidates: &[(vk::PhysicalDeviceType, u64)]) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let best_of = |want: vk::PhysicalDeviceType| -> Option<usize> {
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, &(dt, vram)) in candidates.iter().enumerate() {
+            if dt != want {
+                continue;
+            }
+            if best.is_none_or(|(_, bv)| vram > bv) {
+                best = Some((idx, vram));
+            }
+        }
+        best.map(|(idx, _)| idx)
+    };
+    best_of(vk::PhysicalDeviceType::DISCRETE_GPU)
+        .or_else(|| best_of(vk::PhysicalDeviceType::INTEGRATED_GPU))
+        .or(Some(0))
 }
 
 impl Drop for Instance {
@@ -530,6 +562,49 @@ mod tests {
         assert!(radv_refusal("MOLTENVK", "radv").is_some());
         assert!(radv_refusal("MESA_RADV", "MoltenVK").is_some());
         assert!(radv_refusal("", "").is_some());
+    }
+
+    #[test]
+    fn select_preferred_gpu_prefers_discrete_largest_vram_over_igpu() {
+        let gib = 1u64 << 30;
+        // Empty list -> None
+        assert_eq!(select_preferred_gpu_index(&[]), None);
+        // iGPU at index 0 + 32 GiB discrete GPU at index 1 -> picks discrete index 1!
+        assert_eq!(
+            select_preferred_gpu_index(&[
+                (vk::PhysicalDeviceType::INTEGRATED_GPU, 2 * gib),
+                (vk::PhysicalDeviceType::DISCRETE_GPU, 32 * gib),
+            ]),
+            Some(1)
+        );
+        // Two discrete GPUs (16 GiB at 0, 32 GiB at 2) + iGPU at 1 -> picks largest discrete (2)
+        assert_eq!(
+            select_preferred_gpu_index(&[
+                (vk::PhysicalDeviceType::DISCRETE_GPU, 16 * gib),
+                (vk::PhysicalDeviceType::INTEGRATED_GPU, 64 * gib),
+                (vk::PhysicalDeviceType::DISCRETE_GPU, 32 * gib),
+            ]),
+            Some(2)
+        );
+        // Tie among discrete GPUs -> lowest index wins
+        assert_eq!(
+            select_preferred_gpu_index(&[
+                (vk::PhysicalDeviceType::CPU, 0),
+                (vk::PhysicalDeviceType::DISCRETE_GPU, 32 * gib),
+                (vk::PhysicalDeviceType::DISCRETE_GPU, 32 * gib),
+            ]),
+            Some(1)
+        );
+        // Integrated-only (e.g. UMA APU) -> picks largest integrated GPU
+        assert_eq!(
+            select_preferred_gpu_index(&[
+                (vk::PhysicalDeviceType::CPU, 0),
+                (vk::PhysicalDeviceType::INTEGRATED_GPU, 96 * gib),
+            ]),
+            Some(1)
+        );
+        // Software-only fallback -> index 0
+        assert_eq!(select_preferred_gpu_index(&[(vk::PhysicalDeviceType::CPU, 0)]), Some(0));
     }
 
     #[test]

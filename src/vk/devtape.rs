@@ -38,6 +38,8 @@ pub enum Shader {
     Mm,
     /// mm.comp at another tile: TM x TN outputs a lane (spec constants; Mm is 4 x 4)
     MmTile(u8, u8),
+    /// Mixed-precision F32 x F16^T -> F32 inference GEMV/GEMM (`mm_f16.comp`, core GLSL `unpackHalf2x16`)
+    MmF16,
     Elt,
     Rows,
     NanoOps,
@@ -71,6 +73,7 @@ impl Shader {
         use super::spv;
         match self {
             Shader::Mm | Shader::MmTile(..) => ("mm", if dp { spv::MM_DP } else { spv::MM }, 3, 28),
+            Shader::MmF16 => ("mm_f16", if dp { spv::MM_F16_DP } else { spv::MM_F16 }, 3, 16),
             Shader::Elt => ("elt", if dp { spv::ELT_DP } else { spv::ELT }, 4, 40),
             Shader::Rows => ("rows", if dp { spv::ROWS_DP } else { spv::ROWS }, 4, 40),
             Shader::NanoOps => ("nano_ops", if dp { spv::NANO_OPS_DP } else { spv::NANO_OPS }, 4, 24),
@@ -213,6 +216,26 @@ fn grouped_words(ids: &[u32], e: usize) -> Result<(Vec<u32>, usize)> {
 
 /// grouped_mm.comp's tile height: up to 64 rows of one expert a workgroup (its 64 x 64 C tile)
 const GROUPED_MM_TR: usize = 64;
+
+/// Maximum experts per `grouped_dw.comp` Vulkan dispatch: keeps each submission well below amdgpu's
+/// 10s ring timeout even on full-F32 MoE backward (`E=48, N=K=2304`) sharing a GPU with live inference.
+const GROUPED_DW_EXPERT_CHUNK: usize = 4;
+
+/// Maximum in-flight `grouped_dw.comp` chunk submissions before draining so the GPU ring yields smoothly.
+const GROUPED_DW_MAX_INFLIGHT: usize = 2;
+
+/// Partition `0..e` experts into contiguous `(e_off, e_cnt)` slabs of at most `chunk` experts.
+pub(crate) fn grouped_dw_expert_chunks(e: usize, chunk: usize) -> Vec<(usize, usize)> {
+    let step = chunk.max(1);
+    let mut out = Vec::with_capacity(e.div_ceil(step));
+    let mut off = 0usize;
+    while off < e {
+        let cnt = (e - off).min(step);
+        out.push((off, cnt));
+        off += cnt;
+    }
+    out
+}
 
 /// `grouped_words` with tiles of up to `tr` rows of one expert
 fn grouped_words_tiled(ids: &[u32], e: usize, tr: usize) -> Result<(Vec<u32>, usize)> {
@@ -393,9 +416,20 @@ fn attn_grid(h: usize, t: usize) -> [u32; 3] {
     [t.div_ceil(64) as u32, h as u32, 1]
 }
 
-/// The 32-bit words a tensor's device buffer holds (U8 packs four to a word), at least one: what its zero covers.
+/// Guard for `VkDevice::download`: refuses non-`F32` tensors so `F16`/`U8` buffers never over-read.
+pub(crate) fn check_vk_download_dtype(t: &Tensor) -> Result<()> {
+    if t.dtype != DType::F32 {
+        return Err(err(format!(
+            "download: the device tape downloads F32 only; buffer {} is {:?}",
+            t.id, t.dtype
+        )));
+    }
+    Ok(())
+}
+
+/// The 32-bit words a tensor's device buffer holds (`U8` packs 4/word, `F16`/`BF16` packs 2/word), at least one.
 fn words_n(n: usize, dtype: DType) -> usize {
-    if dtype == DType::U8 { n.div_ceil(4).max(1) } else { n.max(1) }
+    (n.saturating_mul(dtype.size())).div_ceil(4).max(1)
 }
 
 fn tensor_words(t: &Tensor) -> usize {
@@ -420,6 +454,7 @@ pub fn label(s: Shader, push: &[u8], g: [u32; 3]) -> String {
             if w(6) > 0 { format!(" ks{}", w(6)) } else { String::new() },
             g[0] * g[1] * g[2]
         ),
+        Shader::MmF16 => format!("mm_f16 {}x{}x{} m{} grid {}", w(0), w(1), w(2), w(3), g[0] * g[1] * g[2]),
         Shader::Skinny => format!("skinny {}x{}x{} tb{}", w(0), w(1), w(2), w(3)),
         Shader::Thin => format!("thin {}x{}x{} tb{}{}", w(0), w(1), w(2), w(3), if w(4) > 1 { format!(" ks{}", w(4)) } else { String::new() }),
         Shader::Elt => format!("elt {}", ELT.get(w(0) as usize).copied().unwrap_or("?")),
@@ -601,6 +636,35 @@ struct Pending {
     bufs: Vec<(vk::Buffer, u64, u64)>,
     push: Vec<u8>,
     g: [u32; 3],
+}
+
+/// Fail closed before `settle()` destroys deferred `vk::Buffer` handles if any queued or in-flight
+/// work remains unsubmitted/unwaited.
+fn ensure_settled_empty(pending_len: usize, inflight_len: usize) -> Result<()> {
+    if pending_len > 0 || inflight_len > 0 {
+        return Err(err(format!(
+            "settle invariant violated: pending={pending_len} inflight={inflight_len} still non-empty before freeing deferred buffers"
+        )));
+    }
+    Ok(())
+}
+
+/// Fail closed before `vkUpdateDescriptorSets` if any queued `vk::Buffer` handle is null or no
+/// longer owned as a live allocation, naming the exact dispatch, shader, binding, and handle.
+fn validate_pending_buffers(list: &[Pending], is_live: impl Fn(vk::Buffer) -> bool) -> Result<()> {
+    for (di, p) in list.iter().enumerate() {
+        for (bi, &(b, _, _)) in p.bufs.iter().enumerate() {
+            if b == vk::Buffer::null() || !is_live(b) {
+                return Err(err(format!(
+                    "recorder submit refused stale/unknown vk::Buffer {b:?} at dispatch {di}/{} ({:?}) binding {bi}/{}",
+                    list.len(),
+                    p.s,
+                    p.bufs.len(),
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The least read worth a copy through staging (a submit costs ~50 us; a small read of mapped VRAM costs less).
@@ -1049,6 +1113,14 @@ impl VkDevice {
         if list.is_empty() {
             return if wait { self.drain() } else { Ok(()) };
         }
+        if let Err(e) = validate_pending_buffers(&list, |b| {
+            self.persist.contains_vk_buffer(b)
+                || self.step.contains_vk_buffer(b)
+                || self.stage.borrow().as_ref().is_some_and(|a| a.contains_vk_buffer(b))
+        }) {
+            let _ = self.drain();
+            return Err(e);
+        }
         let t_prep = std::time::Instant::now();
         let d = &self.gpu.device;
         let n: u32 = list.iter().map(|x| x.bufs.len() as u32).sum();
@@ -1154,7 +1226,8 @@ impl VkDevice {
     /// settles at the end of each row and step (its step buffers all freed there), so the step block resets as it did before
     /// the recorder: a buffer allocated before the settle would keep it from emptying.
     pub fn settle(&mut self) -> Result<()> {
-        self.flush()?;
+        self.submit(true)?;
+        ensure_settled_empty(self.pending.borrow().len(), self.inflight.borrow().len())?;
         self.deferred_bytes = 0;
         for (b, life) in std::mem::take(&mut self.deferred) {
             match life {
@@ -2025,11 +2098,12 @@ impl Device for VkDevice {
     }
 
     fn upload_bytes(&mut self, t: &Tensor, data: &[u8]) -> Result<()> {
-        if t.dtype != DType::U8 {
-            return Err(err(format!("upload_bytes requires U8 buffer, got {:?}", t.dtype)));
+        if !matches!(t.dtype, DType::U8 | DType::F16) {
+            return Err(err(format!("upload_bytes requires U8 or F16 buffer, got {:?}", t.dtype)));
         }
-        if data.len() != t.numel() {
-            return Err(err(format!("upload_bytes of {} bytes into {}", data.len(), t.numel())));
+        let want_bytes = t.numel().saturating_mul(t.dtype.size());
+        if data.len() != want_bytes {
+            return Err(err(format!("upload_bytes of {} bytes into {}", data.len(), want_bytes)));
         }
         let words = data.len().div_ceil(4).max(1);
         let mut padded = vec![0u8; words * 4];
@@ -2043,10 +2117,11 @@ impl Device for VkDevice {
             Life::Step => self.step.write_bytes(&b, &padded),
             Life::Persistent => self.land_persistent(&t.id.to_string(), &b, &padded, words)?,
         }
-        self.reshadow(t)
+        Ok(())
     }
 
     fn download(&self, t: &Tensor) -> Result<Vec<f64>> {
+        check_vk_download_dtype(t)?;
         if self.owed.contains(&t.id) {
             return Ok(vec![0.0; t.numel()]);
         }
@@ -2063,6 +2138,10 @@ impl Device for VkDevice {
         Ok(v.into_iter().map(|x| x as f64).collect())
     }
 
+    fn flush(&mut self) -> Result<()> {
+        self.submit(true)
+    }
+
     fn forward(&mut self, op: &Op, ins: &[&Tensor], out: &Tensor) -> Result<()> {
         let _map = InMap::enter(&self.touches);
         if matches!(op, Op::GroupedMatmulMxfp4 { .. }) {
@@ -2070,6 +2149,8 @@ impl Device for VkDevice {
             if ins[1].dtype != DType::U8 {
                 return Err(err(format!("{}: blocks buffer {} must be U8, got {:?}", op.name(), ins[1].id, ins[1].dtype)));
             }
+        } else if matches!(op, Op::Matmul { ta: false, tb: true }) && ins[1].dtype == DType::F16 {
+            Self::f32_only(op, &[ins[0], out])?;
         } else {
             let mut all: Vec<&Tensor> = ins.to_vec();
             all.push(out);
@@ -2086,6 +2167,27 @@ impl Device for VkDevice {
         // every forward kernel writes its whole output (INCUBATOR_VK_POISON=1 proves it in the op slate)
         let bo = self.buf_whole(out)?;
         match op {
+            Op::Matmul { ta: false, tb: true } if ins[1].dtype == DType::F16 => {
+                let bs = ins[1].shape.as_slice();
+                let (m, k, _, nn) = mm_dims(xs, false, bs, true);
+                if k % 2 != 0 {
+                    return Err(err(format!("mm_f16 requires even K, got {k}")));
+                }
+                if m == 0 || nn == 0 || k == 0 {
+                    return Ok(());
+                }
+                let mode: u32 = if m == 1 { 0 } else { 1 };
+                let grid = if mode == 0 {
+                    [nn.div_ceil(8) as u32, 1, 1]
+                } else {
+                    [nn.div_ceil(64) as u32, m.div_ceil(64) as u32, 1]
+                };
+                let push: Vec<u8> = [m as u32, nn as u32, k as u32, mode]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+                self.dispatch(Shader::MmF16, &[&bx, b1.as_ref().unwrap(), &bo], &push, grid)
+            }
             Op::Matmul { ta: false, tb: true } if xs[0] > 8 && self.shadows.contains_key(&ins[1].id) => {
                 let (w16, _, n, k) = self.shadows[&ins[1].id].clone();
                 self.mm_bf16(&bx, &w16, &bo, xs[0], n, k)
@@ -2365,9 +2467,45 @@ impl Device for VkDevice {
                         let p = P { n: r as u32, a: nn as u32, b: k as u32, c: (!*tw) as u32, d: nt as u32, e: e as u32, ..P::default() };
                         if nt == 0 { Ok(()) } else { self.run4(Shader::GroupedMm, Some(&bg), Some(&w), b1.as_ref(), &tmp, p, [k.div_ceil(64) as u32, nt as u32, 1]) }
                     } else {
-                        // dW per expert as a tiled GEMM (grouped_dw.comp): g_e^T . x_e over the expert's rows in perm's order
-                        let p = P { n: r as u32, a: k as u32, b: nn as u32, c: *tw as u32, e: e as u32, ..P::default() };
-                        self.run4(Shader::GroupedDw, Some(&bx), Some(&w), Some(&bg), &tmp, p, [k.div_ceil(64) as u32, nn.div_ceil(64) as u32, e as u32])
+                        // dW per expert as a tiled GEMM (grouped_dw.comp): g_e^T . x_e over the expert's rows in perm's order.
+                        // Chunk across experts (`p.f = e_off`) and submit each chunk separately so a large full-F32 MoE dW
+                        // (`E=48, N=K=2304`) stays well below amdgpu's 10s ring timeout even when sharing a GPU.
+                        let chunks = grouped_dw_expert_chunks(e, GROUPED_DW_EXPERT_CHUNK);
+                        let multi = chunks.len() > 1;
+                        let mut r_dw: Result<()> = Ok(());
+                        if multi && self.record && self.profiler.borrow().is_none() && !self.pending.borrow().is_empty() {
+                            r_dw = self.submit(false);
+                        }
+                        for (e_off, e_cnt) in chunks {
+                            if r_dw.is_err() {
+                                break;
+                            }
+                            let p = P {
+                                n: r as u32,
+                                a: k as u32,
+                                b: nn as u32,
+                                c: *tw as u32,
+                                e: e as u32,
+                                f: e_off as u32,
+                                ..P::default()
+                            };
+                            r_dw = self.run4(
+                                Shader::GroupedDw,
+                                Some(&bx),
+                                Some(&w),
+                                Some(&bg),
+                                &tmp,
+                                p,
+                                [k.div_ceil(64) as u32, nn.div_ceil(64) as u32, e_cnt as u32],
+                            );
+                            if r_dw.is_ok() && multi && self.record && self.profiler.borrow().is_none() {
+                                r_dw = self.submit(false);
+                                if r_dw.is_ok() && self.inflight.borrow().len() >= GROUPED_DW_MAX_INFLIGHT {
+                                    r_dw = self.drain();
+                                }
+                            }
+                        }
+                        r_dw
                     };
                     self.drop_temp(w)?;
                     res

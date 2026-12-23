@@ -531,6 +531,8 @@ pub struct LoopDanceInput {
     /// Relative hidden-state contraction `||h_k - h_{k-1}|| / ||h_k||` after each pass (pass 2, pass 3, ...).
     pub pass_deltas: Vec<f64>,
     pub eps_halt: f64,
+    /// Optional fixed loop pass count pinned by the mounted generative model (e.g. `K = 3`).
+    pub fixed_loop_passes: Option<usize>,
 }
 
 impl Default for LoopDanceInput {
@@ -548,6 +550,7 @@ impl Default for LoopDanceInput {
             critic_tree_failed: false,
             pass_deltas: Vec::new(),
             eps_halt: 0.02,
+            fixed_loop_passes: None,
         }
     }
 }
@@ -936,6 +939,9 @@ impl ChartPack {
                 }
             }
         };
+        if let Some(k) = input.fixed_loop_passes {
+            loop_budget = k.max(1);
+        }
 
         if input.has_tool_context {
             trace.push("tool_guard");
@@ -1039,9 +1045,9 @@ impl ChartPack {
                 escalations += 1;
                 attempt += 1;
                 trace.push("escalate_to_reasoning");
-                // forceReasoningAndFullLoop: switch to Final 1 (reasoning) and raise loop_budget -> 3
+                // forceReasoningAndFullLoop: switch to Final 1 (reasoning) and raise loop_budget -> 3 (or pinned K)
                 branch = FinalBranch::Reasoning;
-                loop_budget = 3;
+                loop_budget = input.fixed_loop_passes.unwrap_or(3).max(1);
                 continue;
             }
 

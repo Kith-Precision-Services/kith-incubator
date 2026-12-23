@@ -166,6 +166,13 @@ pub trait SmallBackend: Send + Sync + 'static {
         true
     }
 
+    /// Optional fixed loop pass count required by the mounted generative architecture (e.g. `Some(3)`
+    /// for fixed-K looped bodies). When `Some(k)` and `chord.mode_router.fixed_loop_passes` is `None`,
+    /// `serve-small` pins routing and `loop_dance` telemetry to `k` automatically.
+    fn fixed_loop_passes(&self) -> Option<usize> {
+        None
+    }
+
     fn eval_decide(&self, req: &SmallDecideRequest, pack: &ChartPack) -> Result<SmallDecideEval>;
 
     fn probe_mode(&self, req: &SmallChatRequest, pack: &ChartPack) -> Result<SmallModeProbe>;
@@ -1064,10 +1071,14 @@ fn execute_chat(
         );
     }
 
-    let decision = match chord.mode_router.route(
+    let effective_fixed_k = backend
+        .fixed_loop_passes()
+        .or(chord.mode_router.fixed_loop_passes);
+    let decision = match chord.mode_router.route_with_fixed_loop_passes(
         req.explicit_mode,
         req.reasoning_effort.as_deref(),
         &probe.signals,
+        effective_fixed_k,
     ) {
         Ok(d) => d,
         Err(e) => {
@@ -1130,7 +1141,7 @@ fn execute_chat(
     if needs_escalation {
         let plan2 = ChatTurnPlan {
             branch: FinalBranch::Reasoning,
-            loop_budget: 3,
+            loop_budget: effective_fixed_k.unwrap_or(3).max(1),
             attempt: 1,
             auto_routed: decision.auto_routed,
             tool_required: req.tool_required,
@@ -1162,6 +1173,7 @@ fn execute_chat(
         critic_tree_failed: critic_failed,
         pass_deltas: combined_pass_deltas,
         eps_halt: 0.02,
+        fixed_loop_passes: effective_fixed_k,
     });
 
     if dance.status != WakeStatus::Answered {

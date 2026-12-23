@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+#include "denorm.glsl"
+// Mixed-precision F32 x F16^T -> F32 matrix multiply and GEMV for inference weights.
+//   C[M, N] = A[M, K] * f16(B[N, K])^T
+// B is stored row-major [N, K] packed as IEEE binary16 pairs in 32-bit uint words (K must be even).
+// Uses core GLSL 4.50 unpackHalf2x16 (no extensions required).
+//   mode == 0: coalesced GEMV for M == 1 (8 output rows x 32 lanes per workgroup, grid = [ceil(N/8), 1, 1])
+//   mode == 1: 64x64 tiled GEMM for M >= 1 (16x16 threads, 4x4 outputs/thread, grid = [ceil(N/64), ceil(M/64), 1])
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform P { uint M; uint N; uint K; uint mode; } p;
+
+layout(binding = 0) readonly buffer A { float a[]; };
+layout(binding = 1) readonly buffer B { uint b[]; };
+layout(binding = 2) writeonly buffer C { float c[]; };
+
+const uint TM = 4u;
+const uint TN = 4u;
+const uint BM = 16u * TM;
+const uint BN = 16u * TN;
+
+shared float As[16][BM + 1u];
+shared float Bs[16][BN + 1u];
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;
+    const uint ty = gl_LocalInvocationID.y;
+    const uint lid = ty * 16u + tx;
+    const uint K2 = p.K >> 1u;
+
+    if (p.mode == 0u) {
+        const uint row_in_wg = lid >> 5u;
+        const uint lane = lid & 31u;
+        const uint n = gl_WorkGroupID.x * 8u + row_in_wg;
+        float acc = 0.0;
+        if (n < p.N) {
+            const uint brow = n * K2;
+            uint k2 = lane;
+            for (; k2 + 96u < K2; k2 += 128u) {
+                vec2 w0 = unpackHalf2x16(b[brow + k2]);
+                vec2 w1 = unpackHalf2x16(b[brow + k2 + 32u]);
+                vec2 w2 = unpackHalf2x16(b[brow + k2 + 64u]);
+                vec2 w3 = unpackHalf2x16(b[brow + k2 + 96u]);
+                uint a0 = k2 << 1u;
+                uint a1 = (k2 + 32u) << 1u;
+                uint a2 = (k2 + 64u) << 1u;
+                uint a3 = (k2 + 96u) << 1u;
+                acc += a[a0] * w0.x + a[a0 + 1u] * w0.y;
+                acc += a[a1] * w1.x + a[a1 + 1u] * w1.y;
+                acc += a[a2] * w2.x + a[a2 + 1u] * w2.y;
+                acc += a[a3] * w3.x + a[a3 + 1u] * w3.y;
+            }
+            for (; k2 < K2; k2 += 32u) {
+                vec2 w = unpackHalf2x16(b[brow + k2]);
+                uint ai = k2 << 1u;
+                acc += a[ai] * w.x + a[ai + 1u] * w.y;
+            }
+        }
+        As[row_in_wg][lane] = acc;
+        barrier();
+        for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) {
+                As[row_in_wg][lane] += As[row_in_wg][lane + stride];
+            }
+            barrier();
+        }
+        if (lane == 0u && n < p.N) {
+            c[n] = As[row_in_wg][0];
+        }
+        return;
+    }
+
+    const uint m0 = gl_WorkGroupID.y * BM;
+    const uint n0 = gl_WorkGroupID.x * BN;
+    float acc[TM][TN];
+    for (uint i = 0u; i < TM; ++i) {
+        for (uint j = 0u; j < TN; ++j) {
+            acc[i][j] = 0.0;
+        }
+    }
+    for (uint k0 = 0u; k0 < p.K; k0 += 16u) {
+        for (uint r = 0u; r < TM; ++r) {
+            const uint e = lid + 256u * r;
+            const uint mm = e >> 4u;
+            const uint kk = e & 15u;
+            const uint gm = m0 + mm;
+            const uint gk = k0 + kk;
+            As[kk][mm] = (gm < p.M && gk < p.K) ? a[gm * p.K + gk] : 0.0;
+        }
+        const uint k02 = k0 >> 1u;
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint e = lid + 256u * r;
+            const uint nn = e >> 3u;
+            const uint kk2 = e & 7u;
+            const uint gn = n0 + nn;
+            const uint gk2 = k02 + kk2;
+            vec2 w = vec2(0.0);
+            if (gn < p.N && gk2 < K2) {
+                w = unpackHalf2x16(b[gn * K2 + gk2]);
+            }
+            Bs[kk2 << 1u][nn] = w.x;
+            Bs[(kk2 << 1u) + 1u][nn] = w.y;
+        }
+        barrier();
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            float av[TM];
+            float bv[TN];
+            for (uint i = 0u; i < TM; ++i) av[i] = As[kk][ty + 16u * i];
+            for (uint j = 0u; j < TN; ++j) bv[j] = Bs[kk][tx + 16u * j];
+            for (uint i = 0u; i < TM; ++i) {
+                for (uint j = 0u; j < TN; ++j) {
+                    acc[i][j] += av[i] * bv[j];
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < TM; ++i) {
+        const uint gm = m0 + ty + 16u * i;
+        if (gm >= p.M) continue;
+        for (uint j = 0u; j < TN; ++j) {
+            const uint gn = n0 + tx + 16u * j;
+            if (gn < p.N) {
+                c[gm * p.N + gn] = acc[i][j];
+            }
+        }
+    }
+}

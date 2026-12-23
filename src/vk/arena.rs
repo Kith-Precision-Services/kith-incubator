@@ -172,8 +172,52 @@ pub struct DeviceArena<'g> {
     pub plan: BumpPlan,
     /// The accounting of record: every buffer's name, bytes and life.
     pub accounts: Arena,
-    handles: std::collections::BTreeMap<BufId, (vk::Buffer, usize, u64, u64)>,
+    handles: LiveHandleIndex,
     id: u64,
+}
+
+/// Live Vulkan buffer handles owned by one `DeviceArena`, keeping an O(1) `vk::Buffer` membership
+/// index strictly synchronized with `BufId -> (vk::Buffer, slab, offset, req_size)`.
+#[derive(Default)]
+struct LiveHandleIndex {
+    by_id: std::collections::BTreeMap<BufId, (vk::Buffer, usize, u64, u64)>,
+    live_vk: std::collections::HashSet<vk::Buffer>,
+}
+
+impl LiveHandleIndex {
+    fn insert(&mut self, id: BufId, buffer: vk::Buffer, slab: usize, offset: u64, req_size: u64) {
+        if let Some((prev, _, _, _)) = self.by_id.insert(id, (buffer, slab, offset, req_size)) {
+            self.live_vk.remove(&prev);
+        }
+        self.live_vk.insert(buffer);
+    }
+
+    fn remove(&mut self, id: &BufId) -> Option<(vk::Buffer, usize, u64, u64)> {
+        let entry = self.by_id.remove(id)?;
+        self.live_vk.remove(&entry.0);
+        Some(entry)
+    }
+
+    fn contains_id(&self, id: &BufId) -> bool {
+        self.by_id.contains_key(id)
+    }
+
+    fn contains_vk(&self, buf: vk::Buffer) -> bool {
+        buf != vk::Buffer::null() && self.live_vk.contains(&buf)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    fn drain_all(&mut self) -> std::collections::BTreeMap<BufId, (vk::Buffer, usize, u64, u64)> {
+        self.live_vk.clear();
+        std::mem::take(&mut self.by_id)
+    }
 }
 
 static ARENA_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -273,7 +317,7 @@ impl<'g> DeviceArena<'g> {
             residency,
             plan: BumpPlan::new(capacity),
             accounts: Arena::new(),
-            handles: std::collections::BTreeMap::new(),
+            handles: LiveHandleIndex::default(),
             id: ARENA_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
@@ -450,13 +494,18 @@ impl<'g> DeviceArena<'g> {
         };
         self.plan.top = self.slabs.iter().map(|s| s.plan.top).sum();
         self.plan.high_water = self.plan.high_water.max(self.plan.top);
-        self.handles.insert(id, (buffer, slab_idx, offset, req.size));
+        self.handles.insert(id, buffer, slab_idx, offset, req.size);
         Ok(DeviceBuffer { id, buffer, slab: slab_idx, offset, size, arena: self.id })
+    }
+
+    /// Return `true` iff `buf` is a live `vk::Buffer` currently owned by this arena.
+    pub fn contains_vk_buffer(&self, buf: vk::Buffer) -> bool {
+        self.handles.contains_vk(buf)
     }
 
     fn check(&self, b: &DeviceBuffer) {
         assert_eq!(b.arena, self.id, "buffer from another arena");
-        assert!(self.handles.contains_key(&b.id), "buffer used after free");
+        assert!(self.handles.contains_id(&b.id), "buffer used after free");
     }
 
     pub fn write_bytes(&mut self, b: &DeviceBuffer, data: &[u8]) {
@@ -523,7 +572,7 @@ impl Drop for DeviceArena<'_> {
         }
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
-            for (_, (b, _, _, _)) in std::mem::take(&mut self.handles) {
+            for (_, (b, _, _, _)) in self.handles.drain_all() {
                 self.gpu.device.destroy_buffer(b, None);
             }
             for s in std::mem::take(&mut self.slabs) {
@@ -599,19 +648,53 @@ mod tests {
     }
 
     #[test]
+    fn live_handle_index_tracks_live_and_freed_vk_buffers() {
+        use ash::vk::Handle;
+        let mut idx = LiveHandleIndex::default();
+        let b1 = vk::Buffer::from_raw(0x1000);
+        let b2 = vk::Buffer::from_raw(0x2000);
+        assert!(!idx.contains_vk(vk::Buffer::null()));
+        assert!(!idx.contains_vk(b1));
+
+        idx.insert(1, b1, 0, 0, 256);
+        idx.insert(2, b2, 0, 256, 512);
+        assert!(idx.contains_vk(b1));
+        assert!(idx.contains_vk(b2));
+        assert!(!idx.contains_vk(vk::Buffer::null()));
+        assert_eq!(idx.len(), 2);
+
+        let removed = idx.remove(&1).unwrap();
+        assert_eq!(removed.0, b1);
+        assert!(!idx.contains_vk(b1), "freed buffer must no longer report live");
+        assert!(idx.contains_vk(b2), "remaining live buffer must stay live");
+
+        let drained = idx.drain_all();
+        assert_eq!(drained.len(), 1);
+        assert!(idx.is_empty());
+        assert!(!idx.contains_vk(b2));
+    }
+
+    #[test]
     #[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
     fn arena_accounts_every_buffer_by_name() {
         let gpu = Gpu::open().expect("asked to run, but the device did not open");
         let mut a = DeviceArena::new(&gpu, "accounts", 1 << 20).unwrap();
         let x = a.upload("x", &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         let w = a.alloc("w", 4096, Life::Persistent).unwrap();
+        let (x_vk, w_vk) = (x.buffer, w.buffer);
+        assert!(a.contains_vk_buffer(x_vk));
+        assert!(a.contains_vk_buffer(w_vk));
+        assert!(!a.contains_vk_buffer(vk::Buffer::null()));
         assert!(a.alloc("x", 4, Life::Step).is_err(), "a live name is refused");
         assert_eq!(a.accounts.live_count(), 2);
         assert!(a.accounts.step_live_bytes() >= 8);
         assert_eq!(a.read_bytes(&x, 8), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         assert!(a.reset().is_err(), "reset refused while live");
         a.free(x).unwrap();
+        assert!(!a.contains_vk_buffer(x_vk));
+        assert!(a.contains_vk_buffer(w_vk));
         a.free(w).unwrap();
+        assert!(!a.contains_vk_buffer(w_vk));
         assert_eq!((a.accounts.live_bytes(), a.accounts.step_live_bytes()), (0, 0));
         a.reset().unwrap();
         assert!(a.alloc("huge", 1 << 21, Life::Step).is_err(), "past the block is refused at the plan");

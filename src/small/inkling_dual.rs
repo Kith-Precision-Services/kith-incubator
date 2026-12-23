@@ -18,10 +18,10 @@
 //!   escalating via `partner_critic` reuses the shared prefix with ZERO re-prefill.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -996,7 +996,7 @@ fn tape_rms<D: Device + 'static>(
 
 fn tape_zeros<D: Device + 'static>(tape: &mut Tape<D>, shape: &[usize]) -> Result<Tensor> {
     let n: usize = shape.iter().product();
-    tape.input(&uniq_name("z"), shape, DType::F32, &vec![0.0; n])
+    tape.leaf_f32(&uniq_name("z"), shape, &vec![0.0f32; n], Life::Step, false)
         .map_err(|e| anyhow!("{e}"))
 }
 
@@ -1210,17 +1210,8 @@ fn forward_tail_layer_tape<D: Device + 'static>(
 
     let relh = tape_heads(tape, &rel, t, nh, d_rel, 1)?;
     let relh = tape.op(Op::Reshape { shape: shape_rc(&[nh * t, d_rel]) }, &[&relh]).map_err(|e| anyhow!("{e}"))?;
-    let table = tape.op(Op::Matmul { ta: false, tb: false }, &[&relh, &l.rel_proj]).map_err(|e| anyhow!("{e}"))?;
-    let n_tab = nh * t * ext;
-    let table = tape.op(Op::Reshape { shape: shape_rc(&[n_tab, 1]) }, &[&table]).map_err(|e| anyhow!("{e}"))?;
-    let pad = tape_zeros(tape, &[n_tab + 1, 1])?;
-    let table = tape.op(Op::ScatterAdd { ids: ids_rc(0..n_tab) }, &[&pad, &table]).map_err(|e| anyhow!("{e}"))?;
-    let at: Vec<usize> = (0..nh)
-        .flat_map(|hh| (0..t).flat_map(move |i| (0..t).map(move |j| (hh, i, j))))
-        .map(|(hh, i, j)| if j <= i && i - j < ext { (hh * t + i) * ext + (i - j) } else { n_tab })
-        .collect();
-    let bias = tape.op(Op::GetRows { ids: ids_rc(at) }, &[&table]).map_err(|e| anyhow!("{e}"))?;
-    let bias = tape.op(Op::Reshape { shape: shape_rc(&[nh, t, t]) }, &[&bias]).map_err(|e| anyhow!("{e}"))?;
+    let bias = crate::inkling2::recut::causal_rel_bias_on_tape(tape, &relh, &l.rel_proj, nh, t, ext, false)
+        .map_err(|e| anyhow!("{e}"))?;
     let s = tape.op(Op::Add, &[&s, &bias]).map_err(|e| anyhow!("{e}"))?;
     let kind = if l.sliding {
         MaskKind::Sliding { window: cfg.sliding_window_size, offset: 0 }
@@ -1610,6 +1601,18 @@ impl Default for InklingDualSitConfig {
 }
 
 impl InklingDualSitConfig {
+    /// Returns `true` when Final 1 (`Reasoning`) is frozen (`lr_reasoning == 0.0`), skipping
+    /// Track-R loading, Phase-1 prefix precompute, and Phase-2 Reasoning optimizer work while
+    /// keeping Final 1 weights bit-identical to the base checkpoint.
+    pub fn reasoning_frozen(&self) -> bool {
+        self.lr_reasoning == 0.0
+    }
+
+    /// Returns `true` when Final 2 (`Deterministic`) is frozen (`lr_deterministic == 0.0`).
+    pub fn deterministic_frozen(&self) -> bool {
+        self.lr_deterministic == 0.0
+    }
+
     pub fn validate(&self, cfg: &InklingConfig) -> Result<()> {
         if !(1..=2).contains(&self.k_layers) || self.k_layers >= cfg.num_hidden_layers {
             bail!(
@@ -1628,11 +1631,17 @@ impl InklingDualSitConfig {
         if self.loop_passes == 0 {
             bail!("inkling_dual_sit.loop_passes must be >= 1");
         }
-        if !self.lr_reasoning.is_finite() || self.lr_reasoning <= 0.0 {
-            bail!("inkling_dual_sit.lr_reasoning must be finite > 0, got {}", self.lr_reasoning);
+        if !self.lr_reasoning.is_finite() || self.lr_reasoning < 0.0 {
+            bail!("inkling_dual_sit.lr_reasoning must be finite >= 0, got {}", self.lr_reasoning);
         }
-        if !self.lr_deterministic.is_finite() || self.lr_deterministic <= 0.0 {
-            bail!("inkling_dual_sit.lr_deterministic must be finite > 0, got {}", self.lr_deterministic);
+        if !self.lr_deterministic.is_finite() || self.lr_deterministic < 0.0 {
+            bail!(
+                "inkling_dual_sit.lr_deterministic must be finite >= 0, got {}",
+                self.lr_deterministic
+            );
+        }
+        if self.lr_reasoning == 0.0 && self.lr_deterministic == 0.0 {
+            bail!("inkling_dual_sit: at least one of lr_reasoning or lr_deterministic must be > 0");
         }
         if !self.wd.is_finite() || self.wd < 0.0 {
             bail!("inkling_dual_sit.wd must be finite >= 0, got {}", self.wd);
@@ -1652,6 +1661,8 @@ pub struct InklingDualSitSummary {
     pub k_layers: usize,
     pub start_layer: usize,
     pub loop_passes: usize,
+    #[serde(default)]
+    pub reasoning_frozen: bool,
     pub reasoning_steps: u64,
     pub deterministic_steps: u64,
     pub reasoning_rows: usize,
@@ -1780,12 +1791,337 @@ pub struct PrecomputedPrefix {
     pub blocks: Vec<Vec<f32>>,
 }
 
+const PREFIX_SPILL_MAGIC: [u8; 8] = *b"INKPFX01";
+const PREFIX_SPILL_VERSION: u32 = 1;
+const PREFIX_SPILL_HEADER_BYTES: u64 = 24;
+/// Minimum free disk headroom reserved above spilled prefix bytes (GiB).
+pub const PREFLIGHT_SPILL_DISK_MARGIN_GIB: f64 = 2.0;
+
+/// Either an in-RAM shared `PrecomputedPrefix` or a bit-exact NVMe-spilled binary file.
+#[derive(Clone, Debug)]
+pub enum PrefixEntry {
+    Ram(Arc<PrecomputedPrefix>),
+    Spilled(PathBuf),
+}
+
+enum ResolvedPrefix<'a> {
+    Borrowed(&'a PrecomputedPrefix),
+    Owned(PrecomputedPrefix),
+}
+
+impl<'a> ResolvedPrefix<'a> {
+    fn as_ref(&self) -> &PrecomputedPrefix {
+        match self {
+            ResolvedPrefix::Borrowed(p) => p,
+            ResolvedPrefix::Owned(p) => p,
+        }
+    }
+}
+
+impl PrefixEntry {
+    fn resolve(&self) -> Result<ResolvedPrefix<'_>> {
+        match self {
+            PrefixEntry::Ram(p) => Ok(ResolvedPrefix::Borrowed(p.as_ref())),
+            PrefixEntry::Spilled(path) => Ok(ResolvedPrefix::Owned(read_prefix_spill_file(path)?)),
+        }
+    }
+}
+
+/// Atomically write a `PrecomputedPrefix` to `path` as bit-exact little-endian `f32` (`0o600` on Unix).
+pub fn write_prefix_spill_file(path: &Path, pref: &PrecomputedPrefix) -> Result<()> {
+    let h_len = pref.h.len();
+    if pref.h.iter().any(|v| !v.is_finite()) {
+        bail!("write_prefix_spill_file: non-finite value in h");
+    }
+    for (bi, b) in pref.blocks.iter().enumerate() {
+        if b.len() != h_len {
+            bail!(
+                "write_prefix_spill_file: block[{bi}] len ({}) != h len ({h_len})",
+                b.len()
+            );
+        }
+        if b.iter().any(|v| !v.is_finite()) {
+            bail!("write_prefix_spill_file: non-finite value in block[{bi}]");
+        }
+    }
+    let n_blocks = u32::try_from(pref.blocks.len())
+        .map_err(|_| anyhow!("write_prefix_spill_file: too many blocks ({})", pref.blocks.len()))?;
+    let h_len_u64 = h_len as u64;
+    let seq = INKLING_DUAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("pfx.tmp.{}.{seq}", std::process::id()));
+    let write_res: Result<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut w = BufWriter::with_capacity(256 * 1024, f);
+        w.write_all(&PREFIX_SPILL_MAGIC)?;
+        w.write_all(&PREFIX_SPILL_VERSION.to_le_bytes())?;
+        w.write_all(&n_blocks.to_le_bytes())?;
+        w.write_all(&h_len_u64.to_le_bytes())?;
+        for &v in &pref.h {
+            w.write_all(&v.to_le_bytes())?;
+        }
+        for b in &pref.blocks {
+            for &v in b {
+                w.write_all(&v.to_le_bytes())?;
+            }
+        }
+        w.flush()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
+/// Read and strictly validate a bit-exact `PrecomputedPrefix` spill file (fail-closed on truncation,
+/// trailing bytes, bad magic/version, or length overflow).
+pub fn read_prefix_spill_file(path: &Path) -> Result<PrecomputedPrefix> {
+    let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file_len = f.metadata().with_context(|| format!("stat {}", path.display()))?.len();
+    if file_len < PREFIX_SPILL_HEADER_BYTES {
+        bail!(
+            "read_prefix_spill_file {}: truncated header ({file_len} < {PREFIX_SPILL_HEADER_BYTES} bytes)",
+            path.display()
+        );
+    }
+    let mut r = BufReader::with_capacity(256 * 1024, f);
+    let mut hdr = [0u8; 24];
+    r.read_exact(&mut hdr)
+        .with_context(|| format!("read header {}", path.display()))?;
+    if hdr[0..8] != PREFIX_SPILL_MAGIC {
+        bail!("read_prefix_spill_file {}: invalid magic", path.display());
+    }
+    let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if version != PREFIX_SPILL_VERSION {
+        bail!(
+            "read_prefix_spill_file {}: unsupported version {version} (expected {PREFIX_SPILL_VERSION})",
+            path.display()
+        );
+    }
+    let n_blocks = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as u64;
+    let h_len_u64 = u64::from_le_bytes([
+        hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+    ]);
+    let tensor_bytes = h_len_u64
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("read_prefix_spill_file {}: h_len byte overflow", path.display()))?;
+    let body_bytes = n_blocks
+        .checked_add(1)
+        .and_then(|c| c.checked_mul(tensor_bytes))
+        .ok_or_else(|| anyhow!("read_prefix_spill_file {}: payload size overflow", path.display()))?;
+    let expected_bytes = PREFIX_SPILL_HEADER_BYTES
+        .checked_add(body_bytes)
+        .ok_or_else(|| anyhow!("read_prefix_spill_file {}: total size overflow", path.display()))?;
+    if file_len != expected_bytes {
+        bail!(
+            "read_prefix_spill_file {}: size mismatch (got {file_len} bytes, expected {expected_bytes} bytes for n_blocks={n_blocks}, h_len={h_len_u64})",
+            path.display()
+        );
+    }
+    let h_len = usize::try_from(h_len_u64)
+        .map_err(|_| anyhow!("read_prefix_spill_file {}: h_len exceeds usize", path.display()))?;
+    let n_blocks_usize = usize::try_from(n_blocks)
+        .map_err(|_| anyhow!("read_prefix_spill_file {}: n_blocks exceeds usize", path.display()))?;
+
+    let mut read_vec = |buf_bytes: &mut [u8]| -> Result<Vec<f32>> {
+        r.read_exact(buf_bytes)
+            .with_context(|| format!("read payload {}", path.display()))?;
+        let mut out = Vec::with_capacity(h_len);
+        for c in buf_bytes.chunks_exact(4) {
+            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if !v.is_finite() {
+                bail!(
+                    "read_prefix_spill_file {}: non-finite float payload value ({v})",
+                    path.display()
+                );
+            }
+            out.push(v);
+        }
+        Ok(out)
+    };
+    let raw_len = usize::try_from(tensor_bytes)
+        .map_err(|_| anyhow!("read_prefix_spill_file {}: tensor_bytes exceeds usize", path.display()))?;
+    let mut scratch = vec![0u8; raw_len];
+    let h = read_vec(&mut scratch)?;
+    let mut blocks = Vec::with_capacity(n_blocks_usize);
+    for _ in 0..n_blocks_usize {
+        blocks.push(read_vec(&mut scratch)?);
+    }
+    Ok(PrecomputedPrefix { h, blocks })
+}
+
+/// Available unprivileged disk bytes on the filesystem containing `dir` (via `statvfs` on Unix).
+pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            return None;
+        }
+        let unit = if st.f_frsize > 0 {
+            st.f_frsize as u128
+        } else {
+            st.f_bsize as u128
+        };
+        Some(((st.f_bavail as u128).saturating_mul(unit)).min(u64::MAX as u128) as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Resolve `path` without creating any directories on disk by canonicalizing its nearest existing
+/// ancestor and lexically normalizing the remaining suffix (`.`, `..`).
+fn resolve_against_existing_ancestor(path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolve current_dir")?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let mut out = if cur.exists() {
+        fs::canonicalize(cur).with_context(|| format!("canonicalize {}", cur.display()))?
+    } else {
+        cur.to_path_buf()
+    };
+    for name in tail.into_iter().rev() {
+        out.push(name);
+    }
+    Ok(out)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+/// RAII handle for a per-run prefix spill subdirectory; removes spilled files on drop unless `keep`.
+pub struct SpillRunGuard {
+    dir: PathBuf,
+    keep: bool,
+}
+
+impl SpillRunGuard {
+    pub fn create(
+        spill_root: &Path,
+        model_dir: &Path,
+        out_dir: Option<&Path>,
+        keep: bool,
+    ) -> Result<Self> {
+        if spill_root.exists() && !spill_root.is_dir() {
+            bail!(
+                "--prefix-spill-dir {} exists and is not a directory",
+                spill_root.display()
+            );
+        }
+        // Validate non-overlap with model_dir and out_dir BEFORE creating any directory on disk.
+        let res_spill = resolve_against_existing_ancestor(spill_root)?;
+        let res_model = resolve_against_existing_ancestor(model_dir)?;
+        if paths_overlap(&res_spill, &res_model) {
+            bail!(
+                "--prefix-spill-dir ({}) must not overlap --model-dir ({})",
+                res_spill.display(),
+                res_model.display()
+            );
+        }
+        if let Some(od) = out_dir {
+            let res_out = resolve_against_existing_ancestor(od)?;
+            if paths_overlap(&res_spill, &res_out) {
+                bail!(
+                    "--prefix-spill-dir ({}) must not overlap --out ({})",
+                    res_spill.display(),
+                    res_out.display()
+                );
+            }
+        }
+        if !spill_root.exists() {
+            fs::create_dir_all(spill_root)
+                .with_context(|| format!("create --prefix-spill-dir {}", spill_root.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(spill_root, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let canon_spill = fs::canonicalize(spill_root)
+            .with_context(|| format!("canonicalize {}", spill_root.display()))?;
+        let seq = INKLING_DUAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let run_dir = canon_spill.join(format!("pfx-run-{}-{seq}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&run_dir)
+                .with_context(|| format!("create {}", run_dir.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(&run_dir).with_context(|| format!("create {}", run_dir.display()))?;
+        }
+        Ok(Self { dir: run_dir, keep })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for SpillRunGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 fn microbatch_inkling_row<D: Device + 'static>(
     tape: &mut Tape<D>,
     dual: &InklingDualFinalBody,
     branch: FinalBranch,
     row: &TokenizedRow,
-    prefix: Option<&PrecomputedPrefix>,
+    prefix: Option<&PrefixEntry>,
     cfg: &InklingDualSitConfig,
     opt: &mut BranchOpt,
 ) -> Result<f64> {
@@ -1794,26 +2130,44 @@ fn microbatch_inkling_row<D: Device + 'static>(
     let shift_targets = &row.ids[1..];
     let h_dim = dual.trunk.cfg.hidden_size;
 
-    // 1. Reuse precomputed GPU prefix if provided, else run frozen shared prefix `0 .. start_layer`
-    let owned_pref;
-    let (ph_f32, pblocks_f32): (&[f32], &[Vec<f32>]) = match prefix {
-        Some(p) => (&p.h, &p.blocks),
-        None => {
-            owned_pref = dual.forward_shared_prefix(in_ids, cfg.loop_passes)?;
-            (&owned_pref.0, &owned_pref.1)
-        }
-    };
     let res: Result<f64> = (|| {
-        let p_h = tape
-            .leaf_f32(&uniq_name("ink_pref_h"), &[t_in, h_dim], ph_f32, Life::Step, false)
-            .map_err(|e| anyhow!("upload prefix h: {e}"))?;
-        let mut p_blocks = Vec::with_capacity(pblocks_f32.len());
-        for b in pblocks_f32 {
-            p_blocks.push(
-                tape.leaf_f32(&uniq_name("ink_pref_b"), &[t_in, h_dim], b, Life::Step, false)
-                    .map_err(|e| anyhow!("upload prefix block: {e}"))?,
-            );
-        }
+        // 1. Reuse precomputed GPU prefix (in-RAM or NVMe-spilled) if provided, else run frozen prefix
+        let (p_h, p_blocks) = {
+            let resolved;
+            let owned_pref;
+            let (ph_f32, pblocks_f32): (&[f32], &[Vec<f32>]) = match prefix {
+                Some(entry) => {
+                    resolved = entry.resolve()?;
+                    let p = resolved.as_ref();
+                    (&p.h, &p.blocks)
+                }
+                None => {
+                    owned_pref = dual.forward_shared_prefix(in_ids, cfg.loop_passes)?;
+                    (&owned_pref.0, &owned_pref.1)
+                }
+            };
+            let want_len = t_in * h_dim;
+            if ph_f32.len() != want_len {
+                bail!(
+                    "prefix h len ({}) != t_in * hidden_size ({want_len})",
+                    ph_f32.len()
+                );
+            }
+            let p_h = tape
+                .leaf_f32(&uniq_name("ink_pref_h"), &[t_in, h_dim], ph_f32, Life::Step, false)
+                .map_err(|e| anyhow!("upload prefix h: {e}"))?;
+            let mut p_blocks = Vec::with_capacity(pblocks_f32.len());
+            for (bi, b) in pblocks_f32.iter().enumerate() {
+                if b.len() != want_len {
+                    bail!("prefix block[{bi}] len ({}) != {want_len}", b.len());
+                }
+                p_blocks.push(
+                    tape.leaf_f32(&uniq_name("ink_pref_b"), &[t_in, h_dim], b, Life::Step, false)
+                        .map_err(|e| anyhow!("upload prefix block: {e}"))?,
+                );
+            }
+            (p_h, p_blocks)
+        };
 
         // 2. Active branch exit layers (`start_layer .. L` + `final_query` + `out_norm`)
         let h_norm = dual.forward_branch(tape, &p_h, &p_blocks, branch, cfg.checkpoint)?;
@@ -1897,57 +2251,94 @@ pub fn run_inkling_dual_sit_with_prefixes<D: Device + 'static>(
     cfg: &InklingDualSitConfig,
     out_dir: Option<&Path>,
 ) -> Result<InklingDualSitSummary> {
+    let r_ent: Option<Vec<PrefixEntry>> = reasoning_prefixes
+        .map(|ps| ps.iter().map(|p| PrefixEntry::Ram(Arc::clone(p))).collect());
+    let d_ent: Option<Vec<PrefixEntry>> = deterministic_prefixes
+        .map(|ps| ps.iter().map(|p| PrefixEntry::Ram(Arc::clone(p))).collect());
+    run_inkling_dual_sit_with_entries(
+        tape,
+        dual,
+        reasoning_rows,
+        deterministic_rows,
+        r_ent.as_deref(),
+        d_ent.as_deref(),
+        cfg,
+        out_dir,
+    )
+}
+
+/// Run Stage-2 Disjoint Dual-Final Divergence training using optional in-RAM or NVMe-spilled
+/// `PrefixEntry` handles for Track R and Track D rows.
+#[allow(clippy::too_many_arguments)]
+pub fn run_inkling_dual_sit_with_entries<D: Device + 'static>(
+    tape: &mut Tape<D>,
+    dual: &InklingDualFinalBody,
+    reasoning_rows: &[TokenizedRow],
+    deterministic_rows: &[TokenizedRow],
+    reasoning_prefixes: Option<&[PrefixEntry]>,
+    deterministic_prefixes: Option<&[PrefixEntry]>,
+    cfg: &InklingDualSitConfig,
+    out_dir: Option<&Path>,
+) -> Result<InklingDualSitSummary> {
     cfg.validate(&dual.trunk.cfg)?;
     if dual.exit.k_layers != cfg.k_layers {
         bail!("dual.exit.k_layers ({}) != cfg.k_layers ({})", dual.exit.k_layers, cfg.k_layers);
     }
-    if reasoning_rows.is_empty() && deterministic_rows.is_empty() {
-        bail!("at least one of reasoning_rows or deterministic_rows must be non-empty");
+    let freeze_r = cfg.reasoning_frozen();
+    let freeze_d = cfg.deterministic_frozen();
+    let eff_r_rows: &[TokenizedRow] = if freeze_r { &[] } else { reasoning_rows };
+    let eff_d_rows: &[TokenizedRow] = if freeze_d { &[] } else { deterministic_rows };
+    let eff_r_prefs = if freeze_r { None } else { reasoning_prefixes };
+    let eff_d_prefs = if freeze_d { None } else { deterministic_prefixes };
+    if eff_r_rows.is_empty() && eff_d_rows.is_empty() {
+        bail!("at least one active (non-frozen) branch must have non-empty training rows");
     }
-    if let Some(rp) = reasoning_prefixes {
-        if rp.len() != reasoning_rows.len() {
+    if let Some(rp) = eff_r_prefs {
+        if rp.len() != eff_r_rows.len() {
             bail!(
                 "reasoning_prefixes len ({}) != reasoning_rows len ({})",
                 rp.len(),
-                reasoning_rows.len()
+                eff_r_rows.len()
             );
         }
     }
-    if let Some(dp) = deterministic_prefixes {
-        if dp.len() != deterministic_rows.len() {
+    if let Some(dp) = eff_d_prefs {
+        if dp.len() != eff_d_rows.len() {
             bail!(
                 "deterministic_prefixes len ({}) != deterministic_rows len ({})",
                 dp.len(),
-                deterministic_rows.len()
+                eff_d_rows.len()
             );
         }
     }
     let vocab = dual.trunk.cfg.unpadded_vocab_size;
-    for (i, r) in reasoning_rows.iter().enumerate() {
+    for (i, r) in eff_r_rows.iter().enumerate() {
         let lbl = format!("reasoning_rows[{i}]");
         r.validate(vocab, &lbl)?;
     }
-    for (i, r) in deterministic_rows.iter().enumerate() {
+    for (i, r) in eff_d_rows.iter().enumerate() {
         let lbl = format!("deterministic_rows[{i}]");
         r.validate(vocab, &lbl)?;
     }
 
-    let mut opt_r = BranchOpt::new(&dual.exit, FinalBranch::Reasoning, cfg.wd);
-    let mut opt_d = BranchOpt::new(&dual.exit, FinalBranch::Deterministic, cfg.wd);
+    let mut opt_r = (!eff_r_rows.is_empty())
+        .then(|| BranchOpt::new(&dual.exit, FinalBranch::Reasoning, cfg.wd));
+    let mut opt_d = (!eff_d_rows.is_empty())
+        .then(|| BranchOpt::new(&dual.exit, FinalBranch::Deterministic, cfg.wd));
 
-    let r_target = if reasoning_rows.is_empty() {
+    let r_target = if eff_r_rows.is_empty() {
         0
     } else if cfg.total_steps > 0 {
         cfg.total_steps
     } else {
-        reasoning_rows.len().div_ceil(cfg.grad_accum) as u64
+        eff_r_rows.len().div_ceil(cfg.grad_accum) as u64
     };
-    let d_target = if deterministic_rows.is_empty() {
+    let d_target = if eff_d_rows.is_empty() {
         0
     } else if cfg.total_steps > 0 {
         cfg.total_steps
     } else {
-        deterministic_rows.len().div_ceil(cfg.grad_accum) as u64
+        eff_d_rows.len().div_ceil(cfg.grad_accum) as u64
     };
 
     let (mut r_ce_sum, mut r_cnt) = (0.0f64, 0usize);
@@ -1958,26 +2349,28 @@ pub fn run_inkling_dual_sit_with_prefixes<D: Device + 'static>(
 
     for round in 0..max_rounds {
         if round < r_target {
+            let opt = opt_r.as_mut().expect("active reasoning optimizer");
             for _ in 0..cfg.grad_accum {
-                let slot = r_idx % reasoning_rows.len();
-                let row = &reasoning_rows[slot];
-                let pref = reasoning_prefixes.and_then(|ps| ps.get(slot)).map(Arc::as_ref);
+                let slot = r_idx % eff_r_rows.len();
+                let row = &eff_r_rows[slot];
+                let pref = eff_r_prefs.and_then(|ps| ps.get(slot));
                 r_idx += 1;
-                r_ce_sum += microbatch_inkling_row(tape, dual, FinalBranch::Reasoning, row, pref, cfg, &mut opt_r)?;
+                r_ce_sum += microbatch_inkling_row(tape, dual, FinalBranch::Reasoning, row, pref, cfg, opt)?;
                 r_cnt += 1;
             }
-            opt_r.apply_step(tape, &dual.exit, cfg.lr_reasoning, cfg.warmup_steps, r_target, cfg.max_grad_norm)?;
+            opt.apply_step(tape, &dual.exit, cfg.lr_reasoning, cfg.warmup_steps, r_target, cfg.max_grad_norm)?;
         }
         if round < d_target {
+            let opt = opt_d.as_mut().expect("active deterministic optimizer");
             for _ in 0..cfg.grad_accum {
-                let slot = d_idx % deterministic_rows.len();
-                let row = &deterministic_rows[slot];
-                let pref = deterministic_prefixes.and_then(|ps| ps.get(slot)).map(Arc::as_ref);
+                let slot = d_idx % eff_d_rows.len();
+                let row = &eff_d_rows[slot];
+                let pref = eff_d_prefs.and_then(|ps| ps.get(slot));
                 d_idx += 1;
-                d_ce_sum += microbatch_inkling_row(tape, dual, FinalBranch::Deterministic, row, pref, cfg, &mut opt_d)?;
+                d_ce_sum += microbatch_inkling_row(tape, dual, FinalBranch::Deterministic, row, pref, cfg, opt)?;
                 d_cnt += 1;
             }
-            opt_d.apply_step(tape, &dual.exit, cfg.lr_deterministic, cfg.warmup_steps, d_target, cfg.max_grad_norm)?;
+            opt.apply_step(tape, &dual.exit, cfg.lr_deterministic, cfg.warmup_steps, d_target, cfg.max_grad_norm)?;
         }
         let step_num = round + 1;
         if step_num == 1 || step_num % 5 == 0 || step_num == max_rounds {
@@ -1997,12 +2390,13 @@ pub fn run_inkling_dual_sit_with_prefixes<D: Device + 'static>(
         k_layers: dual.exit.k_layers,
         start_layer: dual.exit.start_layer,
         loop_passes: cfg.loop_passes,
-        reasoning_steps: opt_r.steps_done,
-        deterministic_steps: opt_d.steps_done,
+        reasoning_frozen: freeze_r,
+        reasoning_steps: opt_r.as_ref().map_or(0, |o| o.steps_done),
+        deterministic_steps: opt_d.as_ref().map_or(0, |o| o.steps_done),
         reasoning_rows: r_cnt,
         deterministic_rows: d_cnt,
-        skipped_non_finite_reasoning: opt_r.skipped_non_finite,
-        skipped_non_finite_deterministic: opt_d.skipped_non_finite,
+        skipped_non_finite_reasoning: opt_r.as_ref().map_or(0, |o| o.skipped_non_finite),
+        skipped_non_finite_deterministic: opt_d.as_ref().map_or(0, |o| o.skipped_non_finite),
         mean_ce_reasoning: if r_cnt > 0 { r_ce_sum / r_cnt as f64 } else { 0.0 },
         mean_ce_deterministic: if d_cnt > 0 { d_ce_sum / d_cnt as f64 } else { 0.0 },
     };
@@ -2026,10 +2420,12 @@ pub fn run_inkling_dual_sit_with_prefixes<D: Device + 'static>(
 // Incremental Shared-Prefix KV + sconv Ring Buffer + attn_res Inference Engine
 // ---------------------------------------------------------------------------
 
-/// KV cache quantization precision for incremental `InklingVisitKv` inference.
+/// KV cache quantization precision for incremental `InklingVisitKv` inference (applied to
+/// append-only Global layers; bounded `O(W)` SWA ring buffers stay exact `F32` to avoid
+/// compounding quantization noise across 40/48 visits and 3x recurrent loop passes):
 /// - `F32`: exact float32 (bit-exact parity with `Body::walk::<f32>`).
-/// - `Q8_0`: per-head symmetric `i8` + `f32` scale (~3.88x smaller at `hd=128`, ~4.4 GB @ 512K global).
-/// - `Tq4`: block-32 symmetric packed 4-bit nibbles (`[-7..=7]` biased `+8`) + `f32` scale (~6.4x smaller at `hd=128`, ~2.68 GB @ 512K global).
+/// - `Q8_0`: block-32 symmetric `i8` + per-block `f32` scale (~3.56x smaller at `hd=128`).
+/// - `Tq4`: block-32 symmetric packed 4-bit nibbles (`[-7..=7]` biased `+8`) + `f32` scale (~6.4x smaller at `hd=128`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KvQuantMode {
@@ -2059,10 +2455,11 @@ impl KvQuantMode {
 
     /// Bytes required per single `(token, kv_head)` vector of width `hd`.
     pub fn bytes_per_head_vec(self, hd: usize) -> usize {
+        let bph = hd.div_ceil(32).max(1);
         match self {
             Self::F32 => hd * 4,
-            Self::Q8_0 => hd + 4,
-            Self::Tq4 => hd.div_ceil(32) * (16 + 4),
+            Self::Q8_0 => hd + bph * 4,
+            Self::Tq4 => bph * (16 + 4),
         }
     }
 }
@@ -2073,6 +2470,7 @@ enum KvPlane {
     Q8_0 {
         quants: Vec<i8>,
         scales: Vec<f32>,
+        blocks_per_head: usize,
     },
     Tq4 {
         packed: Vec<u8>,
@@ -2086,10 +2484,14 @@ impl KvPlane {
         let cap_toks = ring_cap.unwrap_or(0);
         match mode {
             KvQuantMode::F32 => Self::F32(vec![0.0f32; cap_toks * nkv * hd]),
-            KvQuantMode::Q8_0 => Self::Q8_0 {
-                quants: vec![0i8; cap_toks * nkv * hd],
-                scales: vec![0.0f32; cap_toks * nkv],
-            },
+            KvQuantMode::Q8_0 => {
+                let bph = hd.div_ceil(32).max(1);
+                Self::Q8_0 {
+                    quants: vec![0i8; cap_toks * nkv * hd],
+                    scales: vec![0.0f32; cap_toks * nkv * bph],
+                    blocks_per_head: bph,
+                }
+            }
             KvQuantMode::Tq4 => {
                 let bph = hd.div_ceil(32).max(1);
                 Self::Tq4 {
@@ -2110,9 +2512,14 @@ impl KvPlane {
                     buf.resize(need, 0.0);
                 }
             }
-            Self::Q8_0 { quants, scales } => {
+            Self::Q8_0 {
+                quants,
+                scales,
+                blocks_per_head,
+            } => {
+                let bph = *blocks_per_head;
                 let need_q = need_toks * nkv * hd;
-                let need_s = need_toks * nkv;
+                let need_s = need_toks * nkv * bph;
                 if quants.len() < need_q {
                     quants.resize(need_q, 0);
                 }
@@ -2168,21 +2575,33 @@ impl KvPlane {
                 let off = slot * nkv * hd;
                 buf[off..off + nkv * hd].copy_from_slice(src);
             }
-            Self::Q8_0 { quants, scales } => {
+            Self::Q8_0 {
+                quants,
+                scales,
+                blocks_per_head,
+            } => {
+                let bph = *blocks_per_head;
                 for kh in 0..nkv {
                     let s_vec = &src[kh * hd..(kh + 1) * hd];
                     let h_idx = slot * nkv + kh;
-                    let q_dst = &mut quants[h_idx * hd..(h_idx + 1) * hd];
-                    match Self::safe_quant_scale(s_vec, 127.0) {
-                        Some((scale, inv)) => {
-                            scales[h_idx] = scale;
-                            for (dst, &v) in q_dst.iter_mut().zip(s_vec.iter()) {
-                                *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                    let q_head = &mut quants[h_idx * hd..(h_idx + 1) * hd];
+                    for b in 0..bph {
+                        let d0 = b * 32;
+                        let d1 = (d0 + 32).min(hd);
+                        let blk = &s_vec[d0..d1];
+                        let q_blk = &mut q_head[d0..d1];
+                        let blk_idx = h_idx * bph + b;
+                        match Self::safe_quant_scale(blk, 127.0) {
+                            Some((scale, inv)) => {
+                                scales[blk_idx] = scale;
+                                for (dst, &v) in q_blk.iter_mut().zip(blk.iter()) {
+                                    *dst = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                                }
                             }
-                        }
-                        None => {
-                            scales[h_idx] = 0.0;
-                            q_dst.fill(0);
+                            None => {
+                                scales[blk_idx] = 0.0;
+                                q_blk.fill(0);
+                            }
                         }
                     }
                 }
@@ -2246,17 +2665,29 @@ impl KvPlane {
                 }
                 s
             }
-            Self::Q8_0 { quants, scales } => {
-                let sc = scales[h_idx];
-                if sc == 0.0 {
-                    return 0.0;
-                }
+            Self::Q8_0 {
+                quants,
+                scales,
+                blocks_per_head,
+            } => {
+                let bph = *blocks_per_head;
                 let q = &quants[h_idx * hd..(h_idx + 1) * hd];
-                let mut s = 0.0f32;
-                for d in 0..hd {
-                    s += qv[d] * (q[d] as f32);
+                let mut total = 0.0f32;
+                for b in 0..bph {
+                    let blk_idx = h_idx * bph + b;
+                    let sc = scales[blk_idx];
+                    if sc == 0.0 {
+                        continue;
+                    }
+                    let d0 = b * 32;
+                    let d1 = (d0 + 32).min(hd);
+                    let mut acc = 0.0f32;
+                    for d in d0..d1 {
+                        acc += qv[d] * (q[d] as f32);
+                    }
+                    total += acc * sc;
                 }
-                s * sc
+                total
             }
             Self::Tq4 {
                 packed,
@@ -2303,14 +2734,24 @@ impl KvPlane {
                     out_row[d] += p * vv[d];
                 }
             }
-            Self::Q8_0 { quants, scales } => {
-                let ps = p * scales[h_idx];
-                if ps == 0.0 {
-                    return;
-                }
+            Self::Q8_0 {
+                quants,
+                scales,
+                blocks_per_head,
+            } => {
+                let bph = *blocks_per_head;
                 let q = &quants[h_idx * hd..(h_idx + 1) * hd];
-                for d in 0..hd {
-                    out_row[d] += ps * (q[d] as f32);
+                for b in 0..bph {
+                    let blk_idx = h_idx * bph + b;
+                    let ps = p * scales[blk_idx];
+                    if ps == 0.0 {
+                        continue;
+                    }
+                    let d0 = b * 32;
+                    let d1 = (d0 + 32).min(hd);
+                    for d in d0..d1 {
+                        out_row[d] += ps * (q[d] as f32);
+                    }
                 }
             }
             Self::Tq4 {
@@ -2347,9 +2788,14 @@ impl KvPlane {
     fn truncate_tokens(&mut self, n_toks: usize, nkv: usize, hd: usize) {
         match self {
             Self::F32(buf) => buf.truncate(n_toks * nkv * hd),
-            Self::Q8_0 { quants, scales } => {
+            Self::Q8_0 {
+                quants,
+                scales,
+                blocks_per_head,
+            } => {
+                let bph = *blocks_per_head;
                 quants.truncate(n_toks * nkv * hd);
-                scales.truncate(n_toks * nkv);
+                scales.truncate(n_toks * nkv * bph);
             }
             Self::Tq4 {
                 packed,
@@ -2366,7 +2812,7 @@ impl KvPlane {
     fn byte_len(&self) -> usize {
         match self {
             Self::F32(buf) => buf.len() * 4,
-            Self::Q8_0 { quants, scales } => quants.len() + scales.len() * 4,
+            Self::Q8_0 { quants, scales, .. } => quants.len() + scales.len() * 4,
             Self::Tq4 { packed, scales, .. } => packed.len() + scales.len() * 4,
         }
     }
@@ -2418,10 +2864,16 @@ impl InklingVisitKv {
             .copied()
             .unwrap_or(false)
             .then_some(cfg.sliding_window_size.max(1));
-        // SWA layers use a bounded circular ring buffer of `W` tokens (O(W) constant RAM at 1M ctx).
-        // Global layers grow append-only in `kv_quant` precision (F32 / Q8_0 / Tq4).
-        let k_store = KvPlane::new(kv_quant, hd, swa_window, nkv);
-        let v_store = KvPlane::new(kv_quant, hd, swa_window, nkv);
+        // Bounded SWA layers stay exact `F32` (O(W) constant RAM even at 1M context, preventing
+        // compounding quantization noise across 40/48 visits & 3x recurrent loop passes).
+        // Append-only Global layers store KV in `kv_quant` precision (`F32` / block-32 `Q8_0` / `Tq4`).
+        let effective_quant = if swa_window.is_some() {
+            KvQuantMode::F32
+        } else {
+            kv_quant
+        };
+        let k_store = KvPlane::new(effective_quant, hd, swa_window, nkv);
+        let v_store = KvPlane::new(effective_quant, hd, swa_window, nkv);
         Self {
             layer_idx,
             len: 0,
@@ -2525,10 +2977,11 @@ pub fn projected_kv_bytes_for_len(
     let mut swa_bytes = 0usize;
     let mut add_layer = |il: usize| {
         let (_, nkv, hd) = cfg.attn_shape(il);
-        let b_tok = 2 * nkv * kv_quant.bytes_per_head_vec(hd);
         if cfg.sliding.get(il).copied().unwrap_or(false) {
-            swa_bytes = swa_bytes.saturating_add(cfg.sliding_window_size.max(1).saturating_mul(b_tok));
+            let b_tok_f32 = 2 * nkv * KvQuantMode::F32.bytes_per_head_vec(hd);
+            swa_bytes = swa_bytes.saturating_add(cfg.sliding_window_size.max(1).saturating_mul(b_tok_f32));
         } else {
+            let b_tok = 2 * nkv * kv_quant.bytes_per_head_vec(hd);
             global_bytes = global_bytes.saturating_add(seq_len.saturating_mul(b_tok));
         }
     };
@@ -3589,6 +4042,7 @@ pub struct DetailedInklingTurn {
     pub turn: GeneratedTurn,
     pub parsed: ParsedInklingOutput,
     pub generated_ids: Vec<u32>,
+    pub loop_passes: usize,
     pub prefix_cache_hit: bool,
     pub prefill_tokens_recomputed: usize,
     pub prefix_kv_bytes: usize,
@@ -3599,12 +4053,17 @@ pub struct DetailedInklingTurn {
     pub first_token_logits: Option<Vec<f32>>,
 }
 
-/// Options controlling `InklingDualGenerator` KV precision and chunked prefill.
+/// Options controlling `InklingDualGenerator` KV precision, chunked prefill, and loop passes.
 #[derive(Clone, Debug)]
 pub struct InklingGeneratorOptions {
     pub default_max_tokens: usize,
     pub kv_quant: KvQuantMode,
     pub prefill_chunk_size: usize,
+    /// Optional explicit pre-serve override for middle loop passes (`>= 1`).
+    /// When `None` (default), execution pins to the model's native `cfg.loop_num_passes`
+    /// (`K = 3` on `6..18 × 3` looped bodies) across both Final 1 (`reasoning`) and
+    /// Final 2 (`deterministic`) so dynamic routing never silently amputates loop passes.
+    pub override_loop_passes: Option<usize>,
 }
 
 impl Default for InklingGeneratorOptions {
@@ -3613,6 +4072,7 @@ impl Default for InklingGeneratorOptions {
             default_max_tokens: 256,
             kv_quant: KvQuantMode::F32,
             prefill_chunk_size: DEFAULT_PREFILL_CHUNK_SIZE,
+            override_loop_passes: None,
         }
     }
 }
@@ -3637,6 +4097,7 @@ enum InkGenCmd {
     Generate {
         req: SmallChatRequest,
         plan: ChatTurnPlan,
+        loop_passes_override: Option<usize>,
         return_first_logits: bool,
         reply: mpsc::Sender<Result<DetailedInklingTurn>>,
     },
@@ -3682,6 +4143,7 @@ pub struct InklingDualGenerator {
     k_layers: usize,
     start_layer: usize,
     kv_quant: KvQuantMode,
+    effective_loop_passes: usize,
     cache_hits: Arc<AtomicU64>,
     cache_misses: Arc<AtomicU64>,
     last_prefix_kv_bytes: Arc<AtomicU64>,
@@ -3711,12 +4173,18 @@ impl InklingDualGenerator {
         tokenizer: Option<Tokenizer>,
         opts: InklingGeneratorOptions,
     ) -> Result<Self> {
+        if opts.override_loop_passes == Some(0) {
+            bail!("InklingDualGenerator: override_loop_passes must be >= 1 when set");
+        }
         let cfg = body.cfg.clone();
         let k_layers = tails.k_layers;
         let start_layer = tails.start_layer;
         let kv_quant = opts.kv_quant;
         let chunk_size = opts.prefill_chunk_size.max(1);
         let default_max = opts.default_max_tokens.clamp(1, 4096);
+        let effective_loop_passes = opts
+            .override_loop_passes
+            .unwrap_or_else(|| cfg.loop_num_passes.max(1));
 
         let cache_hits = Arc::new(AtomicU64::new(0));
         let cache_misses = Arc::new(AtomicU64::new(0));
@@ -3735,6 +4203,7 @@ impl InklingDualGenerator {
                         InkGenCmd::Generate {
                             req,
                             plan,
+                            loop_passes_override,
                             return_first_logits,
                             reply,
                         } => {
@@ -3745,7 +4214,11 @@ impl InklingDualGenerator {
                                     vocab,
                                     &req,
                                 )?;
-                                let loop_passes = plan.loop_budget.max(1);
+                                if loop_passes_override == Some(0) {
+                                    bail!("loop_passes_override must be >= 1 when set");
+                                }
+                                let loop_passes =
+                                    loop_passes_override.unwrap_or(effective_loop_passes).max(1);
                                 let max_new = req.max_tokens.unwrap_or(default_max).clamp(1, 4096);
                                 generate_inkling_from_ids(
                                     &body,
@@ -3933,6 +4406,7 @@ impl InklingDualGenerator {
             k_layers,
             start_layer,
             kv_quant,
+            effective_loop_passes,
             cache_hits,
             cache_misses,
             last_prefix_kv_bytes,
@@ -3969,6 +4443,12 @@ impl InklingDualGenerator {
         self.kv_quant
     }
 
+    /// Effective pinned middle loop pass count executed by default across both branches
+    /// (`override_loop_passes` if explicitly set, else native `cfg.loop_num_passes.max(1)`).
+    pub fn effective_loop_passes(&self) -> usize {
+        self.effective_loop_passes
+    }
+
     pub fn prefix_cache_hits(&self) -> u64 {
         self.cache_hits.load(Ordering::Relaxed)
     }
@@ -3987,6 +4467,19 @@ impl InklingDualGenerator {
         plan: &ChatTurnPlan,
         return_first_logits: bool,
     ) -> Result<DetailedInklingTurn> {
+        self.generate_detailed_with_loop_passes(req, plan, None, return_first_logits)
+    }
+
+    pub fn generate_detailed_with_loop_passes(
+        &self,
+        req: &SmallChatRequest,
+        plan: &ChatTurnPlan,
+        loop_passes_override: Option<usize>,
+        return_first_logits: bool,
+    ) -> Result<DetailedInklingTurn> {
+        if loop_passes_override == Some(0) {
+            bail!("generate_detailed_with_loop_passes: loop_passes_override must be >= 1");
+        }
         let (reply_tx, reply_rx) = mpsc::channel();
         {
             let guard = self.tx.lock().map_err(|_| anyhow!("generator lock poisoned"))?;
@@ -3994,6 +4487,7 @@ impl InklingDualGenerator {
             tx.send(InkGenCmd::Generate {
                 req: req.clone(),
                 plan: plan.clone(),
+                loop_passes_override,
                 return_first_logits,
                 reply: reply_tx,
             })
@@ -4144,9 +4638,17 @@ impl SmallGenerator for InklingDualGenerator {
             Some(ask) => format!("State:\n{}\nAsk:\n{ask}", req.state),
             None => req.state.clone(),
         };
-        let lp = self.cfg.loop_num_passes.max(1);
-        let res = self.score_decide_hidden(None, &text, FinalBranch::Deterministic, lp)?;
+        let res = self.score_decide_hidden(
+            None,
+            &text,
+            FinalBranch::Deterministic,
+            self.effective_loop_passes,
+        )?;
         Ok(Some(res.hidden))
+    }
+
+    fn fixed_loop_passes(&self) -> Option<usize> {
+        Some(self.effective_loop_passes)
     }
 }
 
@@ -4620,6 +5122,7 @@ fn generate_inkling_from_ids(
         },
         parsed,
         generated_ids: generated,
+        loop_passes,
         prefix_cache_hit: is_hit,
         prefill_tokens_recomputed,
         prefix_kv_bytes,
@@ -4751,7 +5254,8 @@ fn precompute_vk_prefixes(
     loop_passes: usize,
     persist_gib: u64,
     step_gib: u64,
-) -> Result<Vec<Vec<Arc<PrecomputedPrefix>>>> {
+    spill_run_dir: Option<&Path>,
+) -> Result<Vec<Vec<PrefixEntry>>> {
     // Enforce form proof before touching weights when forms_json + form are provided.
     let _ = prove_inkling_dir(model_dir, forms_json, form)?;
     let total_rows: usize = row_groups.iter().map(|g| g.len()).sum();
@@ -4775,19 +5279,20 @@ fn precompute_vk_prefixes(
     let mut tape = Tape::new(dev);
     let loaded = super::inkling_adapt::load_inkling_for_recut(model_dir, true, &mut tape)?;
     eprintln!(
-        "inkling_dual: phase1 MXFP4 trunk loaded on vk in {:.2}s; precomputing prefixes for {total_rows} rows (start_layer={start_layer}, K={loop_passes})",
-        t0.elapsed().as_secs_f64()
+        "inkling_dual: phase1 MXFP4 trunk loaded on vk in {:.2}s; precomputing prefixes for {total_rows} rows (start_layer={start_layer}, K={loop_passes}, spill={})",
+        t0.elapsed().as_secs_f64(),
+        spill_run_dir.is_some(),
     );
 
     let t_pre = Instant::now();
-    let mut cache: HashMap<Vec<u32>, Arc<PrecomputedPrefix>> = HashMap::new();
-    let mut out_groups: Vec<Vec<Arc<PrecomputedPrefix>>> = Vec::with_capacity(row_groups.len());
+    let mut cache: HashMap<Vec<u32>, PrefixEntry> = HashMap::new();
+    let mut out_groups: Vec<Vec<PrefixEntry>> = Vec::with_capacity(row_groups.len());
     for group in row_groups {
         let mut g_out = Vec::with_capacity(group.len());
         for row in *group {
             let in_ids = &row.ids[..row.ids.len() - 1];
             if let Some(hit) = cache.get(in_ids) {
-                g_out.push(Arc::clone(hit));
+                g_out.push(hit.clone());
                 continue;
             }
             let h_in = super::inkling_adapt::forward_embed(&loaded, in_ids, &mut tape)?;
@@ -4795,9 +5300,18 @@ fn precompute_vk_prefixes(
                 .tail
                 .forward_prefix_to_boundary(&mut tape, &h_in, start_layer, loop_passes)
                 .map_err(|e| anyhow!("vk prefix forward: {e}"))?;
-            let pref = Arc::new(PrecomputedPrefix { h, blocks });
-            cache.insert(in_ids.to_vec(), Arc::clone(&pref));
-            g_out.push(pref);
+            let pref = PrecomputedPrefix { h, blocks };
+            let entry = match spill_run_dir {
+                Some(dir) => {
+                    let p = dir.join(format!("p_{:06}.pfx", cache.len()));
+                    write_prefix_spill_file(&p, &pref)?;
+                    drop(pref);
+                    PrefixEntry::Spilled(p)
+                }
+                None => PrefixEntry::Ram(Arc::new(pref)),
+            };
+            cache.insert(in_ids.to_vec(), entry.clone());
+            g_out.push(entry);
             let done = cache.len();
             if done % 20 == 0 || done == total_rows {
                 eprintln!(
@@ -4855,6 +5369,31 @@ pub fn eval_inkling_dual_rows_with_prefixes<D: Device + 'static>(
     loop_passes: usize,
     think_token_id: Option<u32>,
 ) -> Result<InklingDualEvalReport> {
+    let entries: Option<Vec<PrefixEntry>> =
+        prefixes.map(|ps| ps.iter().map(|p| PrefixEntry::Ram(Arc::clone(p))).collect());
+    eval_inkling_dual_rows_with_entries(
+        tape,
+        dual,
+        rows,
+        entries.as_deref(),
+        branch,
+        loop_passes,
+        think_token_id,
+    )
+}
+
+/// Evaluate held-out rows on a specific `FinalBranch`, optionally reusing in-RAM or NVMe-spilled
+/// `PrefixEntry` handles.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_inkling_dual_rows_with_entries<D: Device + 'static>(
+    tape: &mut Tape<D>,
+    dual: &InklingDualFinalBody,
+    rows: &[TokenizedRow],
+    prefixes: Option<&[PrefixEntry]>,
+    branch: FinalBranch,
+    loop_passes: usize,
+    think_token_id: Option<u32>,
+) -> Result<InklingDualEvalReport> {
     if rows.is_empty() {
         bail!("eval_inkling_dual_rows: rows must be non-empty");
     }
@@ -4883,25 +5422,40 @@ pub fn eval_inkling_dual_rows_with_prefixes<D: Device + 'static>(
         let t_in = row.ids.len() - 1;
         let in_ids = &row.ids[..t_in];
         let shift_targets = &row.ids[1..];
-        let owned_pref;
-        let (ph_f32, pblocks_f32): (&[f32], &[Vec<f32>]) = match prefixes {
-            Some(ps) => (&ps[i].h, &ps[i].blocks),
-            None => {
-                owned_pref = dual.forward_shared_prefix(in_ids, loop_passes)?;
-                (&owned_pref.0, &owned_pref.1)
-            }
-        };
         let step_res: Result<(f64, usize, f64)> = (|| {
-            let p_h = tape
-                .leaf_f32(&uniq_name("eval_ph"), &[t_in, h_dim], ph_f32, Life::Step, false)
-                .map_err(|e| anyhow!("{e}"))?;
-            let mut p_blocks = Vec::with_capacity(pblocks_f32.len());
-            for b in pblocks_f32 {
-                p_blocks.push(
-                    tape.leaf_f32(&uniq_name("eval_pb"), &[t_in, h_dim], b, Life::Step, false)
-                        .map_err(|e| anyhow!("{e}"))?,
-                );
-            }
+            let (p_h, p_blocks) = {
+                let resolved;
+                let owned_pref;
+                let (ph_f32, pblocks_f32): (&[f32], &[Vec<f32>]) = match prefixes {
+                    Some(ps) => {
+                        resolved = ps[i].resolve()?;
+                        let p = resolved.as_ref();
+                        (&p.h, &p.blocks)
+                    }
+                    None => {
+                        owned_pref = dual.forward_shared_prefix(in_ids, loop_passes)?;
+                        (&owned_pref.0, &owned_pref.1)
+                    }
+                };
+                let want_len = t_in * h_dim;
+                if ph_f32.len() != want_len {
+                    bail!("eval prefix h len ({}) != {want_len}", ph_f32.len());
+                }
+                let p_h = tape
+                    .leaf_f32(&uniq_name("eval_ph"), &[t_in, h_dim], ph_f32, Life::Step, false)
+                    .map_err(|e| anyhow!("{e}"))?;
+                let mut p_blocks = Vec::with_capacity(pblocks_f32.len());
+                for (bi, b) in pblocks_f32.iter().enumerate() {
+                    if b.len() != want_len {
+                        bail!("eval prefix block[{bi}] len ({}) != {want_len}", b.len());
+                    }
+                    p_blocks.push(
+                        tape.leaf_f32(&uniq_name("eval_pb"), &[t_in, h_dim], b, Life::Step, false)
+                            .map_err(|e| anyhow!("{e}"))?,
+                    );
+                }
+                (p_h, p_blocks)
+            };
             let h_norm = dual.forward_branch(tape, &p_h, &p_blocks, branch, false)?;
             let turn_start = row.lo - 1;
             let turn_pos: Vec<u32> = (turn_start..t_in).map(|p| p as u32).collect();
@@ -5092,8 +5646,30 @@ pub fn two_phase_host_ram_need_gib(
     }
 }
 
+/// Exact host RAM (GiB) required for a single longest-row `PrecomputedPrefix` in flight
+/// when prefixes are spilled to NVMe (`--prefix-spill-dir`).
+pub fn estimate_single_prefix_gib(
+    cfg: &InklingConfig,
+    k_layers: usize,
+    row_groups: &[&[TokenizedRow]],
+) -> f64 {
+    const GIB: f64 = (1024u64 * 1024 * 1024) as f64;
+    let max_toks = row_groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .map(|r| r.ids.len().saturating_sub(1))
+        .max()
+        .unwrap_or(0);
+    let h = cfg.hidden_size as f64;
+    let start_layer = cfg.num_hidden_layers.saturating_sub(k_layers);
+    let n_blocks = start_layer.div_ceil(cfg.n_layers_per_attn_res_block.max(1)) + 1;
+    (max_toks as f64) * (n_blocks as f64) * h * 4.0 / GIB
+}
+
 /// Fail-closed pre-flight check covering BOTH Vulkan GTT/VRAM headroom AND combined host RAM
 /// (including deduplicated `PrecomputedPrefix` cache + tail-only `Body` + UMA GTT arenas).
+/// When `spill_dir` is `Some`, prefixes live on disk (`< 0.1 GiB` host RAM in flight) and
+/// free disk space on `spill_dir` is strictly verified against `prefix_gib + 2 GiB`.
 #[allow(clippy::too_many_arguments)]
 fn preflight_vk_two_phase(
     tag: &str,
@@ -5104,6 +5680,7 @@ fn preflight_vk_two_phase(
     persist_gib: u64,
     phase1_step_gib: u64,
     phase2_step_gib: u64,
+    spill_dir: Option<&Path>,
 ) -> Result<()> {
     let rep1 = super::sit::preflight_memory_guard(
         &format!("{tag}:phase1-vk"),
@@ -5120,6 +5697,22 @@ fn preflight_vk_two_phase(
         0.0,
     )?;
     let prefix_gib = estimate_prefix_cache_gib(cfg, k_layers, row_groups);
+    let ram_prefix_gib = if let Some(sdir) = spill_dir {
+        if let Some(avail_bytes) = available_disk_bytes(sdir) {
+            const GIB: f64 = (1024u64 * 1024 * 1024) as f64;
+            let avail_gib = avail_bytes as f64 / GIB;
+            let floor = prefix_gib + PREFLIGHT_SPILL_DISK_MARGIN_GIB;
+            if avail_gib < floor {
+                bail!(
+                    "{tag}: REFUSED by pre-flight spill disk guard: {} has {avail_gib:.2} GiB free < required {prefix_gib:.2} GiB + {PREFLIGHT_SPILL_DISK_MARGIN_GIB:.1} GiB margin = {floor:.2} GiB",
+                    sdir.display()
+                );
+            }
+        }
+        estimate_single_prefix_gib(cfg, k_layers, row_groups)
+    } else {
+        prefix_gib
+    };
     let tail_cpu_gib = estimate_inkling_tail_only_cpu_gib(cfg, k_layers, trainable);
     let (p1_host, p2_host) = two_phase_host_ram_need_gib(
         rep1.is_uma,
@@ -5127,7 +5720,7 @@ fn preflight_vk_two_phase(
         phase1_step_gib,
         phase2_step_gib,
         tail_cpu_gib,
-        prefix_gib,
+        ram_prefix_gib,
     );
     super::sit::preflight_memory_guard(
         &format!("{tag}:phase1-host"),
@@ -5178,9 +5771,14 @@ pub fn run_small_inkling_dual_sit_cli(
     device: &str,
     persist_gib: u64,
     step_gib: u64,
+    prefix_spill_dir: Option<&Path>,
+    keep_prefix_spill: bool,
 ) -> Result<InklingDualSitSummary> {
     if track_r.is_none() && track_d.is_none() {
         bail!("at least one of --track-r or --track-d is required");
+    }
+    if keep_prefix_spill && prefix_spill_dir.is_none() {
+        bail!("--keep-prefix-spill requires --prefix-spill-dir");
     }
     let is_vk = match device {
         "cpu" => false,
@@ -5192,17 +5790,42 @@ pub fn run_small_inkling_dual_sit_cli(
         }
         other => bail!("unsupported device {other:?}; expected cpu or vk"),
     };
+    if prefix_spill_dir.is_some() && !is_vk {
+        bail!("--prefix-spill-dir requires --device vk");
+    }
     let pre_cfg = read_inkling_config_preflight(model_dir)?;
     cfg.validate(&pre_cfg)?;
+    let freeze_r = cfg.reasoning_frozen();
+    let freeze_d = cfg.deterministic_frozen();
+    if freeze_r && track_d.is_none() {
+        bail!("--freeze-reasoning / --lr-reasoning 0 requires --track-d");
+    }
+    if freeze_d && track_r.is_none() {
+        bail!("--lr-deterministic 0 requires --track-r");
+    }
     let tok = load_optional_tokenizer(model_dir)?;
     let vocab = pre_cfg.unpadded_vocab_size;
-    let r_rows = match track_r {
-        Some(p) => load_inkling_dual_rows(p, FinalBranch::Reasoning, tok.as_ref(), cfg.max_seq, vocab)?,
-        None => Vec::new(),
+    let r_rows = if freeze_r {
+        if track_r.is_some() {
+            eprintln!("small-inkling-dual-sit: Final 1 (reasoning) frozen (lr_reasoning=0); skipping Track R load, Phase 1 prefix precompute, and Phase 2 optimizer");
+        }
+        Vec::new()
+    } else {
+        match track_r {
+            Some(p) => load_inkling_dual_rows(p, FinalBranch::Reasoning, tok.as_ref(), cfg.max_seq, vocab)?,
+            None => Vec::new(),
+        }
     };
-    let d_rows = match track_d {
-        Some(p) => load_inkling_dual_rows(p, FinalBranch::Deterministic, tok.as_ref(), cfg.max_seq, vocab)?,
-        None => Vec::new(),
+    let d_rows = if freeze_d {
+        if track_d.is_some() {
+            eprintln!("small-inkling-dual-sit: Final 2 (deterministic) frozen (lr_deterministic=0); skipping Track D load, Phase 1 prefix precompute, and Phase 2 optimizer");
+        }
+        Vec::new()
+    } else {
+        match track_d {
+            Some(p) => load_inkling_dual_rows(p, FinalBranch::Deterministic, tok.as_ref(), cfg.max_seq, vocab)?,
+            None => Vec::new(),
+        }
     };
 
     if is_vk {
@@ -5227,6 +5850,10 @@ pub fn run_small_inkling_dual_sit_cli(
         let d_active = &d_rows[..d_unique];
 
         let phase1_step_gib = step_gib.min(6).max(2);
+        let spill_guard = match prefix_spill_dir {
+            Some(dir) => Some(SpillRunGuard::create(dir, model_dir, Some(out_dir), keep_prefix_spill)?),
+            None => None,
+        };
         preflight_vk_two_phase(
             "small-inkling-dual-sit",
             &pre_cfg,
@@ -5236,6 +5863,7 @@ pub fn run_small_inkling_dual_sit_cli(
             persist_gib,
             phase1_step_gib,
             step_gib,
+            spill_guard.as_ref().map(SpillRunGuard::path),
         )?;
 
         let mut pref_groups = precompute_vk_prefixes(
@@ -5247,6 +5875,7 @@ pub fn run_small_inkling_dual_sit_cli(
             cfg.loop_passes,
             persist_gib,
             phase1_step_gib,
+            spill_guard.as_ref().map(SpillRunGuard::path),
         )?;
         let d_prefs = pref_groups.pop().unwrap_or_default();
         let r_prefs = pref_groups.pop().unwrap_or_default();
@@ -5268,7 +5897,7 @@ pub fn run_small_inkling_dual_sit_cli(
         dev.record = true;
         let mut tape = Tape::new(dev);
         let dual = InklingDualFinalBody::from_body(&mut tape, body, cfg.k_layers, true)?;
-        run_inkling_dual_sit_with_prefixes(
+        let summary = run_inkling_dual_sit_with_entries(
             &mut tape,
             &dual,
             r_active,
@@ -5277,7 +5906,9 @@ pub fn run_small_inkling_dual_sit_cli(
             Some(&d_prefs),
             cfg,
             Some(out_dir),
-        )
+        )?;
+        drop(spill_guard);
+        Ok(summary)
     } else {
         let cpu_est = estimate_inkling_cpu_gib(&pre_cfg, cfg.k_layers, true);
         super::sit::preflight_memory_guard("small-inkling-dual-sit", persist_gib, step_gib, false, cpu_est)?;
@@ -5304,9 +5935,14 @@ pub fn run_small_inkling_eval_cli(
     device: &str,
     persist_gib: u64,
     step_gib: u64,
+    prefix_spill_dir: Option<&Path>,
+    keep_prefix_spill: bool,
 ) -> Result<InklingDualEvalReport> {
     if loop_passes == 0 {
         bail!("small-inkling-eval: --loop-passes must be >= 1, got 0");
+    }
+    if keep_prefix_spill && prefix_spill_dir.is_none() {
+        bail!("--keep-prefix-spill requires --prefix-spill-dir");
     }
     let is_vk = match device {
         "cpu" => false,
@@ -5318,6 +5954,9 @@ pub fn run_small_inkling_eval_cli(
         }
         other => bail!("unsupported device {other:?}; expected cpu or vk"),
     };
+    if prefix_spill_dir.is_some() && !is_vk {
+        bail!("--prefix-spill-dir requires --device vk");
+    }
     let pre_cfg = read_inkling_config_preflight(model_dir)?;
     if !(1..=2).contains(&k_layers) || k_layers >= pre_cfg.num_hidden_layers {
         bail!(
@@ -5344,6 +5983,10 @@ pub fn run_small_inkling_eval_cli(
 
     if is_vk {
         let phase1_step_gib = step_gib.min(6).max(2);
+        let spill_guard = match prefix_spill_dir {
+            Some(dir) => Some(SpillRunGuard::create(dir, model_dir, None, keep_prefix_spill)?),
+            None => None,
+        };
         preflight_vk_two_phase(
             "small-inkling-eval",
             &pre_cfg,
@@ -5353,6 +5996,7 @@ pub fn run_small_inkling_eval_cli(
             persist_gib,
             phase1_step_gib,
             step_gib,
+            spill_guard.as_ref().map(SpillRunGuard::path),
         )?;
 
         let mut pref_groups = precompute_vk_prefixes(
@@ -5364,6 +6008,7 @@ pub fn run_small_inkling_eval_cli(
             loop_passes,
             persist_gib,
             phase1_step_gib,
+            spill_guard.as_ref().map(SpillRunGuard::path),
         )?;
         let prefs = pref_groups.pop().unwrap_or_default();
 
@@ -5386,7 +6031,7 @@ pub fn run_small_inkling_eval_cli(
         if let Some(p) = dual_ckpt {
             load_inkling_dual_safetensors(&mut tape, &dual.exit, p)?;
         }
-        eval_inkling_dual_rows_with_prefixes(
+        let rep = eval_inkling_dual_rows_with_entries(
             &mut tape,
             &dual,
             &rows,
@@ -5394,7 +6039,9 @@ pub fn run_small_inkling_eval_cli(
             branch,
             loop_passes,
             think_id,
-        )
+        )?;
+        drop(spill_guard);
+        Ok(rep)
     } else {
         let cpu_est = estimate_inkling_cpu_gib(&pre_cfg, k_layers, false);
         super::sit::preflight_memory_guard("small-inkling-eval", persist_gib, step_gib, false, cpu_est)?;
@@ -6142,6 +6789,9 @@ pub(crate) mod tests {
         fn eval_decide(&self, _: &SmallDecideRequest, _: &ChartPack) -> Result<SmallDecideEval> {
             Ok(SmallDecideEval::default())
         }
+        fn fixed_loop_passes(&self) -> Option<usize> {
+            self.gen.fixed_loop_passes()
+        }
         fn probe_mode(&self, req: &SmallChatRequest, _: &ChartPack) -> Result<SmallModeProbe> {
             Ok(SmallModeProbe {
                 signals: NanoModeSignals {
@@ -6228,7 +6878,9 @@ pub(crate) mod tests {
         .unwrap();
         let addr = srv.addr();
 
-        // 1. Auto balanced Deterministic K=2 -> populates shared prefix cache (miss #1)
+        let native_k = cfg.loop_num_passes;
+
+        // 1. Auto balanced Deterministic at native K -> populates shared prefix cache (miss #1)
         let (c1, r_det) = http_post_json(
             addr,
             "/v1/chat/completions",
@@ -6236,11 +6888,12 @@ pub(crate) mod tests {
         );
         assert_eq!(c1, 200);
         assert_eq!(r_det["final_branch"], "deterministic");
+        assert_eq!(r_det["loop_passes_used"], native_k);
         assert_eq!(gen.prefix_cache_misses(), 1);
         assert_eq!(gen.prefix_cache_hits(), 0);
 
-        // 2. Exact same prompt & K=2 switched to Reasoning (reasoning_effort="low") ->
-        //    ZERO re-prefill (cache hit #1!) and distinct emitted tokens!
+        // 2. Exact same prompt switched to Reasoning (reasoning_effort="low") ->
+        //    pinned to same native K, ZERO re-prefill (cache hit #1!) and distinct emitted tokens!
         let (c2, r_reas) = http_post_json(
             addr,
             "/v1/chat/completions",
@@ -6248,13 +6901,14 @@ pub(crate) mod tests {
         );
         assert_eq!(c2, 200);
         assert_eq!(r_reas["final_branch"], "reasoning");
+        assert_eq!(r_reas["loop_passes_used"], native_k);
         assert_eq!(gen.prefix_cache_misses(), 1);
         assert_eq!(gen.prefix_cache_hits(), 1);
         let det_txt = r_det["choices"][0]["message"]["content"].as_str().unwrap();
         let reas_txt = r_reas["choices"][0]["message"]["content"].as_str().unwrap();
         assert_ne!(det_txt, reas_txt);
 
-        // 3. Different loop_passes (K=3 vs cached K=2) NEVER aliases (miss #2); repeat K=3 hits (hit #2)
+        // 3. explicit_mode="reasoning" on same prompt ALSO pins native K -> ZERO re-prefill (hit #2)!
         let (c3a, r_k3) = http_post_json(
             addr,
             "/v1/chat/completions",
@@ -6262,18 +6916,12 @@ pub(crate) mod tests {
         );
         assert_eq!(c3a, 200);
         assert_eq!(r_k3["final_branch"], "reasoning");
-        assert_eq!(gen.prefix_cache_misses(), 2);
-        assert_eq!(gen.prefix_cache_hits(), 1);
-        let (c3b, _) = http_post_json(
-            addr,
-            "/v1/chat/completions",
-            r#"{"messages":[{"role":"user","content":"same inkling prompt"}],"explicit_mode":"reasoning","max_tokens":4}"#,
-        );
-        assert_eq!(c3b, 200);
-        assert_eq!(gen.prefix_cache_misses(), 2);
+        assert_eq!(r_k3["loop_passes_used"], native_k);
+        assert_eq!(gen.prefix_cache_misses(), 1);
         assert_eq!(gen.prefix_cache_hits(), 2);
 
-        // 4. partner_critic escalation on SIMPLE_K1: Deterministic K=1 -> escalated Reasoning K=3 (escalations == 1)
+        // 4. partner_critic escalation on SIMPLE_K1: BOTH attempt 0 (Deterministic) and escalated
+        //    attempt 1 (Reasoning) run at native K, so escalation reuses prefix cache (ZERO re-prefill!).
         let (c4, r_esc) = http_post_json(
             addr,
             "/v1/chat/completions",
@@ -6282,10 +6930,105 @@ pub(crate) mod tests {
         assert_eq!(c4, 200);
         assert_eq!(r_esc["final_branch"], "reasoning");
         assert_eq!(r_esc["escalations"], 1);
-        assert_eq!(gen.prefix_cache_misses(), 4);
-        assert_eq!(gen.prefix_cache_hits(), 2);
+        assert_eq!(r_esc["loop_passes_used"], native_k * 2);
+        assert_eq!(gen.prefix_cache_misses(), 2);
+        assert_eq!(gen.prefix_cache_hits(), 3);
+
+        // 5. Low-level distinct loop_passes STILL never aliases in InklingSharedPrefixCache
+        let t_k2 = gen
+            .generate_from_ids(vec![1, 2, 3], FinalBranch::Reasoning, 2, 2, false)
+            .unwrap();
+        assert!(!t_k2.prefix_cache_hit);
+        assert_eq!(t_k2.loop_passes, 2);
+        let t_k3 = gen
+            .generate_from_ids(vec![1, 2, 3], FinalBranch::Reasoning, 3, 2, false)
+            .unwrap();
+        assert!(!t_k3.prefix_cache_hit);
+        assert_eq!(t_k3.loop_passes, 3);
+        let t_k3_hit = gen
+            .generate_from_ids(vec![1, 2, 3], FinalBranch::Deterministic, 3, 2, false)
+            .unwrap();
+        assert!(t_k3_hit.prefix_cache_hit);
+        assert_eq!(t_k3_hit.loop_passes, 3);
 
         srv.shutdown();
+    }
+
+    #[test]
+    fn inkling_dual_generator_pins_native_k3_across_both_branches_and_honours_override() {
+        let mut cfg = tiny_inkling_cfg();
+        cfg.loop_num_passes = 3;
+        let body = synthetic_tiny_inkling(&cfg, 888);
+        let tails = InklingDualTailSnapshot::from_body(&body, 2).unwrap();
+
+        // Fail-closed on override_loop_passes == Some(0)
+        assert!(InklingDualGenerator::spawn_with_options(
+            body.clone(),
+            tails.clone(),
+            None,
+            InklingGeneratorOptions {
+                override_loop_passes: Some(0),
+                ..InklingGeneratorOptions::default()
+            },
+        )
+        .is_err());
+
+        // Default generator pins K = cfg.loop_num_passes == 3 even when caller supplies loop_budget=1 or 2
+        let gen = InklingDualGenerator::spawn(body.clone(), tails.clone(), None, 2).unwrap();
+        assert_eq!(gen.effective_loop_passes(), 3);
+        assert_eq!(gen.fixed_loop_passes(), Some(3));
+
+        let req = SmallChatRequest {
+            model: None,
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "Reply with valid JSON only.".into(),
+            }],
+            explicit_mode: FinalMode::Deterministic,
+            reasoning_effort: None,
+            tool_required: false,
+            has_tool_context: false,
+            max_tokens: Some(2),
+            temperature: Some(0.0),
+        };
+        let plan_k1 = ChatTurnPlan {
+            branch: FinalBranch::Deterministic,
+            loop_budget: 1,
+            attempt: 0,
+            auto_routed: true,
+            tool_required: false,
+        };
+        let det = gen.generate_detailed(&req, &plan_k1, false).unwrap();
+        assert_eq!(det.loop_passes, 3);
+        assert!(det.turn.content.contains(":k=3]"));
+
+        // Explicit per-call override works and fails closed on 0
+        let det_ov = gen
+            .generate_detailed_with_loop_passes(&req, &plan_k1, Some(1), false)
+            .unwrap();
+        assert_eq!(det_ov.loop_passes, 1);
+        assert!(det_ov.turn.content.contains(":k=1]"));
+        assert!(gen
+            .generate_detailed_with_loop_passes(&req, &plan_k1, Some(0), false)
+            .is_err());
+
+        // Explicit constructor override_loop_passes: Some(2) pins execution to K = 2
+        let gen_k2 = InklingDualGenerator::spawn_with_options(
+            body,
+            tails,
+            None,
+            InklingGeneratorOptions {
+                default_max_tokens: 2,
+                override_loop_passes: Some(2),
+                ..InklingGeneratorOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(gen_k2.effective_loop_passes(), 2);
+        assert_eq!(gen_k2.fixed_loop_passes(), Some(2));
+        let det2 = gen_k2.generate_detailed(&req, &plan_k1, false).unwrap();
+        assert_eq!(det2.loop_passes, 2);
+        assert!(det2.turn.content.contains(":k=2]"));
     }
 
     #[test]
@@ -6414,6 +7157,8 @@ pub(crate) mod tests {
             "cpu",
             1,
             1,
+            None,
+            false,
         )
         .unwrap_err();
         assert!(err.to_string().contains("loop-passes"), "unexpected err: {err}");
@@ -6603,5 +7348,383 @@ pub(crate) mod tests {
         let (disc_p1, disc_p2) = two_phase_host_ram_need_gib(false, 14, 6, 14, 4.0, 9.0);
         assert!((disc_p1 - 13.0).abs() < 1e-6);
         assert!((disc_p2 - 13.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prefix_spill_roundtrip_is_bit_exact_and_fails_closed_on_corruption() {
+        let td = tempfile::tempdir().unwrap();
+        let pref = PrecomputedPrefix {
+            h: vec![0.0, -0.0, 1.5, -3.25, f32::MIN_POSITIVE, 1e-30],
+            blocks: vec![
+                vec![-1.0, 2.0, 3.0, -4.0, 5.5, -6.25],
+                vec![0.125, -0.25, 0.5, -0.75, 1.0, 2.5],
+            ],
+        };
+        let p = td.path().join("p_000000.pfx");
+        write_prefix_spill_file(&p, &pref).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "spill file must be 0o600, got {:o}", mode);
+        }
+
+        let back = read_prefix_spill_file(&p).unwrap();
+        assert_eq!(back.h.len(), pref.h.len());
+        assert_eq!(back.blocks.len(), pref.blocks.len());
+        for (a, b) in back.h.iter().zip(&pref.h) {
+            assert_eq!(a.to_bits(), b.to_bits(), "h bit mismatch");
+        }
+        for (ba, bb) in back.blocks.iter().zip(&pref.blocks) {
+            for (a, b) in ba.iter().zip(bb) {
+                assert_eq!(a.to_bits(), b.to_bits(), "block bit mismatch");
+            }
+        }
+
+        // Fail closed on mismatched block len at write time
+        let bad_pref = PrecomputedPrefix {
+            h: vec![1.0, 2.0],
+            blocks: vec![vec![1.0]],
+        };
+        assert!(write_prefix_spill_file(&td.path().join("bad.pfx"), &bad_pref).is_err());
+
+        // Fail closed on truncated file
+        let raw = fs::read(&p).unwrap();
+        let trunc = td.path().join("trunc.pfx");
+        fs::write(&trunc, &raw[..raw.len() - 4]).unwrap();
+        assert!(read_prefix_spill_file(&trunc).is_err());
+
+        // Fail closed on trailing garbage
+        let mut extra = raw.clone();
+        extra.push(0xAA);
+        let trailing = td.path().join("trailing.pfx");
+        fs::write(&trailing, &extra).unwrap();
+        assert!(read_prefix_spill_file(&trailing).is_err());
+
+        // Fail closed on bad magic
+        let mut bad_magic = raw.clone();
+        bad_magic[0] = b'X';
+        let p_magic = td.path().join("bad_magic.pfx");
+        fs::write(&p_magic, &bad_magic).unwrap();
+        assert!(read_prefix_spill_file(&p_magic).is_err());
+
+        // Fail closed on unsupported version
+        let mut bad_ver = raw.clone();
+        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+        let p_ver = td.path().join("bad_ver.pfx");
+        fs::write(&p_ver, &bad_ver).unwrap();
+        assert!(read_prefix_spill_file(&p_ver).is_err());
+
+        // MEDIUM-1: Fail closed on NaN / Inf in both write and read
+        let nan_pref = PrecomputedPrefix {
+            h: vec![1.0, f32::NAN],
+            blocks: vec![vec![0.0, 1.0]],
+        };
+        assert!(write_prefix_spill_file(&td.path().join("nan.pfx"), &nan_pref).is_err());
+        let inf_pref = PrecomputedPrefix {
+            h: vec![1.0, 2.0],
+            blocks: vec![vec![0.0, f32::INFINITY]],
+        };
+        assert!(write_prefix_spill_file(&td.path().join("inf.pfx"), &inf_pref).is_err());
+
+        let mut corrupt_nan = raw.clone();
+        corrupt_nan[24..28].copy_from_slice(&f32::NAN.to_le_bytes());
+        let p_nan = td.path().join("corrupt_nan.pfx");
+        fs::write(&p_nan, &corrupt_nan).unwrap();
+        assert!(read_prefix_spill_file(&p_nan).is_err());
+
+        let mut corrupt_inf = raw;
+        corrupt_inf[24..28].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        let p_inf = td.path().join("corrupt_inf.pfx");
+        fs::write(&p_inf, &corrupt_inf).unwrap();
+        assert!(read_prefix_spill_file(&p_inf).is_err());
+    }
+
+    #[test]
+    fn prefix_spill_dual_sit_matches_ram_bit_for_bit_and_cleans_up_guard() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("src");
+        super::super::inkling_adapt::tests::build_synthetic_inkling_dir(&src).unwrap();
+        let body = open_inkling_body(&src, None, None).unwrap();
+        let row_r = TokenizedRow { ids: vec![1, 2, 3, 4, 5, 6], lo: 3, weight: 1.0 };
+        let row_d = TokenizedRow { ids: vec![1, 2, 3, 7, 8, 9], lo: 3, weight: 1.0 };
+
+        let mut tp_ref = Tape::new(CpuDevice::<f32>::new());
+        let dual_ref = InklingDualFinalBody::from_body(&mut tp_ref, body.clone(), 1, true).unwrap();
+        let (hr, br) = dual_ref.forward_shared_prefix(&row_r.ids[..row_r.ids.len() - 1], 2).unwrap();
+        let (hd, bd) = dual_ref.forward_shared_prefix(&row_d.ids[..row_d.ids.len() - 1], 2).unwrap();
+        let pref_r = PrecomputedPrefix { h: hr, blocks: br };
+        let pref_d = PrecomputedPrefix { h: hd, blocks: bd };
+
+        // HIGH-1: Guard refuses spill dir overlapping model_dir or out_dir BEFORE creating any dir
+        let out_overlap = td.path().join("out_overlap");
+        assert!(SpillRunGuard::create(&src, &src, Some(&out_overlap), false).is_err());
+        assert!(SpillRunGuard::create(&src.join("sub"), &src, Some(&out_overlap), false).is_err());
+        assert!(!src.join("sub").exists(), "refused spill dir must NOT be created inside model_dir");
+        assert!(SpillRunGuard::create(&out_overlap, &src, Some(&out_overlap), false).is_err());
+        assert!(SpillRunGuard::create(&out_overlap.join("nested"), &src, Some(&out_overlap), false).is_err());
+        assert!(!out_overlap.exists(), "refused spill dir must NOT be created inside out_dir");
+
+        // MEDIUM-2: Fail closed when --prefix-spill-dir is passed with --device cpu
+        let spill_root = td.path().join("spill");
+        let cpu_eval_err = run_small_inkling_eval_cli(
+            &src,
+            None,
+            None,
+            None,
+            Path::new("/nonexistent.jsonl"),
+            FinalBranch::Deterministic,
+            1,
+            2,
+            32,
+            "cpu",
+            1,
+            1,
+            Some(&spill_root),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            cpu_eval_err.to_string().contains("--prefix-spill-dir requires --device vk"),
+            "unexpected err: {cpu_eval_err}"
+        );
+        let cpu_sit_err = run_small_inkling_dual_sit_cli(
+            &src,
+            None,
+            None,
+            Some(Path::new("/nonexistent_r.jsonl")),
+            None,
+            &td.path().join("cpu_sit_out"),
+            &InklingDualSitConfig::default(),
+            "cpu",
+            1,
+            1,
+            Some(&spill_root),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            cpu_sit_err.to_string().contains("--prefix-spill-dir requires --device vk"),
+            "unexpected err: {cpu_sit_err}"
+        );
+
+        // Spill to RAII guard dir
+        let guard = SpillRunGuard::create(&spill_root, &src, Some(&td.path().join("out_ok")), false).unwrap();
+        let run_dir = guard.path().to_path_buf();
+        let p_r = run_dir.join("p_r.pfx");
+        let p_d = run_dir.join("p_d.pfx");
+        write_prefix_spill_file(&p_r, &pref_r).unwrap();
+        write_prefix_spill_file(&p_d, &pref_d).unwrap();
+
+        let cfg = InklingDualSitConfig {
+            k_layers: 1,
+            loop_passes: 2,
+            lr_reasoning: 1e-3,
+            lr_deterministic: 1e-3,
+            wd: 0.0,
+            grad_accum: 1,
+            max_grad_norm: 1.0,
+            warmup_steps: 1,
+            total_steps: 2,
+            max_seq: 32,
+            checkpoint: false,
+        };
+
+        let out_ram = td.path().join("out_ram");
+        let sum_ram = run_inkling_dual_sit_with_entries(
+            &mut tp_ref,
+            &dual_ref,
+            std::slice::from_ref(&row_r),
+            std::slice::from_ref(&row_d),
+            Some(&[PrefixEntry::Ram(Arc::new(pref_r.clone()))]),
+            Some(&[PrefixEntry::Ram(Arc::new(pref_d.clone()))]),
+            &cfg,
+            Some(&out_ram),
+        )
+        .unwrap();
+
+        let mut tp_spill = Tape::new(CpuDevice::<f32>::new());
+        let dual_spill = InklingDualFinalBody::from_body(&mut tp_spill, body, 1, true).unwrap();
+        let out_spill = td.path().join("out_spill");
+        let sum_spill = run_inkling_dual_sit_with_entries(
+            &mut tp_spill,
+            &dual_spill,
+            std::slice::from_ref(&row_r),
+            std::slice::from_ref(&row_d),
+            Some(&[PrefixEntry::Spilled(p_r.clone())]),
+            Some(&[PrefixEntry::Spilled(p_d.clone())]),
+            &cfg,
+            Some(&out_spill),
+        )
+        .unwrap();
+
+        assert_eq!(sum_ram.mean_ce_reasoning.to_bits(), sum_spill.mean_ce_reasoning.to_bits());
+        assert_eq!(
+            sum_ram.mean_ce_deterministic.to_bits(),
+            sum_spill.mean_ce_deterministic.to_bits()
+        );
+        // Saved safetensors weights match bit-for-bit for every tensor (independent of header map key order)
+        let b_ram = fs::read(out_ram.join("dual_final_inkling.safetensors")).unwrap();
+        let b_spill = fs::read(out_spill.join("dual_final_inkling.safetensors")).unwrap();
+        let st_ram = SafeTensors::deserialize(&b_ram).unwrap();
+        let st_spill = SafeTensors::deserialize(&b_spill).unwrap();
+        assert_eq!(st_ram.len(), st_spill.len());
+        for (name, t_ram) in st_ram.tensors() {
+            let t_spill = st_spill.tensor(&name).unwrap();
+            assert_eq!(t_ram.shape(), t_spill.shape(), "shape mismatch on {name}");
+            assert_eq!(t_ram.dtype(), t_spill.dtype(), "dtype mismatch on {name}");
+            assert_eq!(t_ram.data(), t_spill.data(), "bit mismatch on {name}");
+        }
+
+        // Eval parity (RAM vs Spilled)
+        let ev_ram = eval_inkling_dual_rows_with_entries(
+            &mut tp_ref,
+            &dual_ref,
+            std::slice::from_ref(&row_d),
+            Some(&[PrefixEntry::Ram(Arc::new(pref_d))]),
+            FinalBranch::Deterministic,
+            2,
+            None,
+        )
+        .unwrap();
+        let ev_spill = eval_inkling_dual_rows_with_entries(
+            &mut tp_spill,
+            &dual_spill,
+            std::slice::from_ref(&row_d),
+            Some(&[PrefixEntry::Spilled(p_d)]),
+            FinalBranch::Deterministic,
+            2,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ev_ram.mean_nll.to_bits(), ev_spill.mean_nll.to_bits());
+
+        // Drop cleans up run_dir automatically
+        assert!(run_dir.is_dir());
+        drop(guard);
+        assert!(!run_dir.exists(), "SpillRunGuard must remove run dir on drop");
+
+        // keep=true preserves run_dir on drop
+        let guard_keep = SpillRunGuard::create(&spill_root, &src, None, true).unwrap();
+        let kept_dir = guard_keep.path().to_path_buf();
+        drop(guard_keep);
+        assert!(kept_dir.is_dir(), "keep=true must preserve spill run dir");
+
+        // Verify spilled host-RAM math fits 16 GiB discrete workstation
+        let (p1_spill, p2_spill) = two_phase_host_ram_need_gib(false, 12, 6, 12, 5.5, 0.05);
+        assert!(p1_spill + 8.0 < 16.0 && p2_spill + 8.0 < 16.0);
+    }
+
+    #[test]
+    fn inkling_dual_sit_freeze_reasoning_keeps_final1_bit_identical_and_trains_final2() {
+        let cfg = tiny_inkling_cfg();
+        let body = synthetic_tiny_inkling(&cfg, 4242);
+        let r_row = TokenizedRow { ids: vec![1, 2, 3, 4, 5, 6], lo: 3, weight: 1.0 };
+        let d_row = TokenizedRow { ids: vec![1, 2, 3, 7, 8, 9], lo: 3, weight: 1.0 };
+
+        let mut tape = Tape::new(CpuDevice::<f32>::new());
+        let dual = InklingDualFinalBody::from_body(&mut tape, body.clone(), 2, true).unwrap();
+
+        // Snapshot EVERY Final 1 (Reasoning) parameter bit-for-bit before training
+        let r_before: Vec<Vec<u64>> = dual
+            .exit
+            .branch_params(FinalBranch::Reasoning)
+            .iter()
+            .map(|p| tape.read(p).unwrap().into_iter().map(f64::to_bits).collect())
+            .collect();
+        let d_before: Vec<Vec<u64>> = dual
+            .exit
+            .branch_params(FinalBranch::Deterministic)
+            .iter()
+            .map(|p| tape.read(p).unwrap().into_iter().map(f64::to_bits).collect())
+            .collect();
+
+        // Both lr == 0 fails closed
+        let bad_both = InklingDualSitConfig {
+            k_layers: 2,
+            loop_passes: 2,
+            lr_reasoning: 0.0,
+            lr_deterministic: 0.0,
+            ..InklingDualSitConfig::default()
+        };
+        assert!(bad_both.validate(&cfg).is_err());
+
+        // Frozen Reasoning with empty Track D fails closed
+        let freeze_cfg = InklingDualSitConfig {
+            k_layers: 2,
+            loop_passes: 2,
+            lr_reasoning: 0.0,
+            lr_deterministic: 5e-2,
+            grad_accum: 1,
+            warmup_steps: 1,
+            total_steps: 4,
+            checkpoint: false,
+            ..InklingDualSitConfig::default()
+        };
+        assert!(freeze_cfg.reasoning_frozen());
+        assert!(!freeze_cfg.deterministic_frozen());
+        assert!(run_inkling_dual_sit(&mut tape, &dual, &[r_row.clone()], &[], &freeze_cfg, None).is_err());
+
+        let out_dir = std::env::temp_dir().join(format!(
+            "inkling-freeze-r-{}-{}",
+            std::process::id(),
+            INKLING_DUAL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Even with non-empty r_rows supplied, lr_reasoning=0 skips Track R completely and saves bit-identical Final 1
+        let sum = run_inkling_dual_sit(
+            &mut tape,
+            &dual,
+            &[r_row],
+            &[d_row],
+            &freeze_cfg,
+            Some(&out_dir),
+        )
+        .unwrap();
+        assert!(sum.reasoning_frozen);
+        assert_eq!(sum.reasoning_steps, 0);
+        assert_eq!(sum.reasoning_rows, 0);
+        assert_eq!(sum.mean_ce_reasoning, 0.0);
+        assert_eq!(sum.deterministic_steps, 4);
+        assert_eq!(sum.deterministic_rows, 4);
+        assert!(sum.mean_ce_deterministic.is_finite());
+
+        // Verify Final 1 is BIT-IDENTICAL in tape and Final 2 moved cleanly
+        let r_after: Vec<Vec<u64>> = dual
+            .exit
+            .branch_params(FinalBranch::Reasoning)
+            .iter()
+            .map(|p| tape.read(p).unwrap().into_iter().map(f64::to_bits).collect())
+            .collect();
+        assert_eq!(r_before, r_after, "Frozen Final 1 parameters must remain bit-identical");
+
+        let d_after: Vec<Vec<u64>> = dual
+            .exit
+            .branch_params(FinalBranch::Deterministic)
+            .iter()
+            .map(|p| tape.read(p).unwrap().into_iter().map(f64::to_bits).collect())
+            .collect();
+        assert_ne!(d_before, d_after, "Active Final 2 parameters must train when Final 1 is frozen");
+
+        // Verify saved safetensors checkpoint round-trips Final 1 bit-identical to base body
+        let ckpt_path = out_dir.join("dual_final_inkling.safetensors");
+        let base_snap = InklingDualTailSnapshot::from_body(&body, 2).unwrap();
+        let saved_snap = load_inkling_dual_snapshot(&body, 2, &ckpt_path).unwrap();
+        assert_eq!(
+            base_snap.reasoning.norm.to_f32(),
+            saved_snap.reasoning.norm.to_f32(),
+            "Saved Final 1 norm must match base model bit-for-bit"
+        );
+        assert_eq!(
+            base_snap.reasoning.final_query.to_f32(),
+            saved_snap.reasoning.final_query.to_f32(),
+            "Saved Final 1 final_query must match base model bit-for-bit"
+        );
+        assert_ne!(
+            base_snap.deterministic.norm.to_f32(),
+            saved_snap.deterministic.norm.to_f32(),
+            "Saved Final 2 norm must reflect trained divergence"
+        );
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }
