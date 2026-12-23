@@ -57,11 +57,13 @@ pub use cli::{
 };
 pub use config::{GlimmerConfig, LayerKind};
 pub use exl3::{
-    dequant_q6_k, dequantize_matrix_exl3, evaluate_mixa_kld_witness, plan_muse_glimmer_mixa,
-    quant_q6_k, quantize_matrix_exl3, rotate_hessian_had, rotate_weight_had,
-    run_exl3_hessian_cli, run_exl3_quant_cli, unrotate_weight_had, GlimmerExl3HessianCli,
-    GlimmerExl3QuantCli, MixABitPlan, MixAKind, DEFAULT_BTX3_MIXA_TARGET_BPW,
-    DEFAULT_DENSE_MIXA_TARGET_BPW, HARD_SUB3_BPW_CEILING,
+    dequant_q6_k, dequantize_matrix_exl3, dequantize_matrix_exl3_i8, evaluate_mixa_kld_witness,
+    exl3_i8_pair_decode, exl3_i8_suh_tag, plan_muse_glimmer_mixa, plan_muse_glimmer_mixa_with,
+    quant_q6_k, quantize_matrix_exl3, quantize_matrix_exl3_i8_opts, rotate_hessian_had,
+    rotate_weight_had, run_exl3_hessian_cli, run_exl3_quant_cli, unrotate_weight_had,
+    GlimmerExl3HessianCli, GlimmerExl3QuantCli, KlSensitivityTable, MixABitPlan, MixABitPlanMode,
+    MixAKind, MixAPlanOptions, DEFAULT_BTX3_MIXA_TARGET_BPW, DEFAULT_DENSE_MIXA_TARGET_BPW,
+    EXL3_I8_L_BITS, EXL3_I8_MAGIC, HARD_SUB3_BPW_CEILING,
 };
 pub use litetree::{
     collect_litetree_samples_from_cache, eval_litetree_metrics, load_samples_jsonl,

@@ -69,6 +69,15 @@ pub const EXL3_T16_MCG_MULT: u32 = 0x3A2F_5C91;
 pub const EXL3_TILE_DIM: usize = 16;
 pub const EXL3_TILE_ELEMS: usize = EXL3_TILE_DIM * EXL3_TILE_DIM; // 256
 pub const EXL3_TILE_PAIRS: usize = EXL3_TILE_ELEMS / 2; // 128
+/// `Mix-A-I8` (`EXL3I8\0\0`) constants: fixed 12-bit Zero-LUT Irwin-Hall codebook & `K_SUPER=8` tiles.
+pub const EXL3_I8_MAGIC: &[u8; 8] = b"EXL3I8\0\0";
+pub const EXL3_I8_L_BITS: u8 = 12;
+pub const EXL3_I8_KSUP_TILES: usize = 8;
+pub const EXL3_I8_KSUP_IN: usize = EXL3_TILE_DIM * EXL3_I8_KSUP_TILES; // 128
+pub const EXL3_I8_KSUP_ELEMS: usize = EXL3_TILE_ELEMS * EXL3_I8_KSUP_TILES; // 2048
+/// Analytical variance (`1060.5`) and std (`32.5653189759...`) of the 6-field weighted Irwin-Hall `int8_t` decode.
+pub const EXL3_I8_VAR: f64 = 1060.5;
+pub const EXL3_I8_STD: f64 = 32.565_318_975_9;
 
 #[inline]
 pub fn align_up_pad(dim: usize, pad_blk: usize) -> usize {
@@ -141,6 +150,15 @@ pub struct GlimmerExl3QuantCli {
     /// Trellis shift-register window bits `L` (`8..=16`; `16` = full `65,536` transitions/pair, `12` = fast `4,096` transitions/pair)
     #[arg(long, default_value_t = 16)]
     pub trellis_l: u8,
+    /// Bit-allocation strategy: `inverted-bell` (default, `watt` 52L sensitivity law) or `u-shape` (legacy)
+    #[arg(long, default_value = "inverted-bell")]
+    pub bit_plan: String,
+    /// Optional external 209-unit per-tensor KL JSON table from `watt` (`2pt-fp32 t2p5_t5`)
+    #[arg(long)]
+    pub kl_table: Option<PathBuf>,
+    /// Use native integer `EXL3I8\0\0` (`Mix-A-I8`: Zero-LUT 6-field Irwin-Hall `int8_t` pairs, `K_SUPER=8`, FP32 row scale refit)
+    #[arg(long)]
+    pub mixa_i8: bool,
     /// Exact closed tail-biting M-beam survivor count for `L=16` Viterbi (`0` = exhaustive `2^L`; `256` = full `65,536`-codebook fidelity at `8x` exhaustive speed)
     #[arg(long, default_value_t = 256)]
     pub trellis_beam: usize,
@@ -837,34 +855,78 @@ pub fn t16_codebook_lookup(trans_idx: usize, l_bits: u8) -> (f32, f32) {
     t16_pair_codebook()[idx16]
 }
 
+/// Pack `128` `b_bits`-wide symbols directly into `dst` (`16 * b_bits` bytes, no scale header).
+#[inline]
+pub fn pack_syms_into(dst: &mut [u8], syms: &[u8; EXL3_TILE_PAIRS], b_bits: u8) {
+    let payload_bytes = (EXL3_TILE_PAIRS * (b_bits as usize)) / 8;
+    debug_assert_eq!(dst.len(), payload_bytes);
+    dst.fill(0);
+    let mask = (1u32 << b_bits) - 1;
+    let mut bit_pos = 0usize;
+    for &s in syms.iter() {
+        let val = (s as u32) & mask;
+        let byte_idx = bit_pos >> 3;
+        let bit_off = bit_pos & 7;
+        let cur = u32::from_le_bytes([
+            dst[byte_idx],
+            *dst.get(byte_idx + 1).unwrap_or(&0),
+            *dst.get(byte_idx + 2).unwrap_or(&0),
+            0,
+        ]) | (val << bit_off);
+        let le = cur.to_le_bytes();
+        dst[byte_idx] = le[0];
+        if byte_idx + 1 < dst.len() {
+            dst[byte_idx + 1] = le[1];
+        }
+        if byte_idx + 2 < dst.len() {
+            dst[byte_idx + 2] = le[2];
+        }
+        bit_pos += b_bits as usize;
+    }
+}
+
+/// Unpack `128` `b_bits`-wide symbols from `payload` (`16 * b_bits` bytes, no scale header).
+#[inline]
+pub fn unpack_syms_from(payload: &[u8], b_bits: u8) -> [usize; EXL3_TILE_PAIRS] {
+    let b = b_bits as usize;
+    let payload_bytes = (EXL3_TILE_PAIRS * b) / 8;
+    assert_eq!(payload.len(), payload_bytes);
+    let sym_mask = (1usize << b) - 1;
+    let mut syms = [0usize; EXL3_TILE_PAIRS];
+    for p in 0..EXL3_TILE_PAIRS {
+        let bit_pos = p * b;
+        let byte_idx = bit_pos >> 3;
+        let bit_off = bit_pos & 7;
+        let raw = u32::from_le_bytes([
+            payload[byte_idx],
+            *payload.get(byte_idx + 1).unwrap_or(&0),
+            *payload.get(byte_idx + 2).unwrap_or(&0),
+            0,
+        ]);
+        syms[p] = ((raw >> bit_off) as usize) & sym_mask;
+    }
+    syms
+}
+
+/// Reconstruct the exact tail-biting shift-register state from trailing symbols of a 128-pair tile.
+#[inline]
+fn tail_biting_init_state(syms: &[usize; EXL3_TILE_PAIRS], b: usize, s_bits: usize) -> usize {
+    let s_mask = (1usize << s_bits) - 1;
+    let needed_warmup = s_bits.div_ceil(b) + 1;
+    let mut state = 0usize;
+    for &sym in &syms[EXL3_TILE_PAIRS - needed_warmup..] {
+        state = ((state << b) | sym) & s_mask;
+    }
+    state
+}
+
 /// Pack `128` `b_bits`-wide symbols (`b_bits = 2*K in {4, 5, 6, 7, 8}`) + FP16 scale into
 /// `2 + 16 * b_bits` bytes (`66, 82, 98, 114, 130` bytes per 256-weight tile).
 pub fn pack_trellis_tile(scale: f16, syms: &[u8; EXL3_TILE_PAIRS], b_bits: u8) -> Vec<u8> {
     let payload_bytes = (EXL3_TILE_PAIRS * (b_bits as usize)) / 8;
     let mut out = vec![0u8; 2 + payload_bytes];
     out[0..2].copy_from_slice(&scale.to_le_bytes());
-    let mask = (1u32 << b_bits) - 1;
-    let mut bit_pos = 0usize;
-    for &s in syms.iter() {
-        let val = (s as u32) & mask;
-        let byte_idx = 2 + (bit_pos >> 3);
-        let bit_off = bit_pos & 7;
-        let cur = u32::from_le_bytes([
-            out[byte_idx],
-            *out.get(byte_idx + 1).unwrap_or(&0),
-            *out.get(byte_idx + 2).unwrap_or(&0),
-            0,
-        ]) | (val << bit_off);
-        let le = cur.to_le_bytes();
-        out[byte_idx] = le[0];
-        if byte_idx + 1 < out.len() {
-            out[byte_idx + 1] = le[1];
-        }
-        if byte_idx + 2 < out.len() {
-            out[byte_idx + 2] = le[2];
-        }
-        bit_pos += b_bits as usize;
-    }
+    pack_syms_into(&mut out[2..], syms, b_bits);
     out
 }
 
@@ -880,37 +942,417 @@ pub fn unpack_trellis_tile(bytes: &[u8], b_bits: u8, l_bits: u8, out_256: &mut [
         out_256.fill(0.0);
         return;
     }
-    let sym_mask = (1usize << b) - 1;
-    let mut syms = [0usize; EXL3_TILE_PAIRS];
-    let payload = &bytes[2..];
-    for p in 0..EXL3_TILE_PAIRS {
-        let bit_pos = p * b;
-        let byte_idx = bit_pos >> 3;
-        let bit_off = bit_pos & 7;
-        let raw = u32::from_le_bytes([
-            payload[byte_idx],
-            *payload.get(byte_idx + 1).unwrap_or(&0),
-            *payload.get(byte_idx + 2).unwrap_or(&0),
-            0,
-        ]);
-        syms[p] = ((raw >> bit_off) as usize) & sym_mask;
-    }
-
-    // Reconstruct the exact tail-biting `s_bits = l - b` shift-register state from the trailing pairs!
+    let syms = unpack_syms_from(&bytes[2..], b_bits);
     let s_bits = l - b;
     let s_mask = (1usize << s_bits) - 1;
-    let needed_warmup = s_bits.div_ceil(b) + 1;
-    let mut state = 0usize;
-    for p in (EXL3_TILE_PAIRS - needed_warmup)..EXL3_TILE_PAIRS {
-        state = ((state << b) | syms[p]) & s_mask;
-    }
-    for p in 0..EXL3_TILE_PAIRS {
-        let trans = (state << b) | syms[p];
+    let mut state = tail_biting_init_state(&syms, b, s_bits);
+    for (p, &sym) in syms.iter().enumerate() {
+        let trans = (state << b) | sym;
         let (g0, g1) = t16_codebook_lookup(trans, l_bits);
         out_256[2 * p] = g0 * scale;
         out_256[2 * p + 1] = g1 * scale;
         state = trans & s_mask;
     }
+}
+
+/// Exact cross-platform Zero-LUT 6-field weighted Irwin-Hall `int8_t` pair decode (`[-119..+119]`).
+/// Symmetric, mean = 0, analytical variance = `1060.5` (`std = 32.5653189759`).
+/// Matches Annul HIP / CUDA / Metal MSL integer arithmetic bit-for-bit.
+#[inline]
+pub fn exl3_i8_pair_decode(idx12: u32) -> (i8, i8) {
+    let masked = idx12 & 0xFFFu32;
+    let mut h0 = (masked ^ 0xA53u32).wrapping_mul(0x9E37_79B1u32);
+    h0 ^= h0 >> 15;
+    h0 = h0.wrapping_mul(0x85EB_CA77u32);
+    let q0 = (7 * ((h0 & 7) + ((h0 >> 3) & 7)) as i32
+        + 6 * (((h0 >> 6) & 7) + ((h0 >> 9) & 7)) as i32
+        + 4 * (((h0 >> 12) & 7) + ((h0 >> 15) & 7)) as i32
+        - 119) as i8;
+
+    let mut h1 = (masked ^ 0x5CAu32).wrapping_mul(0xC2B2_AE3Du32);
+    h1 ^= h1 >> 15;
+    h1 = h1.wrapping_mul(0x27D4_EB2Fu32);
+    let q1 = (7 * ((h1 & 7) + ((h1 >> 3) & 7)) as i32
+        + 6 * (((h1 >> 6) & 7) + ((h1 >> 9) & 7)) as i32
+        + 4 * (((h1 >> 12) & 7) + ((h1 >> 15) & 7)) as i32
+        - 119) as i8;
+    (q0, q1)
+}
+
+/// Cached 4,096-entry SoA `(q0 as f32, q1 as f32)` table for fast SIMD `EXL3I8` Viterbi encoding.
+fn exl3_i8_soa_codebook() -> &'static (Vec<f32>, Vec<f32>) {
+    static CB: OnceLock<(Vec<f32>, Vec<f32>)> = OnceLock::new();
+    CB.get_or_init(|| {
+        let n = 1usize << (EXL3_I8_L_BITS as usize);
+        let mut g0 = Vec::with_capacity(n);
+        let mut g1 = Vec::with_capacity(n);
+        for tr in 0..n {
+            let (q0, q1) = exl3_i8_pair_decode(tr as u32);
+            g0.push(q0 as f32);
+            g1.push(q1 as f32);
+        }
+        (g0, g1)
+    })
+}
+
+/// Zero-LUT `O(1)`-per-pair decoder for one `16x16 = 256`-weight `EXL3I8\0\0` tile bitstream.
+pub fn unpack_trellis_tile_i8(payload: &[u8], d_ksup: f32, b_bits: u8, out_256: &mut [f32]) {
+    debug_assert_eq!(out_256.len(), EXL3_TILE_ELEMS);
+    if d_ksup == 0.0 {
+        out_256.fill(0.0);
+        return;
+    }
+    let b = b_bits as usize;
+    let s_bits = (EXL3_I8_L_BITS as usize) - b;
+    let s_mask = (1usize << s_bits) - 1;
+    let syms = unpack_syms_from(payload, b_bits);
+    let mut state = tail_biting_init_state(&syms, b, s_bits);
+    for (p, &sym) in syms.iter().enumerate() {
+        let trans = (state << b) | sym;
+        let (q0, q1) = exl3_i8_pair_decode(trans as u32);
+        out_256[2 * p] = (q0 as f32) * d_ksup;
+        out_256[2 * p + 1] = (q1 as f32) * d_ksup;
+        state = trans & s_mask;
+    }
+}
+
+/// Shared deterministic input `suh` tag for `EXL3I8\0\0` so Annul's `prep_x_pair` runs 1 FWHT-128
+/// per `(attn_q, attn_gate)` and `(ffn_gate, ffn_up)` projection pair.
+pub fn exl3_i8_suh_tag(tensor_tag: &str) -> String {
+    if let Some((prefix, rest)) = tensor_tag.rsplit_once('.') {
+        if let Some((blk_prefix, exp_suf)) = rest.strip_prefix("exp").and_then(|_| {
+            prefix.rsplit_once('.').map(|(p, role)| (p, (role, rest)))
+        }) {
+            let (role, exp) = exp_suf;
+            if let Some((base_p, _)) = blk_prefix.rsplit_once('.') {
+                if role == "ffn_gate_exps" || role == "ffn_up_exps" {
+                    return format!("{base_p}.ffn_in.{exp}.suh");
+                }
+            }
+        }
+    }
+    if let Some(rest) = tensor_tag.strip_prefix("blk.") {
+        if let Some((layer_str, suffix)) = rest.split_once('.') {
+            if suffix == "attn_q.weight" || suffix == "attn_gate.weight" {
+                return format!("blk.{layer_str}.attn_in.suh");
+            }
+            if suffix == "ffn_gate.weight" || suffix == "ffn_up.weight" {
+                return format!("blk.{layer_str}.ffn_in.suh");
+            }
+        }
+    }
+    format!("{tensor_tag}.suh")
+}
+
+/// Shared unit-stride exhaustive tail-biting Viterbi pair step (`cb_g0`, `cb_g1` SoA codebooks).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn viterbi_exhaustive_step_pair(
+    t0: f32,
+    t1: f32,
+    hw0: f32,
+    hw1: f32,
+    b: usize,
+    s_bits: usize,
+    n_states: usize,
+    n_syms: usize,
+    s_mask: usize,
+    cb_g0: &[f32],
+    cb_g1: &[f32],
+    c_cur: &[f32],
+    c_nxt: &mut [f32],
+    bp_out: Option<&mut [u16]>,
+) {
+    const BIG_COST: f32 = 1.0e30f32;
+    if s_bits >= b {
+        let shift_top = s_bits - b;
+        let g0_0 = &cb_g0[0..n_states];
+        let g1_0 = &cb_g1[0..n_states];
+        if let Some(bp) = bp_out {
+            for ns in 0..n_states {
+                let base_c = c_cur[ns >> b];
+                let d0 = t0 - g0_0[ns];
+                let d1 = t1 - g1_0[ns];
+                c_nxt[ns] = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
+                bp[ns] = ns as u16;
+            }
+            for top in 1..n_syms {
+                let st_base = top << shift_top;
+                let tr_base = top << s_bits;
+                let g0_s = &cb_g0[tr_base..tr_base + n_states];
+                let g1_s = &cb_g1[tr_base..tr_base + n_states];
+                for ns in 0..n_states {
+                    let base_c = c_cur[st_base | (ns >> b)];
+                    let d0 = t0 - g0_s[ns];
+                    let d1 = t1 - g1_s[ns];
+                    let c = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
+                    if c < c_nxt[ns] {
+                        c_nxt[ns] = c;
+                        bp[ns] = (tr_base | ns) as u16;
+                    }
+                }
+            }
+        } else {
+            for ns in 0..n_states {
+                let base_c = c_cur[ns >> b];
+                let d0 = t0 - g0_0[ns];
+                let d1 = t1 - g1_0[ns];
+                c_nxt[ns] = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
+            }
+            for top in 1..n_syms {
+                let st_base = top << shift_top;
+                let tr_base = top << s_bits;
+                let g0_s = &cb_g0[tr_base..tr_base + n_states];
+                let g1_s = &cb_g1[tr_base..tr_base + n_states];
+                for ns in 0..n_states {
+                    let base_c = c_cur[st_base | (ns >> b)];
+                    let d0 = t0 - g0_s[ns];
+                    let d1 = t1 - g1_s[ns];
+                    let c = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
+                    if c < c_nxt[ns] {
+                        c_nxt[ns] = c;
+                    }
+                }
+            }
+        }
+    } else {
+        c_nxt.fill(BIG_COST);
+        let mut bp_opt = bp_out;
+        for st in 0..n_states {
+            let base_c = c_cur[st];
+            if base_c >= BIG_COST * 0.5 {
+                continue;
+            }
+            let tr_base = st << b;
+            for sym in 0..n_syms {
+                let tr = tr_base | sym;
+                let d0 = t0 - cb_g0[tr];
+                let d1 = t1 - cb_g1[tr];
+                let c = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
+                let ns = tr & s_mask;
+                if c < c_nxt[ns] {
+                    c_nxt[ns] = c;
+                    if let Some(ref mut bp) = bp_opt {
+                        bp[ns] = tr as u16;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shared exhaustive tail-biting Viterbi backtrack returning `(start_tail_state, num_wg, den_gg)`.
+#[allow(clippy::too_many_arguments)]
+fn viterbi_exhaustive_backtrack(
+    weights_256: &[f32],
+    elem_hw: &[f32; EXL3_TILE_ELEMS],
+    backptr: &[u16],
+    cost_cur: &[f32],
+    tail_state: usize,
+    b: usize,
+    n_states: usize,
+    n_syms: usize,
+    cb_g0: &[f32],
+    cb_g1: &[f32],
+    best_syms: &mut [u8; EXL3_TILE_PAIRS],
+) -> (usize, f64, f64) {
+    const BIG_COST: f32 = 1.0e30f32;
+    let end_state = if cost_cur[tail_state] < BIG_COST * 0.5 {
+        tail_state
+    } else {
+        cost_cur
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    };
+    let mut cur_s = end_state;
+    let mut num_wg = 0.0f64;
+    let mut den_gg = 0.0f64;
+    for p in (0..EXL3_TILE_PAIRS).rev() {
+        let tr = backptr[p * n_states + cur_s] as usize;
+        let sym = tr & (n_syms - 1);
+        best_syms[p] = sym as u8;
+        let g0 = cb_g0[tr] as f64;
+        let g1 = cb_g1[tr] as f64;
+        let hw0 = elem_hw[2 * p] as f64;
+        let hw1 = elem_hw[2 * p + 1] as f64;
+        num_wg += hw0 * (weights_256[2 * p] as f64) * g0
+            + hw1 * (weights_256[2 * p + 1] as f64) * g1;
+        den_gg += hw0 * g0 * g0 + hw1 * g1 * g1;
+        cur_s = tr >> b;
+    }
+    (cur_s, num_wg, den_gg)
+}
+
+/// Reusable scratch buffers for `EXL3I8` `L=12` exhaustive Viterbi encoding (zero per-tile allocations).
+struct ViterbiI8Scratch {
+    backptr: Vec<u16>,
+    cost_cur: Vec<f32>,
+    cost_next: Vec<f32>,
+}
+
+impl ViterbiI8Scratch {
+    fn new(b_bits: u8) -> Self {
+        let b = (b_bits.clamp(4, 8)) as usize;
+        let n_states = 1usize << ((EXL3_I8_L_BITS as usize) - b);
+        Self {
+            backptr: vec![0u16; EXL3_TILE_PAIRS * n_states],
+            cost_cur: vec![0.0f32; n_states],
+            cost_next: vec![0.0f32; n_states],
+        }
+    }
+}
+
+/// Encode one `16x16` tile against the Zero-LUT `EXL3I8` `L=12` `int8_t` pair codebook at fixed `d_ksup`.
+/// Returns `(num_wg, den_gg)` for joint `K_SUPER=8` scale refinement and writes `best_syms`.
+#[allow(clippy::too_many_arguments)]
+fn viterbi_encode_tile_i8_at_scale(
+    weights_256: &[f32; EXL3_TILE_ELEMS],
+    col_hess_diag_16: &[f64],
+    d_ksup: f32,
+    b_bits: u8,
+    tail_state_in: Option<usize>,
+    scratch: &mut ViterbiI8Scratch,
+    best_syms: &mut [u8; EXL3_TILE_PAIRS],
+) -> (usize, f64, f64) {
+    const BIG_COST: f32 = 1.0e30f32;
+    let b = (b_bits.clamp(4, 8)) as usize;
+    let l = EXL3_I8_L_BITS as usize;
+    let s_bits = l - b;
+    let n_states = 1usize << s_bits;
+    let n_syms = 1usize << b;
+    let s_mask = n_states - 1;
+    let (ref cb_g0, ref cb_g1) = *exl3_i8_soa_codebook();
+
+    let mean_d = (col_hess_diag_16.iter().sum::<f64>() / 16.0).max(1e-12);
+    let mut elem_hw = [1.0f32; EXL3_TILE_ELEMS];
+    for r in 0..16 {
+        for c in 0..16 {
+            elem_hw[r * 16 + c] = ((col_hess_diag_16[c] / mean_d) as f32).clamp(0.1, 10.0);
+        }
+    }
+
+    let inv_scale = 1.0f32 / d_ksup.max(1e-12);
+    let tail_state = match tail_state_in {
+        Some(ts) => ts & s_mask,
+        None => {
+            scratch.cost_cur.fill(BIG_COST);
+            scratch.cost_cur[0] = 0.0;
+            for p in (EXL3_TILE_PAIRS - 8)..EXL3_TILE_PAIRS {
+                viterbi_exhaustive_step_pair(
+                    weights_256[2 * p] * inv_scale,
+                    weights_256[2 * p + 1] * inv_scale,
+                    elem_hw[2 * p],
+                    elem_hw[2 * p + 1],
+                    b,
+                    s_bits,
+                    n_states,
+                    n_syms,
+                    s_mask,
+                    cb_g0,
+                    cb_g1,
+                    &scratch.cost_cur,
+                    &mut scratch.cost_next,
+                    None,
+                );
+                std::mem::swap(&mut scratch.cost_cur, &mut scratch.cost_next);
+            }
+            scratch
+                .cost_cur
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        }
+    };
+
+    scratch.cost_cur.fill(BIG_COST);
+    scratch.cost_cur[tail_state] = 0.0;
+    for p in 0..EXL3_TILE_PAIRS {
+        let bp_row = &mut scratch.backptr[p * n_states..(p + 1) * n_states];
+        viterbi_exhaustive_step_pair(
+            weights_256[2 * p] * inv_scale,
+            weights_256[2 * p + 1] * inv_scale,
+            elem_hw[2 * p],
+            elem_hw[2 * p + 1],
+            b,
+            s_bits,
+            n_states,
+            n_syms,
+            s_mask,
+            cb_g0,
+            cb_g1,
+            &scratch.cost_cur,
+            &mut scratch.cost_next,
+            Some(bp_row),
+        );
+        std::mem::swap(&mut scratch.cost_cur, &mut scratch.cost_next);
+    }
+    viterbi_exhaustive_backtrack(
+        weights_256,
+        &elem_hw,
+        &scratch.backptr,
+        &scratch.cost_cur,
+        tail_state,
+        b,
+        n_states,
+        n_syms,
+        cb_g0,
+        cb_g1,
+        best_syms,
+    )
+}
+
+/// Apply inverse block-FWHT along output axis + `diag(svh)` in place:
+/// converts `W_rot = H_out * diag(svh) * W * diag(suh) * H_in` into `W_semi_rot = W * diag(suh) * H_in`.
+fn unrotate_output_had_in_place(w: &mut [f32], out_dim: usize, in_dim: usize, svh: &[f32]) {
+    assert_eq!(w.len(), out_dim * in_dim);
+    assert_eq!(svh.len(), out_dim);
+    let blk_out = hadamard_block_size(out_dim);
+    let w_ptr = w.as_mut_ptr() as usize;
+    let n_workers = crate::glimmer::body::parallel_workers(out_dim * in_dim, out_dim, 65_536);
+
+    if blk_out > 1 {
+        let cols_per = in_dim.div_ceil(n_workers);
+        par_for(n_workers, |wi| {
+            let c0 = wi * cols_per;
+            let c1 = (c0 + cols_per).min(in_dim);
+            let mut col_blk = vec![0.0f32; blk_out];
+            for c in c0..c1 {
+                let mut r0 = 0usize;
+                while r0 < out_dim {
+                    for b in 0..blk_out {
+                        col_blk[b] = unsafe { *(w_ptr as *const f32).add((r0 + b) * in_dim + c) };
+                    }
+                    fwht_in_place_f32(&mut col_blk);
+                    for b in 0..blk_out {
+                        unsafe {
+                            *(w_ptr as *mut f32).add((r0 + b) * in_dim + c) = col_blk[b];
+                        }
+                    }
+                    r0 += blk_out;
+                }
+            }
+        });
+    }
+
+    let rows_per = out_dim.div_ceil(n_workers);
+    par_for(n_workers, |wi| {
+        let r0 = wi * rows_per;
+        let r1 = (r0 + rows_per).min(out_dim);
+        for r in r0..r1 {
+            let sv = svh[r];
+            let row = unsafe {
+                std::slice::from_raw_parts_mut((w_ptr as *mut f32).add(r * in_dim), in_dim)
+            };
+            for v in row.iter_mut() {
+                *v *= sv;
+            }
+        }
+    });
 }
 
 /// Cached Structure-of-Arrays `(g0, g1)` tables per `l_bits in 8..=16` (zero per-tile heap allocation).
@@ -1217,92 +1659,6 @@ pub fn viterbi_encode_tile_t16_opts(
         return (packed, recon);
     }
 
-    // Unit-stride destination-indexed exhaustive trellis step when `s_bits >= b`:
-    // `tr = (top << s_bits) | ns` and `st = (top << (s_bits - b)) | (ns >> b)`.
-    let step_pair = |t0: f32,
-                     t1: f32,
-                     hw0: f32,
-                     hw1: f32,
-                     c_cur: &[f32],
-                     c_nxt: &mut [f32],
-                     bp_out: Option<&mut [u16]>| {
-        if s_bits >= b {
-            let shift_top = s_bits - b;
-            let g0_0 = &cb_g0[0..n_states];
-            let g1_0 = &cb_g1[0..n_states];
-            if let Some(bp) = bp_out {
-                for ns in 0..n_states {
-                    let base_c = c_cur[ns >> b];
-                    let d0 = t0 - g0_0[ns];
-                    let d1 = t1 - g1_0[ns];
-                    c_nxt[ns] = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
-                    bp[ns] = ns as u16;
-                }
-                for top in 1..n_syms {
-                    let st_base = top << shift_top;
-                    let tr_base = top << s_bits;
-                    let g0_s = &cb_g0[tr_base..tr_base + n_states];
-                    let g1_s = &cb_g1[tr_base..tr_base + n_states];
-                    for ns in 0..n_states {
-                        let base_c = c_cur[st_base | (ns >> b)];
-                        let d0 = t0 - g0_s[ns];
-                        let d1 = t1 - g1_s[ns];
-                        let c = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
-                        if c < c_nxt[ns] {
-                            c_nxt[ns] = c;
-                            bp[ns] = (tr_base | ns) as u16;
-                        }
-                    }
-                }
-            } else {
-                for ns in 0..n_states {
-                    let base_c = c_cur[ns >> b];
-                    let d0 = t0 - g0_0[ns];
-                    let d1 = t1 - g1_0[ns];
-                    c_nxt[ns] = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
-                }
-                for top in 1..n_syms {
-                    let st_base = top << shift_top;
-                    let tr_base = top << s_bits;
-                    let g0_s = &cb_g0[tr_base..tr_base + n_states];
-                    let g1_s = &cb_g1[tr_base..tr_base + n_states];
-                    for ns in 0..n_states {
-                        let base_c = c_cur[st_base | (ns >> b)];
-                        let d0 = t0 - g0_s[ns];
-                        let d1 = t1 - g1_s[ns];
-                        let c = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
-                        if c < c_nxt[ns] {
-                            c_nxt[ns] = c;
-                        }
-                    }
-                }
-            }
-        } else {
-            c_nxt.fill(BIG_COST);
-            let mut bp_opt = bp_out;
-            for st in 0..n_states {
-                let base_c = c_cur[st];
-                if base_c >= BIG_COST * 0.5 {
-                    continue;
-                }
-                let tr_base = st << b;
-                for sym in 0..n_syms {
-                    let tr = tr_base | sym;
-                    let d0 = t0 - cb_g0[tr];
-                    let d1 = t1 - cb_g1[tr];
-                    let c = base_c + hw0 * d0 * d0 + hw1 * d1 * d1;
-                    let ns = tr & s_mask;
-                    if c < c_nxt[ns] {
-                        c_nxt[ns] = c;
-                        if let Some(ref mut bp) = bp_opt {
-                            bp[ns] = tr as u16;
-                        }
-                    }
-                }
-            }
-        }
-    };
-
     let mut tail_state = 0usize;
     for pass in 0..2 {
         let scale_q = f16::from_f32(scale_f32).to_f32().max(1e-8);
@@ -1312,11 +1668,18 @@ pub fn viterbi_encode_tile_t16_opts(
             cost_cur.fill(BIG_COST);
             cost_cur[0] = 0.0;
             for p in (EXL3_TILE_PAIRS - 8)..EXL3_TILE_PAIRS {
-                step_pair(
+                viterbi_exhaustive_step_pair(
                     weights_256[2 * p] * inv_scale,
                     weights_256[2 * p + 1] * inv_scale,
                     elem_hw[2 * p],
                     elem_hw[2 * p + 1],
+                    b,
+                    s_bits,
+                    n_states,
+                    n_syms,
+                    s_mask,
+                    cb_g0,
+                    cb_g1,
                     &cost_cur,
                     &mut cost_next,
                     None,
@@ -1335,11 +1698,18 @@ pub fn viterbi_encode_tile_t16_opts(
         cost_cur[tail_state] = 0.0;
         for p in 0..EXL3_TILE_PAIRS {
             let bp_row = &mut backptr[p * n_states..(p + 1) * n_states];
-            step_pair(
+            viterbi_exhaustive_step_pair(
                 weights_256[2 * p] * inv_scale,
                 weights_256[2 * p + 1] * inv_scale,
                 elem_hw[2 * p],
                 elem_hw[2 * p + 1],
+                b,
+                s_bits,
+                n_states,
+                n_syms,
+                s_mask,
+                cb_g0,
+                cb_g1,
                 &cost_cur,
                 &mut cost_next,
                 Some(bp_row),
@@ -1347,33 +1717,20 @@ pub fn viterbi_encode_tile_t16_opts(
             std::mem::swap(&mut cost_cur, &mut cost_next);
         }
 
-        let end_state = if cost_cur[tail_state] < BIG_COST * 0.5 {
-            tail_state
-        } else {
-            cost_cur
-                .iter()
-                .enumerate()
-                .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(i, _)| i)
-                .unwrap_or(0)
-        };
-        let mut cur_s = end_state;
-        let mut num_wg = 0.0f64;
-        let mut den_gg = 0.0f64;
-        for p in (0..EXL3_TILE_PAIRS).rev() {
-            let tr = backptr[p * n_states + cur_s] as usize;
-            let sym = tr & (n_syms - 1);
-            best_syms[p] = sym as u8;
-            let g0 = cb_g0[tr] as f64;
-            let g1 = cb_g1[tr] as f64;
-            let hw0 = elem_hw[2 * p] as f64;
-            let hw1 = elem_hw[2 * p + 1] as f64;
-            num_wg += hw0 * (weights_256[2 * p] as f64) * g0
-                + hw1 * (weights_256[2 * p + 1] as f64) * g1;
-            den_gg += hw0 * g0 * g0 + hw1 * g1 * g1;
-            cur_s = tr >> b;
-        }
-        tail_state = cur_s;
+        let (next_tail, num_wg, den_gg) = viterbi_exhaustive_backtrack(
+            weights_256,
+            &elem_hw,
+            &backptr,
+            &cost_cur,
+            tail_state,
+            b,
+            n_states,
+            n_syms,
+            cb_g0,
+            cb_g1,
+            &mut best_syms,
+        );
+        tail_state = next_tail;
         if den_gg > 1e-12 && num_wg > 0.0 {
             scale_f32 = (num_wg / den_gg) as f32;
         }
@@ -1693,10 +2050,17 @@ pub fn quantize_matrix_exl3_opts(
     })
 }
 
-/// Dequantize a packed `EXL3T16\0` byte slice back to `[out_dim, in_dim]` `f32` in the original weight basis.
+/// Dequantize a packed `EXL3T16\0` or `EXL3I8\0\0` byte slice back to `[out_dim, in_dim]` `f32`
+/// in the original weight basis.
 pub fn dequantize_matrix_exl3(bytes: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
-    if bytes.len() < 24 || &bytes[0..8] != b"EXL3T16\0" {
-        bail!("invalid EXL3T16 header magic");
+    if bytes.len() < 24 {
+        bail!("invalid EXL3 header (len < 24)");
+    }
+    if &bytes[0..8] == EXL3_I8_MAGIC {
+        return dequantize_matrix_exl3_i8(bytes);
+    }
+    if &bytes[0..8] != b"EXL3T16\0" {
+        bail!("invalid EXL3 header magic");
     }
     let out_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let in_dim = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
@@ -1739,6 +2103,377 @@ pub fn dequantize_matrix_exl3(bytes: &[u8]) -> Result<(usize, usize, Vec<f32>)> 
         }
     });
     let w_orig = unrotate_weight_had(&w_rot, out_dim, in_dim, &svh, &suh);
+    Ok((out_dim, in_dim, w_orig))
+}
+
+/// Quantize a `[logical_out_dim, logical_in_dim]` weight matrix into native integer `EXL3I8\0\0`:
+/// - `had128` rotation with shared deterministic `suh` seed per input sub-stage (`exl3_i8_suh_tag`)
+/// - Reverse-Cholesky Block-LDLQ error feedback (when `h_in_opt` is given)
+/// - `K_SUPER=8` (`16 x 128`) FP32 super-block scale + `L=12` Zero-LUT Irwin-Hall `int8_t` Viterbi
+/// - Closed-form `D_c`-weighted FP32 per-row scale refit (`row_scale_f32[out_dim]`)
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_matrix_exl3_i8_opts(
+    w_f32: &[f32],
+    logical_out_dim: usize,
+    logical_in_dim: usize,
+    h_in_opt: Option<&[f32]>,
+    b_bits: u8,
+    pad_blk: usize,
+    ridge_frac: f64,
+    seed: u64,
+    tensor_tag: &str,
+) -> Result<QuantizedExl3Matrix> {
+    assert_eq!(w_f32.len(), logical_out_dim * logical_in_dim);
+    let out_dim = align_up_pad(logical_out_dim, pad_blk);
+    let in_dim = align_up_pad(logical_in_dim, pad_blk);
+    if !out_dim.is_multiple_of(EXL3_TILE_DIM) || !in_dim.is_multiple_of(EXL3_I8_KSUP_IN) {
+        bail!(
+            "EXL3I8 requires out_dim % 16 == 0 and in_dim % 128 == 0, got [{out_dim}, {in_dim}] for {tensor_tag}"
+        );
+    }
+    if !(4..=8).contains(&b_bits) {
+        bail!("unsupported EXL3I8 b_bits={b_bits} (expected 4..=8 for 2.0..=4.0 bpw)");
+    }
+
+    let w_padded_owned;
+    let w_ref: &[f32] = if out_dim != logical_out_dim || in_dim != logical_in_dim {
+        w_padded_owned = pad_2d_f32(w_f32, logical_out_dim, logical_in_dim, out_dim, in_dim);
+        &w_padded_owned
+    } else {
+        w_f32
+    };
+    let h_padded_owned;
+    let h_eff_opt: Option<&[f32]> = match h_in_opt {
+        Some(h_raw) if h_raw.len() == logical_in_dim * logical_in_dim => {
+            if in_dim != logical_in_dim {
+                h_padded_owned = pad_hessian_f32(h_raw, logical_in_dim, in_dim);
+                Some(&h_padded_owned)
+            } else {
+                Some(h_raw)
+            }
+        }
+        Some(h_raw) if h_raw.len() == in_dim * in_dim => Some(h_raw),
+        _ => None,
+    };
+
+    let suh_tag = exl3_i8_suh_tag(tensor_tag);
+    let suh = rademacher_signs(in_dim, seed, &suh_tag);
+    let svh = rademacher_signs(out_dim, seed, &format!("{tensor_tag}.svh"));
+    let mut w_rot_orig = rotate_weight_had(w_ref, out_dim, in_dim, &svh, &suh);
+
+    let (u_mat_opt, d_diag, h_rot_diag) = if let Some(h_raw) = h_eff_opt {
+        let mut h_rot = rotate_hessian_had_f32(h_raw, in_dim, &suh);
+        // Capture marginal input variances `diag(H_rot)` BEFORE in-place reverse-Cholesky
+        // overwrites `h_rot` with `U` (`d_diag` holds Schur-complement conditional variances,
+        // which collapse on correlated columns and must NOT weight `row_scale_f32`).
+        let h_diag: Vec<f64> = (0..in_dim)
+            .map(|c| (h_rot[c * in_dim + c] as f64).max(1e-12))
+            .collect();
+        let d = factor_reverse_ldlq_f32_in_place(&mut h_rot, in_dim, ridge_frac);
+        (Some(h_rot), d, h_diag)
+    } else {
+        (None, vec![1.0f64; in_dim], vec![1.0f64; in_dim])
+    };
+
+    let tiles_r = out_dim / EXL3_TILE_DIM;
+    let n_ksup_c = in_dim / EXL3_I8_KSUP_IN;
+    let tile_payload_bytes = (EXL3_TILE_PAIRS * (b_bits as usize)) / 8;
+    let ksup_bytes = 4 + EXL3_I8_KSUP_TILES * tile_payload_bytes;
+
+    let mut w_work = w_rot_orig.clone();
+    let mut w_hat_rot = vec![0.0f32; out_dim * in_dim];
+    let mut all_ksup_bytes = vec![0u8; tiles_r * n_ksup_c * ksup_bytes];
+
+    let w_work_ptr = w_work.as_mut_ptr() as usize;
+    let w_hat_ptr = w_hat_rot.as_mut_ptr() as usize;
+    let kb_ptr = all_ksup_bytes.as_mut_ptr() as usize;
+
+    par_for(tiles_r, |tr| {
+        let r0 = tr * EXL3_TILE_DIM;
+        let strip_work = unsafe {
+            std::slice::from_raw_parts_mut(
+                (w_work_ptr as *mut f32).add(r0 * in_dim),
+                EXL3_TILE_DIM * in_dim,
+            )
+        };
+        let strip_orig = &w_rot_orig[r0 * in_dim..(r0 + EXL3_TILE_DIM) * in_dim];
+        let strip_hat = unsafe {
+            std::slice::from_raw_parts_mut(
+                (w_hat_ptr as *mut f32).add(r0 * in_dim),
+                EXL3_TILE_DIM * in_dim,
+            )
+        };
+        let mut scratch = ViterbiI8Scratch::new(b_bits);
+        let mut tiles_in = [[0.0f32; EXL3_TILE_ELEMS]; EXL3_I8_KSUP_TILES];
+        let mut syms_buf = [0u8; EXL3_TILE_PAIRS];
+        let mut tail_states = [0usize; EXL3_I8_KSUP_TILES];
+        let mut recon = [0.0f32; EXL3_TILE_ELEMS];
+        let mut err_blk = [0.0f32; EXL3_TILE_ELEMS];
+
+        for ks in 0..n_ksup_c {
+            let kc0 = ks * EXL3_I8_KSUP_IN;
+            let mut sq_sum = 0.0f64;
+            let mut max_abs = 0.0f32;
+            for sub in 0..EXL3_I8_KSUP_TILES {
+                let c0 = kc0 + sub * EXL3_TILE_DIM;
+                let tile = &mut tiles_in[sub];
+                for lr in 0..EXL3_TILE_DIM {
+                    let src = &strip_work[lr * in_dim + c0..lr * in_dim + c0 + EXL3_TILE_DIM];
+                    tile[lr * 16..(lr + 1) * 16].copy_from_slice(src);
+                    for &v in src {
+                        sq_sum += (v as f64) * (v as f64);
+                        max_abs = max_abs.max(v.abs());
+                    }
+                }
+            }
+
+            let dst_off = (tr * n_ksup_c + ks) * ksup_bytes;
+            let dst_blk = unsafe {
+                std::slice::from_raw_parts_mut((kb_ptr as *mut u8).add(dst_off), ksup_bytes)
+            };
+            if max_abs == 0.0 {
+                dst_blk.fill(0);
+                continue;
+            }
+
+            // Pass 0: joint `K_SUPER=8` scale estimation (no mutation of `strip_work`).
+            let init_d = ((sq_sum / (EXL3_I8_KSUP_ELEMS as f64)).sqrt() / EXL3_I8_STD)
+                .max((max_abs as f64) / 119.0) as f32;
+            let mut num_wg = 0.0f64;
+            let mut den_gg = 0.0f64;
+            for sub in 0..EXL3_I8_KSUP_TILES {
+                let c0 = kc0 + sub * EXL3_TILE_DIM;
+                let d_slice = &d_diag[c0..c0 + EXL3_TILE_DIM];
+                let (ts, n, d) = viterbi_encode_tile_i8_at_scale(
+                    &tiles_in[sub],
+                    d_slice,
+                    init_d,
+                    b_bits,
+                    None,
+                    &mut scratch,
+                    &mut syms_buf,
+                );
+                tail_states[sub] = ts;
+                num_wg += n;
+                den_gg += d;
+            }
+            let d_ksup = if den_gg > 1e-12 && num_wg > 0.0 {
+                (num_wg / den_gg) as f32
+            } else {
+                init_d
+            };
+            dst_blk[0..4].copy_from_slice(&d_ksup.to_le_bytes());
+
+            // Pass 1: encode each `16x16` tile with refined `d_ksup` + intra/inter-block LDLQ feedback.
+            for sub in 0..EXL3_I8_KSUP_TILES {
+                let c0 = kc0 + sub * EXL3_TILE_DIM;
+                let c1 = c0 + EXL3_TILE_DIM;
+                let d_slice = &d_diag[c0..c1];
+                let tile = &mut tiles_in[sub];
+                if sub > 0 && u_mat_opt.is_some() {
+                    for lr in 0..EXL3_TILE_DIM {
+                        tile[lr * 16..(lr + 1) * 16]
+                            .copy_from_slice(&strip_work[lr * in_dim + c0..lr * in_dim + c1]);
+                    }
+                }
+                let _ = viterbi_encode_tile_i8_at_scale(
+                    tile,
+                    d_slice,
+                    d_ksup,
+                    b_bits,
+                    Some(tail_states[sub]),
+                    &mut scratch,
+                    &mut syms_buf,
+                );
+                let p_off = 4 + sub * tile_payload_bytes;
+                let p_dst = &mut dst_blk[p_off..p_off + tile_payload_bytes];
+                pack_syms_into(p_dst, &syms_buf, b_bits);
+                unpack_trellis_tile_i8(p_dst, d_ksup, b_bits, &mut recon);
+
+                for lr in 0..EXL3_TILE_DIM {
+                    strip_hat[lr * in_dim + c0..lr * in_dim + c1]
+                        .copy_from_slice(&recon[lr * 16..(lr + 1) * 16]);
+                    for lc in 0..EXL3_TILE_DIM {
+                        err_blk[lr * 16 + lc] =
+                            strip_orig[lr * in_dim + c0 + lc] - recon[lr * 16 + lc];
+                    }
+                }
+                if let Some(ref u_mat) = u_mat_opt {
+                    if c1 < in_dim {
+                        let rem = in_dim - c1;
+                        for lr in 0..EXL3_TILE_DIM {
+                            let dst_rem = &mut strip_work[lr * in_dim + c1..(lr + 1) * in_dim];
+                            for lc in 0..EXL3_TILE_DIM {
+                                let e_val = err_blk[lr * 16 + lc];
+                                if e_val == 0.0 {
+                                    continue;
+                                }
+                                let u_row =
+                                    &u_mat[(c0 + lc) * in_dim + c1..(c0 + lc) * in_dim + c1 + rem];
+                                for k in 0..rem {
+                                    dst_rem[k] += e_val * u_row[k];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    drop(w_work);
+    drop(u_mat_opt);
+
+    // Closed-form `diag(H_rot)`-weighted FP32 per-row scale refit in input-rotated `semi_rot` basis:
+    // `r_i = sum_c(H_rot[c,c] * W_semi[i,c] * What_semi[i,c]) / sum_c(H_rot[c,c] * What_semi[i,c]^2)`.
+    // On GPU load, Annul folds `svh[i] * row_scale_f32[i]` into `svh_scale_f32[i]` (`0` extra ops).
+    unrotate_output_had_in_place(&mut w_rot_orig, out_dim, in_dim, &svh);
+    unrotate_output_had_in_place(&mut w_hat_rot, out_dim, in_dim, &svh);
+
+    let mut row_scale_f32 = vec![1.0f32; out_dim];
+    let mut total_num_err = 0.0f64;
+    let mut total_den_sig = 0.0f64;
+    for r in 0..out_dim {
+        let w_row = &w_rot_orig[r * in_dim..(r + 1) * in_dim];
+        let h_row = &w_hat_rot[r * in_dim..(r + 1) * in_dim];
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for c in 0..in_dim {
+            let hc_w = h_rot_diag[c];
+            let hc = h_row[c] as f64;
+            num += hc_w * (w_row[c] as f64) * hc;
+            den += hc_w * hc * hc;
+        }
+        let rs = if den > 1e-20 && num > 0.0 && (num / den).is_finite() {
+            (num / den).clamp(0.1, 4.0) as f32
+        } else {
+            1.0f32
+        };
+        row_scale_f32[r] = rs;
+        let rs64 = rs as f64;
+        for c in 0..in_dim {
+            let dc = d_diag[c];
+            let wc = w_row[c] as f64;
+            let e = wc - rs64 * (h_row[c] as f64);
+            total_num_err += dc * e * e;
+            total_den_sig += dc * wc * wc;
+        }
+    }
+
+    let suh_bits = pack_sign_bits(&suh);
+    let svh_bits = pack_sign_bits(&svh);
+    let had_in = hadamard_block_size(in_dim) as u16;
+    let had_out = hadamard_block_size(out_dim) as u16;
+    let pad_in_delta = (in_dim.saturating_sub(logical_in_dim)).min(u16::MAX as usize) as u16;
+
+    let mut out = Vec::with_capacity(
+        24 + suh_bits.len() + svh_bits.len() + out_dim * 4 + all_ksup_bytes.len(),
+    );
+    out.extend_from_slice(EXL3_I8_MAGIC);
+    out.extend_from_slice(&(out_dim as u32).to_le_bytes());
+    out.extend_from_slice(&(in_dim as u32).to_le_bytes());
+    out.push(b_bits);
+    out.push(EXL3_I8_L_BITS);
+    out.extend_from_slice(&had_in.to_le_bytes());
+    out.extend_from_slice(&had_out.to_le_bytes());
+    out.extend_from_slice(&pad_in_delta.to_le_bytes());
+    out.extend_from_slice(&suh_bits);
+    out.extend_from_slice(&svh_bits);
+    for &rs in &row_scale_f32 {
+        out.extend_from_slice(&rs.to_le_bytes());
+    }
+    out.extend_from_slice(&all_ksup_bytes);
+
+    Ok(QuantizedExl3Matrix {
+        out_dim,
+        in_dim,
+        b_bits,
+        l_bits: EXL3_I8_L_BITS,
+        bytes: out,
+        proxy_rel_err: if total_den_sig > 0.0 {
+            total_num_err / total_den_sig
+        } else {
+            0.0
+        },
+    })
+}
+
+/// Dequantize a packed `EXL3I8\0\0` byte slice back to `[out_dim, in_dim]` `f32` in the original weight basis.
+pub fn dequantize_matrix_exl3_i8(bytes: &[u8]) -> Result<(usize, usize, Vec<f32>)> {
+    if bytes.len() < 24 || &bytes[0..8] != EXL3_I8_MAGIC {
+        bail!("invalid EXL3I8 header magic");
+    }
+    let out_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let in_dim = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let b_bits = bytes[16];
+    let l_bits = bytes[17];
+    if !(4..=8).contains(&b_bits) || l_bits != EXL3_I8_L_BITS {
+        bail!("invalid EXL3I8 header params: b_bits={b_bits}, l_bits={l_bits}");
+    }
+    if !out_dim.is_multiple_of(EXL3_TILE_DIM) || !in_dim.is_multiple_of(EXL3_I8_KSUP_IN) {
+        bail!("invalid EXL3I8 dims: [{out_dim}, {in_dim}]");
+    }
+    let suh_len = in_dim.div_ceil(8);
+    let svh_len = out_dim.div_ceil(8);
+    let rs_len = out_dim * 4;
+    let tiles_r = out_dim / EXL3_TILE_DIM;
+    let n_ksup_c = in_dim / EXL3_I8_KSUP_IN;
+    let tile_payload_bytes = (EXL3_TILE_PAIRS * (b_bits as usize)) / 8;
+    let ksup_bytes = 4 + EXL3_I8_KSUP_TILES * tile_payload_bytes;
+    let expected = 24 + suh_len + svh_len + rs_len + tiles_r * n_ksup_c * ksup_bytes;
+    if bytes.len() != expected {
+        bail!(
+            "EXL3I8 payload size mismatch: got {}, expected {expected}",
+            bytes.len()
+        );
+    }
+    let suh = unpack_sign_bits(&bytes[24..24 + suh_len], in_dim);
+    let svh = unpack_sign_bits(&bytes[24 + suh_len..24 + suh_len + svh_len], out_dim);
+    let rs_off = 24 + suh_len + svh_len;
+    let row_scale_f32: Vec<f32> = bytes[rs_off..rs_off + rs_len]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let ksup_data = &bytes[rs_off + rs_len..];
+
+    let mut w_rot = vec![0.0f32; out_dim * in_dim];
+    let wr_ptr = w_rot.as_mut_ptr() as usize;
+    par_for(tiles_r, |tr| {
+        let r0 = tr * EXL3_TILE_DIM;
+        let mut recon = [0.0f32; EXL3_TILE_ELEMS];
+        for ks in 0..n_ksup_c {
+            let off = (tr * n_ksup_c + ks) * ksup_bytes;
+            let blk = &ksup_data[off..off + ksup_bytes];
+            let d_ksup = f32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]);
+            for sub in 0..EXL3_I8_KSUP_TILES {
+                let p_off = 4 + sub * tile_payload_bytes;
+                unpack_trellis_tile_i8(
+                    &blk[p_off..p_off + tile_payload_bytes],
+                    d_ksup,
+                    b_bits,
+                    &mut recon,
+                );
+                let c0 = ks * EXL3_I8_KSUP_IN + sub * EXL3_TILE_DIM;
+                for lr in 0..EXL3_TILE_DIM {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (wr_ptr as *mut f32).add((r0 + lr) * in_dim + c0),
+                            EXL3_TILE_DIM,
+                        )
+                    };
+                    dst.copy_from_slice(&recon[lr * 16..(lr + 1) * 16]);
+                }
+            }
+        }
+    });
+    let mut w_orig = unrotate_weight_had(&w_rot, out_dim, in_dim, &svh, &suh);
+    for r in 0..out_dim {
+        let rs = row_scale_f32[r];
+        let row = &mut w_orig[r * in_dim..(r + 1) * in_dim];
+        for v in row.iter_mut() {
+            *v *= rs;
+        }
+    }
     Ok((out_dim, in_dim, w_orig))
 }
 
@@ -1893,6 +2628,8 @@ pub enum MixAKind {
     Q6K,
     /// `b_bits = 2 * K` (`4` = 2.0 bpw, `5` = 2.5 bpw, `6` = 3.0 bpw, `7` = 3.5 bpw, `8` = 4.0 bpw)
     Exl3T16 { b_bits: u8 },
+    /// Native integer `EXL3I8\0\0` (`K_SUPER=8`, Zero-LUT `L=12` Irwin-Hall `int8_t` pairs, FP32 row scale refit)
+    Exl3I8 { b_bits: u8 },
 }
 
 impl MixAKind {
@@ -1902,6 +2639,7 @@ impl MixAKind {
             MixAKind::Q8_0 => (34.0 * 8.0) / 32.0, // 8.50 bpw
             MixAKind::Q6K => (210.0 * 8.0) / 256.0, // 6.5625 bpw
             MixAKind::Exl3T16 { b_bits } => (b_bits as f64) * 0.5 + 0.0625, // + FP16 scale per 256 weights
+            MixAKind::Exl3I8 { b_bits } => (b_bits as f64) * 0.5 + 0.015_625, // + FP32 d_ksup per 2048 weights
         }
     }
 
@@ -1911,7 +2649,301 @@ impl MixAKind {
             MixAKind::Q8_0 => "Q8_0".to_string(),
             MixAKind::Q6K => "Q6_K".to_string(),
             MixAKind::Exl3T16 { b_bits } => format!("EXL3_T16_{:.1}bpw", (b_bits as f64) * 0.5),
+            MixAKind::Exl3I8 { b_bits } => format!("EXL3_I8_{:.1}bpw", (b_bits as f64) * 0.5),
         }
+    }
+
+    #[inline]
+    pub fn exl3_bits(self) -> Option<(u8, bool)> {
+        match self {
+            MixAKind::Exl3T16 { b_bits } => Some((b_bits, false)),
+            MixAKind::Exl3I8 { b_bits } => Some((b_bits, true)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn with_exl3_b_bits(self, b_bits: u8) -> Option<Self> {
+        match self {
+            MixAKind::Exl3T16 { .. } => Some(MixAKind::Exl3T16 { b_bits }),
+            MixAKind::Exl3I8 { .. } => Some(MixAKind::Exl3I8 { b_bits }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MixABitPlanMode {
+    #[default]
+    InvertedBell,
+    UShape,
+}
+
+impl MixABitPlanMode {
+    pub fn from_spec(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "inverted-bell" | "inverted_bell" | "bell" => Ok(MixABitPlanMode::InvertedBell),
+            "u-shape" | "u_shape" | "ushape" | "legacy" => Ok(MixABitPlanMode::UShape),
+            other => bail!(
+                "unsupported --bit-plan {other:?}; expected `inverted-bell` or `u-shape`"
+            ),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MixABitPlanMode::InvertedBell => "inverted-bell",
+            MixABitPlanMode::UShape => "u-shape",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct KlSensitivityEntry {
+    pub kl_2p5: f64,
+    /// Multiplicative KL ratio per `+0.5 bpw` (`b_bits += 1`) step (defaults to `0.50`).
+    pub decay_per_half_bit: f64,
+}
+
+/// Optional external 209-unit per-tensor KL sensitivity table (`watt` `2pt-fp32 t2p5_t5`).
+#[derive(Clone, Debug, Default)]
+pub struct KlSensitivityTable {
+    entries: BTreeMap<String, KlSensitivityEntry>,
+}
+
+impl KlSensitivityTable {
+    pub fn from_json_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Result<Self> {
+        let val: Value = serde_json::from_str(raw)?;
+        let mut entries = BTreeMap::new();
+        let insert_entry = |map: &mut BTreeMap<String, KlSensitivityEntry>,
+                            name: &str,
+                            kl_2p5: f64,
+                            kl_5p0_opt: Option<f64>| {
+            if !kl_2p5.is_finite() || kl_2p5 <= 0.0 {
+                return;
+            }
+            let decay = kl_5p0_opt
+                .filter(|&v| v.is_finite() && v > 0.0 && v < kl_2p5)
+                .map(|v| (v / kl_2p5).powf(0.2).clamp(0.35, 0.85))
+                .unwrap_or(0.50);
+            map.insert(
+                name.trim().to_string(),
+                KlSensitivityEntry {
+                    kl_2p5,
+                    decay_per_half_bit: decay,
+                },
+            );
+        };
+        let parse_obj_entry = |map: &mut BTreeMap<String, KlSensitivityEntry>,
+                               fallback_name: Option<&str>,
+                               obj: &serde_json::Map<String, Value>| {
+            let name = obj
+                .get("hf_name")
+                .or_else(|| obj.get("name"))
+                .or_else(|| obj.get("gguf_name"))
+                .or_else(|| obj.get("unit"))
+                .and_then(Value::as_str)
+                .or(fallback_name);
+            let Some(name) = name else { return };
+            let kl_2p5 = obj
+                .get("kl_2p5")
+                .or_else(|| obj.get("kl_t2p5"))
+                .or_else(|| obj.get("sum_kl"))
+                .or_else(|| obj.get("kl"))
+                .and_then(Value::as_f64);
+            let kl_5p0 = obj
+                .get("kl_5p0")
+                .or_else(|| obj.get("kl_t5"))
+                .and_then(Value::as_f64);
+            if let Some(k25) = kl_2p5 {
+                insert_entry(map, name, k25, kl_5p0);
+            }
+        };
+
+        let container = val
+            .as_object()
+            .and_then(|m| m.get("units").or_else(|| m.get("tensors")))
+            .unwrap_or(&val);
+        match container {
+            Value::Array(arr) => {
+                for item in arr {
+                    if let Some(obj) = item.as_object() {
+                        parse_obj_entry(&mut entries, None, obj);
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    match v {
+                        Value::Number(n) => {
+                            if let Some(k25) = n.as_f64() {
+                                insert_entry(&mut entries, k, k25, None);
+                            }
+                        }
+                        Value::Object(obj) => parse_obj_entry(&mut entries, Some(k), obj),
+                        _ => {}
+                    }
+                }
+            }
+            _ => bail!("unsupported KL table JSON root type"),
+        }
+        if entries.is_empty() {
+            bail!("KL sensitivity table contained zero positive unit entries");
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn lookup(&self, spec: &TensorBitSpec) -> Option<&KlSensitivityEntry> {
+        let hf_now = spec.hf_name.strip_suffix(".weight").unwrap_or(&spec.hf_name);
+        let gg_now = spec.gguf_name.strip_suffix(".weight").unwrap_or(&spec.gguf_name);
+        if let Some(e) = self
+            .entries
+            .get(&spec.hf_name)
+            .or_else(|| self.entries.get(&spec.gguf_name))
+            .or_else(|| self.entries.get(hf_now))
+            .or_else(|| self.entries.get(gg_now))
+        {
+            return Some(e);
+        }
+        if let Some(rest) = spec.hf_name.strip_prefix("model.language_model.layers.") {
+            if let Some((ls, role_w)) = rest.split_once('.') {
+                let role = role_w.strip_suffix(".weight").unwrap_or(role_w);
+                let short_role = role
+                    .strip_prefix("self_attn.")
+                    .unwrap_or(role);
+                let candidates = [
+                    format!("L{ls}.{role}"),
+                    format!("L{ls}.{short_role}"),
+                    format!("layers.{ls}.{role}"),
+                ];
+                if let Ok(li) = ls.parse::<usize>() {
+                    let padded = [
+                        format!("L{li:02}.{role}"),
+                        format!("L{li:02}.{short_role}"),
+                    ];
+                    for key in padded {
+                        if let Some(e) = self.entries.get(&key) {
+                            return Some(e);
+                        }
+                    }
+                }
+                for key in candidates {
+                    if let Some(e) = self.entries.get(&key) {
+                        return Some(e);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Options controlling `plan_muse_glimmer_mixa_with`.
+#[derive(Clone, Debug, Default)]
+pub struct MixAPlanOptions<'a> {
+    pub q8_lm_head: bool,
+    pub q8_embed: bool,
+    pub albert_pad_256: bool,
+    pub bit_plan: MixABitPlanMode,
+    pub kl_table: Option<&'a KlSensitivityTable>,
+    pub mixa_i8: bool,
+}
+
+/// Exact verified `watt` 52-layer Inverted-Bell prior (`2pt-fp32 t2p5_t5`, handoff Section 2.1).
+fn watt_inverted_bell_prior(
+    cfg: &GlimmerConfig,
+    l: usize,
+    hf_name: &str,
+) -> KlSensitivityEntry {
+    let n_layers = cfg.num_hidden_layers;
+    let is_full_nope = !cfg.is_sliding(l);
+
+    // Surgical `L51` exceptions verified directly by `watt` (`209/209` scan):
+    if n_layers >= 4 && l == n_layers - 1 {
+        if hf_name.ends_with(".self_attn.o_proj.weight") {
+            return KlSensitivityEntry {
+                kl_2p5: 0.000_487,
+                decay_per_half_bit: 0.50,
+            };
+        }
+        if hf_name.ends_with(".mlp.gate_proj.weight") {
+            return KlSensitivityEntry {
+                kl_2p5: 0.002_399,
+                decay_per_half_bit: 0.50,
+            };
+        }
+    }
+
+    // Verified layer-total `sumKL@2.5` (Top-10 hot mid-trunk `L19..L36` + Bottom-10 ends):
+    let layer_kl = if n_layers == 52 {
+        match l {
+            // Top-10 hottest layers (`L20..L35`, incl. Full-NoPE `L23, L27, L31, L35`):
+            34 => 0.00791,
+            27 => 0.00780,
+            31 => 0.00766,
+            35 => 0.00766,
+            33 => 0.00749,
+            32 => 0.00710,
+            20 => 0.00684,
+            23 => 0.00673,
+            21 => 0.00651,
+            30 => 0.00640,
+            // Bottom-10 least sensitive layers (`L00` minimum, `L07`, `L09..L11`, `L45..L50`):
+            0 => 0.00272,
+            7 => 0.00338,
+            9 => 0.00332,
+            10 => 0.00328,
+            11 => 0.00325,
+            45 => 0.00349,
+            46 => 0.00344,
+            47 => 0.00340,
+            48 => 0.00336,
+            49 => 0.00331,
+            50 => 0.00327,
+            _ => {
+                // Smooth Inverted-Bell envelope peaking inside `L19..L36` (`2.5x–2.9x` vs `L00`).
+                let t = (l as f64) / ((n_layers - 1) as f64);
+                let d = (t - 0.56) / 0.21;
+                let base = 0.003_20 + 0.003_70 * (-d * d).exp();
+                let mid_boost = if (19..=36).contains(&l) { 1.08 } else { 1.0 };
+                let nope_boost = if is_full_nope { 1.078 } else { 1.0 };
+                base * mid_boost * nope_boost
+            }
+        }
+    } else {
+        let t = (l as f64) / (n_layers.saturating_sub(1).max(1) as f64);
+        let d = (t - 0.56) / 0.22;
+        let base = 0.002_72 + 0.004_60 * (-d * d).exp();
+        if is_full_nope { base * 1.078 } else { base }
+    };
+
+    // Per-projection role sensitivity ranking (`watt` Section 2.1):
+    // #1 `o_proj` (0.06934) > #2 `{q_proj, gate_proj}` (0.06510) > #3 `mlp.{gate,up}` (0.06208) > #4 `mlp.down` (0.05632).
+    const ROLE_SUM: f64 = 0.06934 + 0.06510 + 0.06510 + 0.06208 + 0.06208 + 0.05632;
+    let role_w = if hf_name.ends_with(".self_attn.o_proj.weight") {
+        0.06934
+    } else if hf_name.ends_with(".self_attn.q_proj.weight")
+        || hf_name.ends_with(".self_attn.gate_proj.weight")
+    {
+        0.06510
+    } else if hf_name.ends_with("mlp.gate_proj.weight")
+        || hf_name.ends_with("mlp.up_proj.weight")
+        || hf_name.ends_with("experts.gate_proj.weight")
+        || hf_name.ends_with("experts.up_proj.weight")
+    {
+        0.06208
+    } else {
+        0.05632
+    };
+    KlSensitivityEntry {
+        kl_2p5: layer_kl * (role_w / ROLE_SUM),
+        decay_per_half_bit: 0.50,
     }
 }
 
@@ -1952,6 +2984,15 @@ fn estimate_tensor_bytes(shape: &[usize], kind: MixAKind) -> u64 {
             let tiles = (out_d / 16) * (in_d / 16);
             let tile_b = 2 + (128 * (b_bits as u64)) / 8;
             batches * (header + tiles * tile_b)
+        }
+        MixAKind::Exl3I8 { b_bits } => {
+            let out_d = shape[shape.len() - 2] as u64;
+            let in_d = shape[shape.len() - 1] as u64;
+            let batches = if shape.len() == 3 { shape[0] as u64 } else { 1 };
+            let header = 24 + in_d.div_ceil(8) + out_d.div_ceil(8) + out_d * 4;
+            let ksup_blocks = (out_d / 16) * (in_d / (EXL3_I8_KSUP_IN as u64));
+            let ksup_b = 4 + 128 * (b_bits as u64);
+            batches * (header + ksup_blocks * ksup_b)
         }
     }
 }
@@ -1994,6 +3035,41 @@ pub fn plan_muse_glimmer_mixa_opts(
     q8_embed: bool,
     albert_pad_256: bool,
 ) -> Result<MixABitPlan> {
+    plan_muse_glimmer_mixa_with(
+        cfg,
+        moe_spec,
+        target_bpw_override,
+        &MixAPlanOptions {
+            q8_lm_head,
+            q8_embed,
+            albert_pad_256,
+            bit_plan: MixABitPlanMode::InvertedBell,
+            kl_table: None,
+            mixa_i8: false,
+        },
+    )
+}
+
+pub fn plan_muse_glimmer_mixa_with(
+    cfg: &GlimmerConfig,
+    moe_spec: Option<(usize, usize, usize)>, // (moe_start, moe_end, num_experts)
+    target_bpw_override: Option<f64>,
+    opts: &MixAPlanOptions<'_>,
+) -> Result<MixABitPlan> {
+    let q8_lm_head = opts.q8_lm_head;
+    let q8_embed = opts.q8_embed;
+    let albert_pad_256 = opts.albert_pad_256;
+    let mixa_i8 = opts.mixa_i8;
+    let bit_plan = opts.bit_plan;
+    let max_b_bits: u8 = if mixa_i8 { 8 } else { 7 };
+    let make_exl3 = |b_bits: u8| -> MixAKind {
+        if mixa_i8 {
+            MixAKind::Exl3I8 { b_bits }
+        } else {
+            MixAKind::Exl3T16 { b_bits }
+        }
+    };
+
     let is_btx = moe_spec.is_some();
     let default_target = if is_btx {
         DEFAULT_BTX3_MIXA_TARGET_BPW
@@ -2068,6 +3144,7 @@ pub fn plan_muse_glimmer_mixa_opts(
         0,
     );
 
+    let is_inverted = matches!(bit_plan, MixABitPlanMode::InvertedBell);
     for l in 0..n_layers {
         let p = format!("model.language_model.layers.{l}");
         let gp = format!("blk.{l}");
@@ -2105,43 +3182,47 @@ pub fn plan_muse_glimmer_mixa_opts(
             0,
         );
 
-        // 3. `q_proj`, `gate_proj`, `o_proj`: start at `2.5 bpw` (`b_bits = 5`) on SWA layers and
-        //    `3.0 bpw` (`b_bits = 6`) on Full-NoPE global layers (`i % 4 == 3`), then let the
-        //    `vellum_phi` sensitivity knapsack upgrade Full-NoPE & boundary layers up to `3.5 bpw`.
-        let attn_b = if is_full_nope { 6u8 } else { 5u8 };
-        let attn_tier = if is_full_nope {
-            98
-        } else if is_early_or_exit {
-            90
+        // 3. `q_proj`, `gate_proj`, `o_proj`:
+        //    - `InvertedBell`: start all at `2.0 bpw` floor (`b_bits = 4`) so the marginal
+        //      `ΔKL / Δbytes` knapsack reclaims bits from `L00`, `L07`, `L09..L11`, `L45..L50`, and `L51.o_proj`
+        //      and concentrates `3.5–4.0 bpw` on `L19..L36` hot core + `L51.mlp.gate_proj`!
+        //    - `UShape` (legacy): `b_bits = 6` Full-NoPE / `5` SWA floor.
+        let (attn_b, gate_b, attn_tier) = if is_inverted {
+            (4u8, 4u8, 0u8)
         } else {
-            68
+            let ab = if is_full_nope { 6u8 } else { 5u8 };
+            let at = if is_full_nope {
+                98
+            } else if is_early_or_exit {
+                90
+            } else {
+                68
+            };
+            (ab, 5u8, at)
         };
         push(
             format!("{p}.self_attn.q_proj.weight"),
             format!("{gp}.attn_q.weight"),
             vec![qd, h],
-            MixAKind::Exl3T16 { b_bits: attn_b },
+            make_exl3(attn_b),
             attn_tier,
         );
         push(
             format!("{p}.self_attn.gate_proj.weight"),
             format!("{gp}.attn_gate.weight"),
             vec![qd, h],
-            MixAKind::Exl3T16 { b_bits: 5 },
-            attn_tier - 8,
+            make_exl3(gate_b),
+            attn_tier.saturating_sub(8),
         );
         push(
             format!("{p}.self_attn.o_proj.weight"),
             format!("{gp}.attn_output.weight"),
             vec![h, qd],
-            MixAKind::Exl3T16 { b_bits: attn_b },
-            attn_tier + 1,
+            make_exl3(attn_b),
+            if is_inverted { 0 } else { attn_tier + 1 },
         );
 
-        // 4. FFN (`dense` vs `BTX MoE` routed experts): start at `2.0 bpw` (`b_bits = 4`) floor so
-        //    the multi-pass sensitivity knapsack upgrades `ffn_down` (`Kurtosis 35.6` early/exit/Full-NoPE
-        //    first, then core `ffn_down` & `ffn_down_exps`, then boundary `ffn_up/gate`) cleanly up to
-        //    `target_bpw` (`2.780 bpw` dense / `2.610 bpw` 3-expert BTX MoE).
+        // 4. FFN (`dense` vs `BTX MoE` routed experts): `2.0 bpw` (`b_bits = 4`) floor.
         let in_moe = moe_spec.is_some_and(|(ms, me, _)| l >= ms && l <= me);
         if let Some((_, _, n_exp)) = moe_spec.filter(|_| in_moe) {
             let moe_down_tier = if l + 4 >= n_layers {
@@ -2162,25 +3243,27 @@ pub fn plan_muse_glimmer_mixa_opts(
                 format!("{p}.mlp.experts.gate_proj.weight"),
                 format!("{gp}.ffn_gate_exps.weight"),
                 vec![n_exp, inter, h],
-                MixAKind::Exl3T16 { b_bits: 4 },
-                38,
+                make_exl3(4),
+                if is_inverted { 0 } else { 38 },
             );
             push(
                 format!("{p}.mlp.experts.up_proj.weight"),
                 format!("{gp}.ffn_up_exps.weight"),
                 vec![n_exp, inter, h],
-                MixAKind::Exl3T16 { b_bits: 4 },
-                42,
+                make_exl3(4),
+                if is_inverted { 0 } else { 42 },
             );
             push(
                 format!("{p}.mlp.experts.down_proj.weight"),
                 format!("{gp}.ffn_down_exps.weight"),
                 vec![n_exp, h, inter],
-                MixAKind::Exl3T16 { b_bits: 4 },
-                moe_down_tier,
+                make_exl3(4),
+                if is_inverted { 0 } else { moe_down_tier },
             );
         } else {
-            let ffn_tier = if l < 12 {
+            let ffn_tier = if is_inverted {
+                0
+            } else if l < 12 {
                 97 - (l as u8)
             } else if l + 4 >= n_layers {
                 94
@@ -2193,61 +3276,173 @@ pub fn plan_muse_glimmer_mixa_opts(
                 format!("{p}.mlp.gate_proj.weight"),
                 format!("{gp}.ffn_gate.weight"),
                 vec![inter, h],
-                MixAKind::Exl3T16 { b_bits: 4 },
+                make_exl3(4),
                 ffn_tier.saturating_sub(32),
             );
             push(
                 format!("{p}.mlp.up_proj.weight"),
                 format!("{gp}.ffn_up.weight"),
                 vec![inter, h],
-                MixAKind::Exl3T16 { b_bits: 4 },
+                make_exl3(4),
                 ffn_tier.saturating_sub(28),
             );
             push(
                 format!("{p}.mlp.down_proj.weight"),
                 format!("{gp}.ffn_down.weight"),
                 vec![h, inter],
-                MixAKind::Exl3T16 { b_bits: 4 },
+                make_exl3(4),
                 ffn_tier,
             );
         }
     }
 
-    // `vellum_phi`-style multi-pass budget dial-in: greedily upgrade highest-tier `Exl3T16` tensors
-    // by `+0.5 bpw` (`b_bits += 1`, capped at `7` = `3.5 bpw`) across up to 3 sweeps while `average_bpw <= target_bpw`.
     let total_params: u64 = specs.iter().map(|s| s.params).sum();
     let mut total_bytes: u64 = specs.iter().map(|s| s.est_bytes).sum();
     let target_bytes = ((target_bpw * (total_params as f64)) / 8.0).floor() as u64;
 
-    let mut cand_order: Vec<usize> = (0..specs.len())
-        .filter(|&i| matches!(specs[i].kind, MixAKind::Exl3T16 { b_bits } if b_bits < 7))
-        .collect();
-    cand_order.sort_by(|&a, &b| {
-        specs[b]
-            .sensitivity_tier
-            .cmp(&specs[a].sensitivity_tier)
-            .then_with(|| a.cmp(&b))
-    });
-    for _pass in 0..3 {
-        let mut any_upgraded = false;
-        for &idx in &cand_order {
-            let MixAKind::Exl3T16 { b_bits } = specs[idx].kind else { continue };
-            if b_bits >= 7 {
+    if is_inverted {
+        let mut kl_matched = 0usize;
+        let mut kl_entries: Vec<Option<KlSensitivityEntry>> = vec![None; specs.len()];
+        let mut max_kl_per_param = 0.0f64;
+
+        for (i, s) in specs.iter().enumerate() {
+            if s.kind.exl3_bits().is_none() {
                 continue;
             }
-            let next_kind = MixAKind::Exl3T16 { b_bits: b_bits + 1 };
-            let next_pshape = padded_tensor_shape(&specs[idx].shape, next_kind, albert_pad_256);
-            let next_bytes = estimate_tensor_bytes(&next_pshape, next_kind);
-            let delta = next_bytes.saturating_sub(specs[idx].est_bytes);
-            if total_bytes + delta <= target_bytes {
-                specs[idx].kind = next_kind;
-                specs[idx].est_bytes = next_bytes;
-                total_bytes += delta;
-                any_upgraded = true;
+            let layer_idx = s
+                .hf_name
+                .strip_prefix("model.language_model.layers.")
+                .and_then(|r| r.split('.').next())
+                .and_then(|x| x.parse::<usize>().ok())
+                .unwrap_or(0);
+            let entry = if let Some(tbl) = opts.kl_table {
+                if let Some(found) = tbl.lookup(s) {
+                    kl_matched += 1;
+                    found.clone()
+                } else {
+                    watt_inverted_bell_prior(cfg, layer_idx, &s.hf_name)
+                }
+            } else {
+                watt_inverted_bell_prior(cfg, layer_idx, &s.hf_name)
+            };
+            let kpp = entry.kl_2p5 / (s.params.max(1) as f64);
+            if kpp > max_kl_per_param {
+                max_kl_per_param = kpp;
+            }
+            kl_entries[i] = Some(entry);
+        }
+        if opts.kl_table.is_some() && kl_matched == 0 {
+            bail!("--kl-table matched zero EXL3 tensors in Mix-A plan");
+        }
+        if max_kl_per_param > 0.0 {
+            for (i, s) in specs.iter_mut().enumerate() {
+                if let Some(ref e) = kl_entries[i] {
+                    let kpp = e.kl_2p5 / (s.params.max(1) as f64);
+                    s.sensitivity_tier = ((kpp / max_kl_per_param) * 255.0).round().clamp(1.0, 255.0) as u8;
+                }
             }
         }
-        if !any_upgraded {
-            break;
+
+        // Surgical tail pin: `L{last}.mlp.gate_proj` (`#8` unit overall in `watt`) pinned to
+        // `3.5 bpw` (`b_bits = 7`, or `4.0 bpw` = `8` on `mixa_i8` at `>= 2.90 bpw`) when budget fits.
+        if n_layers >= 4 && target_bpw >= 2.70 {
+            let pin_name = format!("model.language_model.layers.{}.mlp.gate_proj.weight", n_layers - 1);
+            let pin_b = if mixa_i8 && target_bpw >= 2.90 {
+                8u8
+            } else {
+                7u8.min(max_b_bits)
+            };
+            if let Some(idx) = specs.iter().position(|s| s.hf_name == pin_name && s.kind.exl3_bits().is_some()) {
+                let next_kind = specs[idx].kind.with_exl3_b_bits(pin_b).unwrap();
+                let next_pshape = padded_tensor_shape(&specs[idx].shape, next_kind, albert_pad_256);
+                let next_bytes = estimate_tensor_bytes(&next_pshape, next_kind);
+                let delta = next_bytes.saturating_sub(specs[idx].est_bytes);
+                if total_bytes + delta <= target_bytes {
+                    specs[idx].kind = next_kind;
+                    specs[idx].est_bytes = next_bytes;
+                    total_bytes += delta;
+                }
+            }
+        }
+
+        // Marginal `ΔKL / Δbytes` greedy knapsack allocation up to `target_bytes`.
+        let step_gain_and_delta =
+            |idx: usize, specs: &[TensorBitSpec], cur_total: u64| -> Option<(f64, u64, MixAKind, u64)> {
+                let (b_bits, _) = specs[idx].kind.exl3_bits()?;
+                if b_bits >= max_b_bits {
+                    return None;
+                }
+                let next_kind = specs[idx].kind.with_exl3_b_bits(b_bits + 1)?;
+                let next_pshape = padded_tensor_shape(&specs[idx].shape, next_kind, albert_pad_256);
+                let next_bytes = estimate_tensor_bytes(&next_pshape, next_kind);
+                let delta = next_bytes.saturating_sub(specs[idx].est_bytes);
+                if delta == 0 || cur_total + delta > target_bytes {
+                    return None;
+                }
+                let e = kl_entries[idx].as_ref()?;
+                let g = e.decay_per_half_bit;
+                let delta_kl = e.kl_2p5 * g.powi(b_bits as i32 - 5) * (1.0 - g);
+                Some((delta_kl / (delta as f64), delta, next_kind, next_bytes))
+            };
+
+        loop {
+            let mut best: Option<(usize, f64, u64, MixAKind, u64)> = None;
+            for idx in 0..specs.len() {
+                let Some((gain, delta, nk, nb)) = step_gain_and_delta(idx, &specs, total_bytes)
+                else {
+                    continue;
+                };
+                let take = match best {
+                    None => true,
+                    Some((b_idx, b_gain, _, _, _)) => {
+                        gain > b_gain + 1e-30 || ((gain - b_gain).abs() <= 1e-30 && idx < b_idx)
+                    }
+                };
+                if take {
+                    best = Some((idx, gain, delta, nk, nb));
+                }
+            }
+            let Some((idx, _, delta, nk, nb)) = best else {
+                break;
+            };
+            specs[idx].kind = nk;
+            specs[idx].est_bytes = nb;
+            total_bytes += delta;
+        }
+    } else {
+        // Legacy `u-shape` multi-pass budget dial-in.
+        let mut cand_order: Vec<usize> = (0..specs.len())
+            .filter(|&i| matches!(specs[i].kind.exl3_bits(), Some((b, _)) if b < max_b_bits))
+            .collect();
+        cand_order.sort_by(|&a, &b| {
+            specs[b]
+                .sensitivity_tier
+                .cmp(&specs[a].sensitivity_tier)
+                .then_with(|| a.cmp(&b))
+        });
+        for _pass in 0..3 {
+            let mut any_upgraded = false;
+            for &idx in &cand_order {
+                let Some((b_bits, _)) = specs[idx].kind.exl3_bits() else {
+                    continue;
+                };
+                if b_bits >= max_b_bits {
+                    continue;
+                }
+                let next_kind = specs[idx].kind.with_exl3_b_bits(b_bits + 1).unwrap();
+                let next_pshape = padded_tensor_shape(&specs[idx].shape, next_kind, albert_pad_256);
+                let next_bytes = estimate_tensor_bytes(&next_pshape, next_kind);
+                let delta = next_bytes.saturating_sub(specs[idx].est_bytes);
+                if total_bytes + delta <= target_bytes {
+                    specs[idx].kind = next_kind;
+                    specs[idx].est_bytes = next_bytes;
+                    total_bytes += delta;
+                    any_upgraded = true;
+                }
+            }
+            if !any_upgraded {
+                break;
+            }
         }
     }
 
@@ -3368,6 +4563,7 @@ fn encode_exl3_spec(
     st: &mut ShardedSafetensors,
     spec: &TensorBitSpec,
     b_bits: u8,
+    is_i8: bool,
     h_slice_opt: Option<&[f32]>,
     drift_opt: Option<&Block128DriftSolver>,
     trellis_l: u8,
@@ -3378,24 +4574,33 @@ fn encode_exl3_spec(
 ) -> Result<(RawTensor, f64, bool)> {
     let bf = st.read_bf16(&spec.hf_name, &spec.shape)?;
     let mut vals: Vec<f32> = bf.iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
+    let quant_one = |data: &mut [f32], od: usize, id: usize, tag: &str| -> Result<QuantizedExl3Matrix> {
+        if let Some(dr) = drift_opt {
+            dr.heal_weights_in_place(data, od, id);
+        }
+        if is_i8 {
+            quantize_matrix_exl3_i8_opts(
+                data, od, id, h_slice_opt, b_bits, pad_blk, ridge_frac, seed, tag,
+            )
+        } else {
+            quantize_matrix_exl3_opts(
+                data,
+                od,
+                id,
+                h_slice_opt,
+                b_bits,
+                trellis_l,
+                trellis_beam,
+                pad_blk,
+                ridge_frac,
+                seed,
+                tag,
+            )
+        }
+    };
     if spec.shape.len() == 2 {
         let (out_d, in_d) = (spec.shape[0], spec.shape[1]);
-        if let Some(dr) = drift_opt {
-            dr.heal_weights_in_place(&mut vals, out_d, in_d);
-        }
-        let qm = quantize_matrix_exl3_opts(
-            &vals,
-            out_d,
-            in_d,
-            h_slice_opt,
-            b_bits,
-            trellis_l,
-            trellis_beam,
-            pad_blk,
-            ridge_frac,
-            seed,
-            &spec.gguf_name,
-        )?;
+        let qm = quant_one(&mut vals, out_d, in_d, &spec.gguf_name)?;
         let was_padded = qm.out_dim != out_d || qm.in_dim != in_d;
         let len = qm.bytes.len() as u64;
         Ok((
@@ -3416,22 +4621,7 @@ fn encode_exl3_spec(
         let mut was_padded = false;
         for e in 0..n_exp {
             let sub = &mut vals[e * stride..(e + 1) * stride];
-            if let Some(dr) = drift_opt {
-                dr.heal_weights_in_place(sub, out_d, in_d);
-            }
-            let qm = quantize_matrix_exl3_opts(
-                sub,
-                out_d,
-                in_d,
-                h_slice_opt,
-                b_bits,
-                trellis_l,
-                trellis_beam,
-                pad_blk,
-                ridge_frac,
-                seed,
-                &format!("{}.exp{e}", spec.gguf_name),
-            )?;
+            let qm = quant_one(sub, out_d, in_d, &format!("{}.exp{e}", spec.gguf_name))?;
             was_padded |= qm.out_dim != out_d || qm.in_dim != in_d;
             err_acc += qm.proxy_rel_err;
             combined.extend_from_slice(&qm.bytes);
@@ -3457,24 +4647,37 @@ pub fn run_exl3_quant_cli(a: GlimmerExl3QuantCli) -> Result<Value> {
     let moe_spec = detect_btx_moe_from_config(&a.model_dir)?;
     let albert_pad_256 = !a.no_albert_pad;
     let pad_blk = if albert_pad_256 { ALBERT_PAD_BLK } else { 1 };
-    let plan = plan_muse_glimmer_mixa_opts(
+    let bit_plan_mode = MixABitPlanMode::from_spec(&a.bit_plan)?;
+    let kl_table = match a.kl_table.as_deref() {
+        Some(p) => Some(KlSensitivityTable::from_json_file(p)?),
+        None => None,
+    };
+    let eff_trellis_l = if a.mixa_i8 { EXL3_I8_L_BITS } else { a.trellis_l };
+    let plan = plan_muse_glimmer_mixa_with(
         &cfg,
         moe_spec,
         a.target_bpw,
-        a.q8_lm_head,
-        a.q8_embed,
-        albert_pad_256,
+        &MixAPlanOptions {
+            q8_lm_head: a.q8_lm_head,
+            q8_embed: a.q8_embed,
+            albert_pad_256,
+            bit_plan: bit_plan_mode,
+            kl_table: kl_table.as_ref(),
+            mixa_i8: a.mixa_i8,
+        },
     )?;
     eprintln!(
-        "glimmer-exl3-quant: planned {} tensors ({:.3}B params) -> {:.4} bpw ({:.2} GiB, btx_moe={}, albert_pad_256={}, sc={}, L={}, beam={})",
+        "glimmer-exl3-quant: planned {} tensors ({:.3}B params) -> {:.4} bpw ({:.2} GiB, plan={}, mixa_i8={}, btx_moe={}, albert_pad_256={}, sc={}, L={}, beam={})",
         plan.tensors.len(),
         plan.total_params as f64 / 1e9,
         plan.average_bpw,
         plan.total_gib,
+        bit_plan_mode.as_str(),
+        a.mixa_i8,
         plan.is_btx_moe,
         albert_pad_256,
         a.self_calibrate,
-        a.trellis_l,
+        eff_trellis_l,
         a.trellis_beam,
     );
 
@@ -3483,6 +4686,9 @@ pub fn run_exl3_quant_cli(a: GlimmerExl3QuantCli) -> Result<Value> {
             "ok": true,
             "verb": "glimmer-exl3-quant",
             "plan_only": true,
+            "bit_plan": bit_plan_mode.as_str(),
+            "mixa_i8": a.mixa_i8,
+            "kl_table": a.kl_table.as_ref().map(|p| p.display().to_string()),
             "albert_pad_256": albert_pad_256,
             "plan": plan,
         }));
@@ -3684,15 +4890,16 @@ pub fn run_exl3_quant_cli(a: GlimmerExl3QuantCli) -> Result<Value> {
                                     drift: &Block128DriftSolver|
              -> Result<Bf16Mat> {
                 let sp = spec_by_gguf[gg_name];
-                let rt = match sp.kind {
-                    MixAKind::Exl3T16 { b_bits } => {
+                let rt = match sp.kind.exl3_bits() {
+                    Some((b_bits, is_i8)) => {
                         let (rt, perr, was_p) = encode_exl3_spec(
                             &mut st,
                             sp,
                             b_bits,
+                            is_i8,
                             h_eff,
                             Some(drift),
-                            a.trellis_l,
+                            eff_trellis_l,
                             a.trellis_beam,
                             pad_blk,
                             a.ridge_frac,
@@ -3704,7 +4911,7 @@ pub fn run_exl3_quant_cli(a: GlimmerExl3QuantCli) -> Result<Value> {
                         proxy_errors.insert(sp.gguf_name.clone(), perr);
                         rt
                     }
-                    _ => {
+                    None => {
                         let (rt, was_p) = encode_non_exl3_spec(&mut st, sp, pad_blk, Some(drift))?;
                         if was_p {
                             padded_tensors_count += 1;
@@ -3999,8 +5206,8 @@ pub fn run_exl3_quant_cli(a: GlimmerExl3QuantCli) -> Result<Value> {
                 }
             }
 
-            let rt = match spec.kind {
-                MixAKind::Exl3T16 { b_bits } => {
+            let rt = match spec.kind.exl3_bits() {
+                Some((b_bits, is_i8)) => {
                     let h_slice_opt: Option<&[f32]> = cached_hessian.as_ref().and_then(|(_, hs)| {
                         if spec.hf_name.contains(".self_attn.o_proj.") {
                             Some(hs.o_in.as_slice())
@@ -4018,9 +5225,10 @@ pub fn run_exl3_quant_cli(a: GlimmerExl3QuantCli) -> Result<Value> {
                         &mut st,
                         spec,
                         b_bits,
+                        is_i8,
                         h_slice_opt,
                         None,
-                        a.trellis_l,
+                        eff_trellis_l,
                         a.trellis_beam,
                         pad_blk,
                         a.ridge_frac,
@@ -4032,7 +5240,7 @@ pub fn run_exl3_quant_cli(a: GlimmerExl3QuantCli) -> Result<Value> {
                     proxy_errors.insert(spec.gguf_name.clone(), perr);
                     rt
                 }
-                _ => {
+                None => {
                     let (rt, was_p) = encode_non_exl3_spec(&mut st, spec, pad_blk, None)?;
                     if was_p {
                         padded_tensors_count += 1;
@@ -4054,13 +5262,24 @@ pub fn run_exl3_quant_cli(a: GlimmerExl3QuantCli) -> Result<Value> {
     }
 
     let v_padded = align_up_pad(cfg.vocab_size, pad_blk);
+    let gguf_model_name = if a.mixa_i8 {
+        "Muse-Glimmer-1.5-MixA-EXL3-I8"
+    } else {
+        "Muse-Glimmer-1.5-MixA-EXL3-T16"
+    };
+    let mixa_format = if a.mixa_i8 {
+        "blended_house_exl3_i8_v1_albertpad"
+    } else {
+        "blended_house_exl3_t16_v2_albertpad"
+    };
     let kv = vec![
         ("general.architecture".into(), GgufVal::Str("muse_glimmer".into())),
-        ("general.name".into(), GgufVal::Str("Muse-Glimmer-1.5-MixA-EXL3-T16".into())),
+        ("general.name".into(), GgufVal::Str(gguf_model_name.into())),
         ("general.alignment".into(), GgufVal::U32(ALIGNMENT as u32)),
-        ("kps.mixa.format".into(), GgufVal::Str("blended_house_exl3_t16_v2_albertpad".into())),
+        ("kps.mixa.format".into(), GgufVal::Str(mixa_format.into())),
+        ("kps.mixa.bit_plan".into(), GgufVal::Str(bit_plan_mode.as_str().into())),
         ("kps.mixa.actual_bpw".into(), GgufVal::F32(actual_bpw as f32)),
-        ("kps.mixa.trellis_l".into(), GgufVal::U32(a.trellis_l as u32)),
+        ("kps.mixa.trellis_l".into(), GgufVal::U32(eff_trellis_l as u32)),
         ("kps.mixa.trellis_beam".into(), GgufVal::U32(a.trellis_beam as u32)),
         ("kps.mixa.self_calibrated".into(), GgufVal::Bool(a.self_calibrate)),
         ("kps.pad.block".into(), GgufVal::U32(pad_blk as u32)),
@@ -4128,7 +5347,10 @@ pub fn run_exl3_quant_cli(a: GlimmerExl3QuantCli) -> Result<Value> {
         "vocab_size_padded": v_padded,
         "padded_tensors_count": padded_tensors_count,
         "self_calibrated": a.self_calibrate,
-        "trellis_l": a.trellis_l,
+        "bit_plan": bit_plan_mode.as_str(),
+        "mixa_i8": a.mixa_i8,
+        "kl_table": a.kl_table.as_ref().map(|p| p.display().to_string()),
+        "trellis_l": eff_trellis_l,
         "trellis_beam": a.trellis_beam,
         "mean_hessian_proxy_rel_err": mean_proxy_err,
         "elapsed_secs": t0.elapsed().as_secs_f64(),
@@ -4852,6 +6074,9 @@ mod tests {
             q8_embed: false,
             no_albert_pad: false,
             trellis_l: 10,
+            bit_plan: "inverted-bell".into(),
+            kl_table: None,
+            mixa_i8: false,
             trellis_beam: 64,
             ridge_frac: 0.025,
             self_calibrate: false,
@@ -4878,6 +6103,9 @@ mod tests {
             q8_embed: false,
             no_albert_pad: false,
             trellis_l: 10,
+            bit_plan: "inverted-bell".into(),
+            kl_table: None,
+            mixa_i8: false,
             trellis_beam: 64,
             ridge_frac: 0.025,
             self_calibrate: false,
@@ -4996,5 +6224,474 @@ mod tests {
             healed_mse < 0.25 * unhealed_mse,
             "Block128DriftSolver must cut student activation drift MSE >4x: healed={healed_mse:.6} vs unhealed={unhealed_mse:.6}"
         );
+    }
+
+    fn tensor_bpw(plan: &MixABitPlan, hf_name: &str) -> f64 {
+        let s = plan.tensors.iter().find(|t| t.hf_name == hf_name).unwrap();
+        let (b, _) = s.kind.exl3_bits().unwrap();
+        (b as f64) * 0.5
+    }
+
+    fn format_plan_summary(label: &str, plan: &MixABitPlan) -> String {
+        let mean_layer_bpw = |plan: &MixABitPlan, l: usize| -> f64 {
+            let mut bits = 0.0;
+            let mut params = 0.0;
+            for s in &plan.tensors {
+                if s.hf_name.starts_with(&format!("model.language_model.layers.{l}.")) {
+                    if let Some((b, _)) = s.kind.exl3_bits() {
+                        bits += (s.params as f64) * ((b as f64) * 0.5);
+                        params += s.params as f64;
+                    }
+                }
+            }
+            bits / params.max(1.0)
+        };
+        let mean_band_bpw = |plan: &MixABitPlan, layers: std::ops::RangeInclusive<usize>| -> f64 {
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for l in layers {
+                sum += mean_layer_bpw(plan, l);
+                cnt += 1;
+            }
+            sum / (cnt as f64)
+        };
+        let mean_role = |layers: std::ops::RangeInclusive<usize>, role: &str| -> f64 {
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for l in layers {
+                let n = format!("model.language_model.layers.{l}.{role}.weight");
+                sum += tensor_bpw(plan, &n);
+                cnt += 1;
+            }
+            sum / (cnt as f64)
+        };
+        format!(
+            "{label}: eff_bpw={:.6} ({:.3} GiB) hist={:?} | band_bpw(L00={:.3}, L07={:.3}, L45..50={:.3}, L19..36={:.3}) | L00(o={:.1},q={:.1},g={:.1},d={:.1}) L07(o={:.1},q={:.1}) L45..50(o={:.2},q={:.2},g={:.2}) L19..36(o={:.2},q={:.2},ag={:.2},fg={:.2},fd={:.2}) L51(o={:.1},mlp.gate={:.1})",
+            plan.average_bpw,
+            plan.total_gib,
+            plan.counts_by_format,
+            mean_layer_bpw(plan, 0),
+            mean_layer_bpw(plan, 7),
+            mean_band_bpw(plan, 45..=50),
+            mean_band_bpw(plan, 19..=36),
+            tensor_bpw(plan, "model.language_model.layers.0.self_attn.o_proj.weight"),
+            tensor_bpw(plan, "model.language_model.layers.0.self_attn.q_proj.weight"),
+            tensor_bpw(plan, "model.language_model.layers.0.mlp.gate_proj.weight"),
+            tensor_bpw(plan, "model.language_model.layers.0.mlp.down_proj.weight"),
+            tensor_bpw(plan, "model.language_model.layers.7.self_attn.o_proj.weight"),
+            tensor_bpw(plan, "model.language_model.layers.7.self_attn.q_proj.weight"),
+            mean_role(45..=50, "self_attn.o_proj"),
+            mean_role(45..=50, "self_attn.q_proj"),
+            mean_role(45..=50, "mlp.gate_proj"),
+            mean_role(19..=36, "self_attn.o_proj"),
+            mean_role(19..=36, "self_attn.q_proj"),
+            mean_role(19..=36, "self_attn.gate_proj"),
+            mean_role(19..=36, "mlp.gate_proj"),
+            mean_role(19..=36, "mlp.down_proj"),
+            tensor_bpw(plan, "model.language_model.layers.51.self_attn.o_proj.weight"),
+            tensor_bpw(plan, "model.language_model.layers.51.mlp.gate_proj.weight"),
+        )
+    }
+
+    #[test]
+    fn inverted_bell_plan_prioritizes_mid_trunk_and_l51_gate_at_2980_and_2780() {
+        let cfg30 = GlimmerConfig::muse_glimmer_1_5_30b();
+        for (target, mixa_i8) in [
+            (2.980, false),
+            (2.980, true),
+            (2.780, false),
+            (2.780, true),
+        ] {
+            let plan = plan_muse_glimmer_mixa_with(
+                &cfg30,
+                None,
+                Some(target),
+                &MixAPlanOptions {
+                    q8_lm_head: false,
+                    q8_embed: false,
+                    albert_pad_256: true,
+                    bit_plan: MixABitPlanMode::InvertedBell,
+                    kl_table: None,
+                    mixa_i8,
+                },
+            )
+            .unwrap();
+            let tag = format!(
+                "{}_{:.3}",
+                if mixa_i8 { "EXL3I8" } else { "EXL3T16" },
+                target
+            );
+            eprintln!("{}", format_plan_summary(&tag, &plan));
+            assert!(
+                plan.average_bpw <= target + 0.0005 && plan.average_bpw >= target - 0.005,
+                "{tag} average_bpw out of band: {:.6}",
+                plan.average_bpw
+            );
+
+            let l00_o = tensor_bpw(&plan, "model.language_model.layers.0.self_attn.o_proj.weight");
+            let l00_q = tensor_bpw(&plan, "model.language_model.layers.0.self_attn.q_proj.weight");
+            let l07_o = tensor_bpw(&plan, "model.language_model.layers.7.self_attn.o_proj.weight");
+            let l51_o = tensor_bpw(&plan, "model.language_model.layers.51.self_attn.o_proj.weight");
+            let l51_fg = tensor_bpw(&plan, "model.language_model.layers.51.mlp.gate_proj.weight");
+            let l34_o = tensor_bpw(&plan, "model.language_model.layers.34.self_attn.o_proj.weight");
+            let l34_q = tensor_bpw(&plan, "model.language_model.layers.34.self_attn.q_proj.weight");
+            let mid_o: f64 = (19..=36)
+                .map(|l| tensor_bpw(&plan, &format!("model.language_model.layers.{l}.self_attn.o_proj.weight")))
+                .sum::<f64>()
+                / 18.0;
+            let mid_q: f64 = (19..=36)
+                .map(|l| tensor_bpw(&plan, &format!("model.language_model.layers.{l}.self_attn.q_proj.weight")))
+                .sum::<f64>()
+                / 18.0;
+            let mid_fg: f64 = (19..=36)
+                .map(|l| tensor_bpw(&plan, &format!("model.language_model.layers.{l}.mlp.gate_proj.weight")))
+                .sum::<f64>()
+                / 18.0;
+            let mid_fd: f64 = (19..=36)
+                .map(|l| tensor_bpw(&plan, &format!("model.language_model.layers.{l}.mlp.down_proj.weight")))
+                .sum::<f64>()
+                / 18.0;
+            let tail_o: f64 = (45..=50)
+                .map(|l| tensor_bpw(&plan, &format!("model.language_model.layers.{l}.self_attn.o_proj.weight")))
+                .sum::<f64>()
+                / 6.0;
+            let tail_fg: f64 = (45..=50)
+                .map(|l| tensor_bpw(&plan, &format!("model.language_model.layers.{l}.mlp.gate_proj.weight")))
+                .sum::<f64>()
+                / 6.0;
+
+            let layer_bpw = |l: usize| -> f64 {
+                let mut bits = 0.0;
+                let mut params = 0.0;
+                for s in &plan.tensors {
+                    if s.hf_name.starts_with(&format!("model.language_model.layers.{l}.")) {
+                        if let Some((b, _)) = s.kind.exl3_bits() {
+                            bits += (s.params as f64) * ((b as f64) * 0.5);
+                            params += s.params as f64;
+                        }
+                    }
+                }
+                bits / params.max(1.0)
+            };
+            let mid_band = (19..=36).map(layer_bpw).sum::<f64>() / 18.0;
+            let tail_band = (45..=50).map(layer_bpw).sum::<f64>() / 6.0;
+            assert!(l34_o >= 3.5 && l34_q >= 3.5, "{tag}: hot L34 attn starved (o={l34_o}, q={l34_q})");
+            assert!(mid_band > layer_bpw(0) && mid_band > layer_bpw(7) && mid_band > tail_band,
+                "{tag}: layer band not inverted-bell (mid={mid_band:.3}, l00={:.3}, l07={:.3}, tail={tail_band:.3})",
+                layer_bpw(0), layer_bpw(7));
+            assert!(mid_o > l00_o && mid_o >= l07_o && mid_o >= tail_o && mid_o > l51_o,
+                "{tag}: o_proj not inverted-bell (mid={mid_o:.2}, l00={l00_o}, l07={l07_o}, tail={tail_o:.2}, l51={l51_o})");
+            assert!(mid_q >= l00_q, "{tag}: mid q_proj {mid_q:.2} < l00 {l00_q}");
+            assert!(mid_fg >= mid_fd, "{tag}: mlp.gate {mid_fg:.2} must be >= mlp.down {mid_fd:.2}");
+            assert!(mid_fg >= tail_fg, "{tag}: mid mlp.gate {mid_fg:.2} < tail {tail_fg:.2}");
+            assert!(l51_fg >= 3.5, "{tag}: L51.mlp.gate_proj pin violated: {l51_fg}");
+            if mixa_i8 && target >= 2.90 {
+                assert_eq!(l51_fg, 4.0, "{tag}: EXL3I8 2.980 should pin L51.mlp.gate_proj at 4.0 bpw");
+            }
+        }
+    }
+
+    #[test]
+    fn kl_table_json_knapsack_overrides_prior() {
+        let cfg30 = GlimmerConfig::muse_glimmer_1_5_30b();
+        // Force L00.o_proj and L48.mlp.gate_proj to dominate KL in a synthetic `watt` table.
+        let kl_json = json!({
+            "units": {
+                "model.language_model.layers.0.self_attn.o_proj.weight": {"kl_2p5": 0.050, "kl_5p0": 0.001},
+                "model.language_model.layers.48.mlp.gate_proj.weight": {"kl_2p5": 0.080, "kl_5p0": 0.002},
+                "L34.o_proj": 0.0001
+            }
+        });
+        let tbl = KlSensitivityTable::from_json_str(&kl_json.to_string()).unwrap();
+        let plan = plan_muse_glimmer_mixa_with(
+            &cfg30,
+            None,
+            Some(2.980),
+            &MixAPlanOptions {
+                q8_lm_head: false,
+                q8_embed: false,
+                albert_pad_256: true,
+                bit_plan: MixABitPlanMode::InvertedBell,
+                kl_table: Some(&tbl),
+                mixa_i8: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tensor_bpw(&plan, "model.language_model.layers.0.self_attn.o_proj.weight"),
+            4.0
+        );
+        assert_eq!(
+            tensor_bpw(&plan, "model.language_model.layers.48.mlp.gate_proj.weight"),
+            4.0
+        );
+        assert!(
+            tensor_bpw(&plan, "model.language_model.layers.34.self_attn.o_proj.weight") < 4.0,
+            "external KL override should demote L34.o_proj below 4.0"
+        );
+        // Fail closed on empty / non-matching JSON.
+        let bad = KlSensitivityTable::from_json_str(r#"{"units": {"nonexistent.weight": 0.01}}"#).unwrap();
+        assert!(plan_muse_glimmer_mixa_with(
+            &cfg30,
+            None,
+            Some(2.980),
+            &MixAPlanOptions {
+                kl_table: Some(&bad),
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn exl3_i8_pair_decode_stats_match_analytical_irwin_hall_law() {
+        let mut min_v = i32::MAX;
+        let mut max_v = i32::MIN;
+        let mut sum0 = 0.0f64;
+        let mut sum1 = 0.0f64;
+        let mut sq0 = 0.0f64;
+        let mut sq1 = 0.0f64;
+        let n = 4096usize;
+        for idx in 0..n {
+            let (q0, q1) = exl3_i8_pair_decode(idx as u32);
+            let a = q0 as i32;
+            let b = q1 as i32;
+            min_v = min_v.min(a).min(b);
+            max_v = max_v.max(a).max(b);
+            sum0 += a as f64;
+            sum1 += b as f64;
+            sq0 += (a * a) as f64;
+            sq1 += (b * b) as f64;
+        }
+        let mean0 = sum0 / (n as f64);
+        let mean1 = sum1 / (n as f64);
+        let var0 = sq0 / (n as f64) - mean0 * mean0;
+        let var1 = sq1 / (n as f64) - mean1 * mean1;
+        eprintln!(
+            "EXL3I8 pair stats: min={min_v} max={max_v} mean=({mean0:.3},{mean1:.3}) var=({var0:.2},{var1:.2}) expected_var={EXL3_I8_VAR}"
+        );
+        assert!(min_v >= -119 && max_v <= 119);
+        assert!(min_v <= -95 && max_v >= 95);
+        assert!(mean0.abs() < 2.5 && mean1.abs() < 2.5);
+        assert!((var0 - EXL3_I8_VAR).abs() < 80.0, "var0={var0}");
+        assert!((var1 - EXL3_I8_VAR).abs() < 80.0, "var1={var1}");
+    }
+
+    #[test]
+    fn exl3_i8_shared_suh_seeds_match_per_input_substage() {
+        let seed = 20261222u64;
+        let dim = 256usize;
+        assert_eq!(exl3_i8_suh_tag("blk.17.attn_q.weight"), "blk.17.attn_in.suh");
+        assert_eq!(exl3_i8_suh_tag("blk.17.attn_gate.weight"), "blk.17.attn_in.suh");
+        assert_eq!(exl3_i8_suh_tag("blk.17.ffn_gate.weight"), "blk.17.ffn_in.suh");
+        assert_eq!(exl3_i8_suh_tag("blk.17.ffn_up.weight"), "blk.17.ffn_in.suh");
+        assert_ne!(exl3_i8_suh_tag("blk.17.attn_output.weight"), "blk.17.attn_in.suh");
+        assert_ne!(exl3_i8_suh_tag("blk.17.ffn_down.weight"), "blk.17.ffn_in.suh");
+
+        let s_q = rademacher_signs(dim, seed, &exl3_i8_suh_tag("blk.17.attn_q.weight"));
+        let s_ag = rademacher_signs(dim, seed, &exl3_i8_suh_tag("blk.17.attn_gate.weight"));
+        let s_fg = rademacher_signs(dim, seed, &exl3_i8_suh_tag("blk.17.ffn_gate.weight"));
+        let s_fu = rademacher_signs(dim, seed, &exl3_i8_suh_tag("blk.17.ffn_up.weight"));
+        assert_eq!(pack_sign_bits(&s_q), pack_sign_bits(&s_ag));
+        assert_eq!(pack_sign_bits(&s_fg), pack_sign_bits(&s_fu));
+        assert_ne!(pack_sign_bits(&s_q), pack_sign_bits(&s_fg));
+    }
+
+    #[test]
+    fn exl3_i8_roundtrip_row_scale_refit_and_beats_t16_snr() {
+        let (out_d, in_d) = (128usize, 256usize);
+        let mut rng = ChaCha8Rng::seed_from_u64(20261222);
+        // Synthetic heavy-tailed weights (15x outlier spikes) rotated inside `EXL3I8` & `EXL3T16`.
+        let w: Vec<f32> = (0..out_d * in_d)
+            .map(|i| {
+                let u1 = ((rng.next_u32() as f64) + 0.5) / ((u32::MAX as f64) + 1.0);
+                let g = gaussian_icdf(u1) as f32 * 0.25;
+                if i % 97 == 5 { g * 15.0 } else { g }
+            })
+            .collect();
+
+        let snr_db = |orig: &[f32], dq: &[f32]| -> f64 {
+            let sig: f64 = orig.iter().map(|&x| (x as f64) * (x as f64)).sum();
+            let err: f64 = orig.iter().zip(dq).map(|(&a, &b)| ((a - b) as f64).powi(2)).sum();
+            10.0 * (sig / err.max(1e-20)).log10()
+        };
+
+        // Compare against `EXL3T16` across `b=4..=8` at true apples-to-apples `L=12` (`4,096` transitions),
+        // and also report `quantize_matrix_exl3_opts` (`eff_l = max(12, 2*b)`) for full transparency.
+        for b_bits in [4u8, 5u8, 6u8, 7u8, 8u8] {
+            let q_i8 = quantize_matrix_exl3_i8_opts(
+                &w, out_d, in_d, None, b_bits, 128, 0.025, 42, "blk.25.attn_q.weight",
+            )
+            .unwrap();
+            assert_eq!(&q_i8.bytes[0..8], EXL3_I8_MAGIC);
+            assert_eq!(q_i8.bytes[16], b_bits);
+            assert_eq!(q_i8.bytes[17], EXL3_I8_L_BITS);
+            let (od, id, dq_i8) = dequantize_matrix_exl3(&q_i8.bytes).unwrap();
+            assert_eq!((od, id), (out_d, in_d));
+
+            // Confirm `row_scale_f32` refit matches or improves SNR over unit `[1.0; out_d]`.
+            let suh_len = in_d.div_ceil(8);
+            let svh_len = out_d.div_ceil(8);
+            let rs_off = 24 + suh_len + svh_len;
+            let mut unit_rs = q_i8.bytes.clone();
+            for r in 0..out_d {
+                unit_rs[rs_off + r * 4..rs_off + r * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
+            }
+            let (_, _, dq_unit) = dequantize_matrix_exl3_i8(&unit_rs).unwrap();
+            let snr_refit = snr_db(&w, &dq_i8);
+            let snr_unit = snr_db(&w, &dq_unit);
+            assert!(
+                snr_refit + 1e-6 >= snr_unit,
+                "b={b_bits}: row_scale_f32 refit ({snr_refit:.4} dB) must >= unit ({snr_unit:.4} dB)"
+            );
+
+            // True `L=12` `EXL3T16` (no `2*b` clamp) on the exact same rotated matrix:
+            let suh_t = rademacher_signs(in_d, 42, "blk.25.attn_q.weight.suh");
+            let svh_t = rademacher_signs(out_d, 42, "blk.25.attn_q.weight.svh");
+            let w_rot_t = rotate_weight_had(&w, out_d, in_d, &svh_t, &suh_t);
+            let mut w_hat_t = vec![0.0f32; out_d * in_d];
+            let d16 = [1.0f64; EXL3_TILE_DIM];
+            let mut tile_in = [0.0f32; EXL3_TILE_ELEMS];
+            for tr in 0..(out_d / EXL3_TILE_DIM) {
+                for tc in 0..(in_d / EXL3_TILE_DIM) {
+                    for lr in 0..EXL3_TILE_DIM {
+                        let s0 = (tr * EXL3_TILE_DIM + lr) * in_d + tc * EXL3_TILE_DIM;
+                        tile_in[lr * 16..(lr + 1) * 16].copy_from_slice(&w_rot_t[s0..s0 + 16]);
+                    }
+                    let (_pk, rec) = viterbi_encode_tile_t16_opts(&tile_in, &d16, b_bits, 12, 0);
+                    for lr in 0..EXL3_TILE_DIM {
+                        let d0 = (tr * EXL3_TILE_DIM + lr) * in_d + tc * EXL3_TILE_DIM;
+                        w_hat_t[d0..d0 + 16].copy_from_slice(&rec[lr * 16..(lr + 1) * 16]);
+                    }
+                }
+            }
+            let dq_t16_l12 = unrotate_weight_had(&w_hat_t, out_d, in_d, &svh_t, &suh_t);
+            let snr_t16_l12 = snr_db(&w, &dq_t16_l12);
+
+            let q_t16_mat = quantize_matrix_exl3_opts(
+                &w, out_d, in_d, None, b_bits, 12, 0, 128, 0.025, 42, "blk.25.attn_q.weight",
+            )
+            .unwrap();
+            let (_, _, dq_t16_mat) = dequantize_matrix_exl3(&q_t16_mat.bytes).unwrap();
+            let snr_t16_mat = snr_db(&w, &dq_t16_mat);
+            eprintln!(
+                "b={b_bits} ({:.1} bpw): EXL3I8(L=12)={snr_refit:.3} dB (unit={snr_unit:.3}) vs EXL3T16(L=12)={snr_t16_l12:.3} dB (d={:+.3}) | T16_mat(L={})={snr_t16_mat:.3} dB",
+                (b_bits as f64) * 0.5,
+                snr_refit - snr_t16_l12,
+                q_t16_mat.l_bits,
+            );
+            // Assert `EXL3I8` strictly beats `EXL3T16` at sub-3 rates (`b=4,5,6`) and stays within
+            // tight parity (or better) at `b=7,8` where `K_SUPER=8` saves `0.047 bpw` of scale overhead.
+            if b_bits <= 6 {
+                assert!(
+                    snr_refit > snr_t16_l12,
+                    "b={b_bits}: EXL3I8(L=12) ({snr_refit:.3} dB) must beat EXL3T16(L=12) ({snr_t16_l12:.3} dB)"
+                );
+            } else {
+                assert!(
+                    snr_refit >= snr_t16_l12 - 0.25,
+                    "b={b_bits}: EXL3I8(L=12) ({snr_refit:.3} dB) regressed >0.25 dB vs EXL3T16(L=12) ({snr_t16_l12:.3} dB)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exl3_i8_block_ldlq_and_albert_pad_invariance() {
+        let (out_d, in_d) = (32usize, 128usize);
+        let mut rng = ChaCha8Rng::seed_from_u64(8881);
+        let w: Vec<f32> = (0..out_d * in_d)
+            .map(|i| {
+                let base = ((rng.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0) * 0.4;
+                if i % 64 == 3 { base * 5.0 } else { base }
+            })
+            .collect();
+        let n_toks = 192usize;
+        let mut x = vec![0.0f32; n_toks * in_d];
+        for t in 0..n_toks {
+            let common = ((rng.next_u32() as f32 / u32::MAX as f32) - 0.5) * 3.0;
+            for c in 0..in_d {
+                let noise = ((rng.next_u32() as f32 / u32::MAX as f32) - 0.5) * 0.6;
+                x[t * in_d + c] = if c % 4 == 0 { common + noise } else { 0.4 * common + noise };
+            }
+        }
+        let h_in = cpu_xt_x_f32(&x, n_toks, in_d);
+        let q_h = quantize_matrix_exl3_i8_opts(
+            &w, out_d, in_d, Some(&h_in), 5, 128, 0.025, 42, "blk.20.ffn_gate.weight",
+        )
+        .unwrap();
+        let q_noh = quantize_matrix_exl3_i8_opts(
+            &w, out_d, in_d, None, 5, 128, 0.025, 42, "blk.20.ffn_gate.weight",
+        )
+        .unwrap();
+        let (_, _, dq_h) = dequantize_matrix_exl3_i8(&q_h.bytes).unwrap();
+        let (_, _, dq_noh) = dequantize_matrix_exl3_i8(&q_noh.bytes).unwrap();
+        let act_rel_mse = |w_hat: &[f32]| -> f64 {
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for t in 0..n_toks {
+                let xr = &x[t * in_d..(t + 1) * in_d];
+                for o in 0..out_d {
+                    let mut yt = 0.0f64;
+                    let mut yh = 0.0f64;
+                    for c in 0..in_d {
+                        yt += (xr[c] as f64) * (w[o * in_d + c] as f64);
+                        yh += (xr[c] as f64) * (w_hat[o * in_d + c] as f64);
+                    }
+                    num += (yt - yh).powi(2);
+                    den += yt.powi(2);
+                }
+            }
+            num / den
+        };
+        let err_h = act_rel_mse(&dq_h);
+        let err_noh = act_rel_mse(&dq_noh);
+        let suh_len = in_d.div_ceil(8);
+        let svh_len = out_d.div_ceil(8);
+        let rs_off = 24 + suh_len + svh_len;
+        let mut unit_h = q_h.bytes.clone();
+        let mut unit_noh = q_noh.bytes.clone();
+        for r in 0..out_d {
+            unit_h[rs_off + r * 4..rs_off + r * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
+            unit_noh[rs_off + r * 4..rs_off + r * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
+        }
+        let (_, _, dq_hu) = dequantize_matrix_exl3_i8(&unit_h).unwrap();
+        let (_, _, dq_nohu) = dequantize_matrix_exl3_i8(&unit_noh).unwrap();
+        eprintln!(
+            "EXL3I8 LDLQ diag (in={in_d}): err_h={err_h:.5} (unit={:.5}) vs err_noh={err_noh:.5} (unit={:.5})",
+            act_rel_mse(&dq_hu),
+            act_rel_mse(&dq_nohu),
+        );
+        assert!(
+            err_h < err_noh,
+            "EXL3I8 Block-LDLQ must reduce activation output error: err_h={err_h:.5} vs err_noh={err_noh:.5}"
+        );
+
+        // Verify exact byte-count match against `estimate_tensor_bytes` + Albert 256-pad invariance.
+        let (rod, rid) = (48usize, 80usize);
+        let w_rect: Vec<f32> = (0..rod * rid)
+            .map(|_| ((rng.next_u32() as f32 / u32::MAX as f32) - 0.5) * 0.4)
+            .collect();
+        let q_pad = quantize_matrix_exl3_i8_opts(
+            &w_rect, rod, rid, None, 8, 256, 0.025, 7, "blk.34.attn_output.weight",
+        )
+        .unwrap();
+        assert_eq!((q_pad.out_dim, q_pad.in_dim), (256, 256));
+        assert_eq!(
+            q_pad.bytes.len() as u64,
+            estimate_tensor_bytes(&[256, 256], MixAKind::Exl3I8 { b_bits: 8 })
+        );
+        let (pod, pid, dq_pad) = dequantize_matrix_exl3(&q_pad.bytes).unwrap();
+        let w_slice = unpad_2d_f32(&dq_pad, pod, pid, rod, rid);
+        let xp: Vec<f32> = (0..rid)
+            .map(|_| ((rng.next_u32() as f32 / u32::MAX as f32) - 0.5) * 2.0)
+            .collect();
+        let mut x_pad = vec![0.0f32; 256];
+        x_pad[..rid].copy_from_slice(&xp);
+        for r in 0..rod {
+            let y_pad: f32 = (0..256).map(|c| dq_pad[r * 256 + c] * x_pad[c]).sum();
+            let y_unpad: f32 = (0..rid).map(|c| w_slice[r * rid + c] * xp[c]).sum();
+            assert!((y_pad - y_unpad).abs() < 1e-5, "EXL3I8 pad invariance broken at row {r}");
+        }
     }
 }
