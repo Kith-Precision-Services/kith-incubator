@@ -2825,18 +2825,12 @@ pub fn quantize_matrix_exl3_i8_opts(
     let svh = rademacher_signs(out_dim, seed, &format!("{tensor_tag}.svh"));
     let mut w_rot_orig = rotate_weight_had(w_ref, out_dim, in_dim, &svh, &suh);
 
-    let (u_mat_opt, d_diag, h_rot_diag) = if let Some(h_raw) = h_eff_opt {
+    let (u_mat_opt, d_diag) = if let Some(h_raw) = h_eff_opt {
         let mut h_rot = rotate_hessian_had_f32(h_raw, in_dim, &suh);
-        // Capture marginal input variances `diag(H_rot)` BEFORE in-place reverse-Cholesky
-        // overwrites `h_rot` with `U` (`d_diag` holds Schur-complement conditional variances,
-        // which collapse on correlated columns and must NOT weight `row_scale_f32`).
-        let h_diag: Vec<f64> = (0..in_dim)
-            .map(|c| (h_rot[c * in_dim + c] as f64).max(1e-12))
-            .collect();
         let d = factor_reverse_ldlq_f32_in_place(&mut h_rot, in_dim, ridge_frac);
-        (Some(h_rot), d, h_diag)
+        (Some(h_rot), d)
     } else {
-        (None, vec![1.0f64; in_dim], vec![1.0f64; in_dim])
+        (None, vec![1.0f64; in_dim])
     };
 
     let tiles_r = out_dim / EXL3_TILE_DIM;
@@ -3027,42 +3021,89 @@ pub fn quantize_matrix_exl3_i8_opts(
     });
 
     drop(w_work);
-    drop(u_mat_opt);
 
-    // Closed-form `diag(H_rot)`-weighted FP32 per-row scale refit in input-rotated `semi_rot` basis:
-    // `r_i = sum_c(H_rot[c,c] * W_semi[i,c] * What_semi[i,c]) / sum_c(H_rot[c,c] * What_semi[i,c]^2)`.
+    // Closed-form exact full-`H` (`H_rot + lambda I = U D U^T`) FP32 per-row scale refit in
+    // input-rotated `semi_rot` basis:
+    //   v_w = w_semi * U,  v_h = w_hat_semi * U
+    //   r_i = <v_w, v_h>_D / <v_h, v_h>_D  ==  (w_semi * H_rot * w_hat_semi^T) / (w_hat_semi * H_rot * w_hat_semi^T)
+    // Using full `U D U^T` (never diagonal-only `diag(H_rot)`) preserves Block-LDLQ off-diagonal
+    // error cancellation with zero errors-in-variables attenuation bias, and scores `proxy_rel_err`
+    // in the exact same `H_rot` metric as `EXL3T16`.
     // On GPU load, Annul folds `svh[i] * row_scale_f32[i]` into `svh_scale_f32[i]` (`0` extra ops).
     unrotate_output_had_in_place(&mut w_rot_orig, out_dim, in_dim, &svh);
     unrotate_output_had_in_place(&mut w_hat_rot, out_dim, in_dim, &svh);
 
     let mut row_scale_f32 = vec![1.0f32; out_dim];
+    let mut row_errs = vec![(0.0f64, 0.0f64); out_dim];
+    let rs_ptr = row_scale_f32.as_mut_ptr() as usize;
+    let re_ptr = row_errs.as_mut_ptr() as usize;
+    let n_workers = crate::glimmer::body::parallel_workers(out_dim * in_dim, out_dim, 65_536);
+    let rows_per = out_dim.div_ceil(n_workers);
+
+    par_for(n_workers, |wi| {
+        let r0 = wi * rows_per;
+        let r1 = (r0 + rows_per).min(out_dim);
+        let mut vw = vec![0.0f32; if u_mat_opt.is_some() { in_dim } else { 0 }];
+        let mut vh = vec![0.0f32; if u_mat_opt.is_some() { in_dim } else { 0 }];
+        for r in r0..r1 {
+            let w_row = &w_rot_orig[r * in_dim..(r + 1) * in_dim];
+            let h_row = &w_hat_rot[r * in_dim..(r + 1) * in_dim];
+            let (ew_slice, eh_slice): (&[f32], &[f32]) = if let Some(ref u_mat) = u_mat_opt {
+                vw.fill(0.0);
+                vh.fill(0.0);
+                for k in 0..in_dim {
+                    let wk = w_row[k];
+                    let hk = h_row[k];
+                    let u_row = &u_mat[k * in_dim + k..(k + 1) * in_dim];
+                    let dst_w = &mut vw[k..in_dim];
+                    let dst_h = &mut vh[k..in_dim];
+                    for j in 0..u_row.len() {
+                        let uv = u_row[j];
+                        dst_w[j] += wk * uv;
+                        dst_h[j] += hk * uv;
+                    }
+                }
+                (&vw, &vh)
+            } else {
+                (w_row, h_row)
+            };
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for c in 0..in_dim {
+                let dc = d_diag[c];
+                let wc = ew_slice[c] as f64;
+                let hc = eh_slice[c] as f64;
+                num += dc * wc * hc;
+                den += dc * hc * hc;
+            }
+            let rs = if den > 1e-20 && num > 0.0 && (num / den).is_finite() {
+                (num / den).clamp(0.5, 2.0) as f32
+            } else {
+                1.0f32
+            };
+            let rs64 = rs as f64;
+            let mut r_num_err = 0.0f64;
+            let mut r_den_sig = 0.0f64;
+            for c in 0..in_dim {
+                let dc = d_diag[c];
+                let wc = ew_slice[c] as f64;
+                let e = wc - rs64 * (eh_slice[c] as f64);
+                r_num_err += dc * e * e;
+                r_den_sig += dc * wc * wc;
+            }
+            unsafe {
+                *(rs_ptr as *mut f32).add(r) = rs;
+                *(re_ptr as *mut (f64, f64)).add(r) = (r_num_err, r_den_sig);
+            }
+        }
+    });
+    drop(u_mat_opt);
+
     let mut total_num_err = 0.0f64;
     let mut total_den_sig = 0.0f64;
-    for r in 0..out_dim {
-        let w_row = &w_rot_orig[r * in_dim..(r + 1) * in_dim];
-        let h_row = &w_hat_rot[r * in_dim..(r + 1) * in_dim];
-        let mut num = 0.0f64;
-        let mut den = 0.0f64;
-        for c in 0..in_dim {
-            let hc_w = h_rot_diag[c];
-            let hc = h_row[c] as f64;
-            num += hc_w * (w_row[c] as f64) * hc;
-            den += hc_w * hc * hc;
-        }
-        let rs = if den > 1e-20 && num > 0.0 && (num / den).is_finite() {
-            (num / den).clamp(0.1, 4.0) as f32
-        } else {
-            1.0f32
-        };
-        row_scale_f32[r] = rs;
-        let rs64 = rs as f64;
-        for c in 0..in_dim {
-            let dc = d_diag[c];
-            let wc = w_row[c] as f64;
-            let e = wc - rs64 * (h_row[c] as f64);
-            total_num_err += dc * e * e;
-            total_den_sig += dc * wc * wc;
-        }
+    for (n, d) in row_errs {
+        total_num_err += n;
+        total_den_sig += d;
     }
 
     let suh_bits = pack_sign_bits(&suh);
@@ -7364,25 +7405,38 @@ mod tests {
         };
         let err_h = act_rel_mse(&dq_h);
         let err_noh = act_rel_mse(&dq_noh);
-        let suh_len = in_d.div_ceil(8);
-        let svh_len = out_d.div_ceil(8);
+        let suh_len = q_h.in_dim.div_ceil(8);
+        let svh_len = q_h.out_dim.div_ceil(8);
         let rs_off = 24 + suh_len + svh_len;
         let mut unit_h = q_h.bytes.clone();
         let mut unit_noh = q_noh.bytes.clone();
-        for r in 0..out_d {
+        for r in 0..q_h.out_dim {
             unit_h[rs_off + r * 4..rs_off + r * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
             unit_noh[rs_off + r * 4..rs_off + r * 4 + 4].copy_from_slice(&1.0f32.to_le_bytes());
         }
         let (_, _, dq_hu) = dequantize_matrix_exl3_i8(&unit_h).unwrap();
         let (_, _, dq_nohu) = dequantize_matrix_exl3_i8(&unit_noh).unwrap();
+        let err_hu = act_rel_mse(&dq_hu);
+        let rs_vals: Vec<f32> = q_h.bytes[rs_off..rs_off + out_d * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let rs_mean = rs_vals.iter().map(|&v| v as f64).sum::<f64>() / (out_d as f64);
         eprintln!(
-            "EXL3I8 LDLQ diag (in={in_d}): err_h={err_h:.5} (unit={:.5}) vs err_noh={err_noh:.5} (unit={:.5})",
-            act_rel_mse(&dq_hu),
+            "EXL3I8 LDLQ diag (in={in_d}): err_h={err_h:.5} (unit={err_hu:.5}, rs_mean={rs_mean:.5}) vs err_noh={err_noh:.5} (unit={:.5})",
             act_rel_mse(&dq_nohu),
         );
         assert!(
             err_h < err_noh,
             "EXL3I8 Block-LDLQ must reduce activation output error: err_h={err_h:.5} vs err_noh={err_noh:.5}"
+        );
+        assert!(
+            err_h <= err_hu + 1e-4,
+            "full-H row_scale_f32 must not worsen Block-LDLQ error vs unit scale: err_h={err_h:.5} vs unit={err_hu:.5}"
+        );
+        assert!(
+            (rs_mean - 1.0).abs() < 0.05,
+            "full-H row_scale_f32 must avoid diagonal attenuation shrinkage: rs_mean={rs_mean:.5}"
         );
 
         // Verify exact byte-count match against `estimate_tensor_bytes` + Albert 256-pad invariance.
