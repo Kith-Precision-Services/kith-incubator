@@ -1244,6 +1244,7 @@ fn backward_loop_layer_visit(
     vc: &LoopLayerVisitCache,
     d_out: &[f64],
     need_dx_in: bool,
+    need_o_grad: bool,
     need_pre_o_grads: bool,
     mut ctrl_ctx: Option<(
         &GlimmerLayerCtrl,
@@ -1298,7 +1299,7 @@ fn backward_loop_layer_visit(
     });
     drop(d_fm);
 
-    let need_fn_in_dx = need_dx_in || need_pre_o_grads || has_ctrl;
+    let need_fn_in_dx = need_dx_in || need_o_grad || need_pre_o_grads || has_ctrl;
     if !need_fn_in_dx {
         return Ok(LayerLocalGrads {
             d_x_in: None,
@@ -1644,6 +1645,9 @@ fn apply_layer_adafactor_updates(
     backend: GlimmerBackend<'_>,
     cpu_dw_scratch: &mut Vec<f32>,
 ) -> Result<(f64, f64, usize)> {
+    if lr == 0.0 {
+        return Ok((0.0, 0.0, 0));
+    }
     let n_vis = vcs.len();
     let mut sum_grms = 0.0f64;
     let mut sum_clip = 0.0f64;
@@ -2334,8 +2338,9 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
     let s_len = ctrls.num_loop_layers();
     let num_layers = cfg.num_hidden_layers;
     let coda_len = num_layers - loop_end;
+    let update_body = cfg_step.lr_body > 0.0;
     let prelude_bwd_start = body_opt.l_start.min(loop_start);
-    let need_prelude_bwd = body_opt.l_start < loop_start;
+    let need_prelude_bwd = update_body && body_opt.l_start < loop_start;
 
     let mut active_rows: Vec<(&CachedHiddenRow, Option<&[f32]>, Vec<usize>)> =
         Vec::with_capacity(rows.len());
@@ -2608,6 +2613,7 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
     let total_v_elems = body_opt.total_v_elems;
     let l_start = body_opt.l_start;
     let l_end = body_opt.l_end;
+    let need_o_target = body_opt.targets.o;
     let need_pre_o_targets = body_opt.targets.any_pre_o();
 
     let mut sum_body_grms = 0.0f64;
@@ -2622,12 +2628,12 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
     for l in (loop_end..num_layers).rev() {
         let c_idx = l - loop_end;
         let t_idx = l - tail.start_layer;
-        let in_band = l >= l_start && l <= l_end;
+        let in_band = update_body && l >= l_start && l <= l_end;
 
         let n_branches = usize::from(use_p2_branch) + usize::from(passes >= 3);
-        let mut vcs = Vec::with_capacity(n_branches * k_batch);
-        let mut lgrads = Vec::with_capacity(n_branches * k_batch);
-        let mut visit_t = Vec::with_capacity(n_branches * k_batch);
+        let mut vcs = Vec::with_capacity(if in_band { n_branches * k_batch } else { 0 });
+        let mut lgrads = Vec::with_capacity(if in_band { n_branches * k_batch } else { 0 });
+        let mut visit_t = Vec::with_capacity(if in_band { n_branches * k_batch } else { 0 });
 
         if use_p2_branch {
             for bi in 0..k_batch {
@@ -2650,14 +2656,17 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                     &vc,
                     &p2_coda_dx[bi],
                     true,
+                    in_band && need_o_target,
                     in_band && need_pre_o_targets,
                     None,
                     backend,
                 )?;
                 p2_coda_dx[bi] = lg.d_x_in.take().unwrap();
-                vcs.push(vc);
-                lgrads.push(lg);
-                visit_t.push(t);
+                if in_band {
+                    vcs.push(vc);
+                    lgrads.push(lg);
+                    visit_t.push(t);
+                }
             }
         }
         if passes >= 3 {
@@ -2681,14 +2690,17 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                     &vc,
                     &plast_coda_dx[bi],
                     true,
+                    in_band && need_o_target,
                     in_band && need_pre_o_targets,
                     None,
                     backend,
                 )?;
                 plast_coda_dx[bi] = lg.d_x_in.take().unwrap();
-                vcs.push(vc);
-                lgrads.push(lg);
-                visit_t.push(t);
+                if in_band {
+                    vcs.push(vc);
+                    lgrads.push(lg);
+                    visit_t.push(t);
+                }
             }
         }
 
@@ -2726,7 +2738,7 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
     // Computes exact `GlimmerLoopGrads`, exact `d_x_prelude[bi]`, and compact `d_out_loop`
     // (`ScaledI16Rows`) for any loop layers in `l_start..=l_end`.
     // -------------------------------------------------------------------------
-    let any_loop_body_unfrozen = l_start < loop_end && l_end >= loop_start;
+    let any_loop_body_unfrozen = update_body && l_start < loop_end && l_end >= loop_start;
     let mut d_out_loop: Vec<Vec<Vec<ScaledI16Rows>>> = (0..passes)
         .map(|_| {
             (0..k_batch)
@@ -2822,6 +2834,7 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                     &vc,
                     &d_x_cur[bi],
                     true,
+                    false,
                     false,
                     ctrl_bwd_ctx,
                     backend,
@@ -2920,6 +2933,7 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                         &vc,
                         &d_out,
                         false,
+                        need_o_target,
                         need_pre_o_targets,
                         None,
                         backend,
@@ -2995,6 +3009,7 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                     &vc,
                     &d_x_prelude[bi],
                     need_dx_further,
+                    in_band && need_o_target,
                     in_band && need_pre_o_targets,
                     None,
                     backend,
@@ -3382,5 +3397,75 @@ mod tests {
             gstats.iter().all(|g| g.gain_rms > 0.0 && g.forget_rms > 0.0 && g.query_frob > 0.0),
             "expected gain, forget, and query to all open off zero: {gstats:?}"
         );
+    }
+
+    #[test]
+    fn loop_only_lr_zero_and_o_proj_only_targets_succeed_cleanly() {
+        let cfg = GlimmerConfig::tiny();
+        let body = GlimmerBody::random_seeded(cfg.clone(), 91);
+        let row = make_row(&cfg, 92);
+        let o_only = UnfrozenTargets::o_proj_only();
+
+        // 1. Pure loop-only (`lr_body == 0.0`) with `--targets o_proj` must not touch base weights
+        //    or crash on empty `d_ao`, while still updating LoopCtrls.
+        let mut tail0 = GlimmerTail::from_body(&body, 0);
+        let orig_o = tail0.layers[1].o_proj.data.to_vec();
+        let mut ctrls0 = GlimmerLoopCtrls::init_closed(1, 3, 4, cfg.hidden_size, 93).unwrap();
+        let mut bopt0 =
+            GlimmerUnfrozenAdaFactor::new(&tail0, 1, 2, o_only.clone(), 0.0, 1.0, 42).unwrap();
+        let mut lopt0 = GlimmerLoopOpt::new(&ctrls0, 0.0, 1.0);
+        let mut scratch = Vec::new();
+        let m0 = run_glimmer_loop_unfrozen_batch_step_on(
+            &mut tail0,
+            &mut ctrls0,
+            &[&row],
+            &mut bopt0,
+            &mut lopt0,
+            &LoopUnfrozenStepConfig {
+                lr_body: 0.0,
+                lr_loop: 1e-2,
+                kl_beta: 0.1,
+                passes: 4,
+                w2: 0.5,
+                need_kl_metric: true,
+            },
+            &[None],
+            GlimmerBackend::Cpu,
+            None,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(&*tail0.layers[1].o_proj.data, &orig_o[..]);
+        assert!(m0.loop_grad_norm > 0.0, "loop_grad_norm should be > 0");
+
+        // 2. Joint `lr_body > 0.0` with `--targets o_proj` only must compute `d_ao` cleanly in
+        //    Sweep 2 without crashing on empty `d_ao`.
+        let mut tail1 = GlimmerTail::from_body(&body, 0);
+        let mut ctrls1 = GlimmerLoopCtrls::init_closed(1, 3, 4, cfg.hidden_size, 94).unwrap();
+        let mut bopt1 =
+            GlimmerUnfrozenAdaFactor::new(&tail1, 1, 2, o_only, 0.0, 1.0, 42).unwrap();
+        let mut lopt1 = GlimmerLoopOpt::new(&ctrls1, 0.0, 1.0);
+        let m1 = run_glimmer_loop_unfrozen_batch_step_on(
+            &mut tail1,
+            &mut ctrls1,
+            &[&row],
+            &mut bopt1,
+            &mut lopt1,
+            &LoopUnfrozenStepConfig {
+                lr_body: 1e-2,
+                lr_loop: 1e-2,
+                kl_beta: 0.1,
+                passes: 3,
+                w2: 0.5,
+                need_kl_metric: true,
+            },
+            &[None],
+            GlimmerBackend::Cpu,
+            None,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(m1.mean_body_grad_rms > 0.0, "o_proj grad_rms should be > 0");
+        assert_ne!(&*tail1.layers[1].o_proj.data, &orig_o[..]);
     }
 }

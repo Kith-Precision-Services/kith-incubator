@@ -839,6 +839,11 @@ struct VkState {
     scratch_out: Option<OwnedVkBuf>,
     scratch_multi_in: [Option<OwnedVkBuf>; 3],
     scratch_multi_out: [Option<OwnedVkBuf>; 3],
+    dev_in: Option<OwnedVkBuf>,
+    dev_out: Option<OwnedVkBuf>,
+    dev_multi_in: [Option<OwnedVkBuf>; 3],
+    dev_multi_out: [Option<OwnedVkBuf>; 3],
+    host_stage: Option<OwnedVkBuf>,
     scratch_partials: Option<OwnedVkBuf>,
     staging: Option<OwnedVkBuf>,
     head: HeadScratch,
@@ -1300,57 +1305,82 @@ fn alloc_mapped_buf_on(
         d.create_buffer(
             &vk::BufferCreateInfo::default()
                 .size(alloc_bytes as u64)
-                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                .usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                )
                 .sharing_mode(vk::SharingMode::EXCLUSIVE),
             None,
         )
     }
     .map_err(|e| anyhow::anyhow!("create_buffer({alloc_bytes}): {e:?}"))?;
     let req = unsafe { d.get_buffer_memory_requirements(buf) };
-    let Some(ti) = pick_mem_type(gpu, req.memory_type_bits, prefer_order) else {
+
+    let mut candidates: Vec<u32> = Vec::with_capacity(prefer_order.len() + 2);
+    for &want in prefer_order {
+        if let Some(ti) = gpu.memory_type(req.memory_type_bits, want) {
+            if !candidates.contains(&ti) {
+                candidates.push(ti);
+            }
+        }
+    }
+    for t in 0..gpu.memory.memory_type_count {
+        if req.memory_type_bits & (1 << t) != 0
+            && gpu.memory.memory_types[t as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            && !candidates.contains(&t)
+        {
+            candidates.push(t);
+        }
+    }
+    if candidates.is_empty() {
         unsafe { d.destroy_buffer(buf, None) };
         bail!("no suitable host-visible Vulkan memory type for {alloc_bytes} bytes");
-    };
-    let mem = match unsafe {
-        d.allocate_memory(
-            &vk::MemoryAllocateInfo::default()
-                .allocation_size(req.size)
-                .memory_type_index(ti),
-            None,
-        )
-    } {
-        Ok(m) => m,
-        Err(e) => {
-            unsafe { d.destroy_buffer(buf, None) };
-            bail!("allocate_memory({}): {e:?}", req.size);
-        }
-    };
-    if let Err(e) = unsafe { d.bind_buffer_memory(buf, mem, 0) } {
-        unsafe {
-            d.destroy_buffer(buf, None);
-            d.free_memory(mem, None);
-        }
-        bail!("bind_buffer_memory: {e:?}");
     }
-    let ptr = match unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
-        Ok(p) => p as *mut u8,
-        Err(e) => {
-            unsafe {
-                d.destroy_buffer(buf, None);
-                d.free_memory(mem, None);
+
+    let mut last_err = None;
+    for ti in candidates {
+        let mem = match unsafe {
+            d.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(ti),
+                None,
+            )
+        } {
+            Ok(m) => m,
+            Err(e) => {
+                last_err = Some(anyhow::anyhow!("allocate_memory({}, ti={ti}): {e:?}", req.size));
+                continue;
             }
-            bail!("map_memory: {e:?}");
+        };
+        if let Err(e) = unsafe { d.bind_buffer_memory(buf, mem, 0) } {
+            unsafe { d.free_memory(mem, None) };
+            last_err = Some(anyhow::anyhow!("bind_buffer_memory(ti={ti}): {e:?}"));
+            continue;
         }
-    };
-    Ok(OwnedVkBuf {
-        buf,
-        mem,
-        ptr,
-        bytes: alloc_bytes,
-        elem_offset: 0,
-        is_host_import: false,
-        last_used: 0,
-    })
+        let ptr = match unsafe { d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+            Ok(p) => p as *mut u8,
+            Err(e) => {
+                unsafe { d.free_memory(mem, None) };
+                last_err = Some(anyhow::anyhow!("map_memory(ti={ti}): {e:?}"));
+                continue;
+            }
+        };
+        return Ok(OwnedVkBuf {
+            buf,
+            mem,
+            ptr,
+            bytes: alloc_bytes,
+            elem_offset: 0,
+            is_host_import: false,
+            last_used: 0,
+        });
+    }
+    unsafe { d.destroy_buffer(buf, None) };
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to allocate {alloc_bytes}-byte mapped buffer")))
 }
 
 fn ensure_head_buf<'a>(
@@ -1767,6 +1797,11 @@ impl GlimmerVulkan {
                 scratch_out: None,
                 scratch_multi_in: [None, None, None],
                 scratch_multi_out: [None, None, None],
+                dev_in: None,
+                dev_out: None,
+                dev_multi_in: [None, None, None],
+                dev_multi_out: [None, None, None],
+                host_stage: None,
                 scratch_partials: None,
                 staging: None,
                 head: HeadScratch::default(),
@@ -1859,6 +1894,137 @@ impl GlimmerVulkan {
 
     fn pure_device_local_heap_bytes(&self) -> u64 {
         best_heap_bytes_for_flags(&self.gpu, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    }
+
+    /// True on discrete PCIe GPUs (e.g. NVIDIA A100/H100/Blackwell) where `HOST_VISIBLE | HOST_CACHED`
+    /// lives in CPU system RAM over PCIe, while pure `DEVICE_LOCAL` lives in full-bandwidth VRAM.
+    /// False on UMA GPUs (e.g. AMD Strix Halo) where mapped host-cached buffers are already in unified RAM.
+    fn is_discrete_vram(&self) -> bool {
+        self.gpu.props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+            && self.pure_device_local_heap_bytes() > 0
+    }
+
+    fn ensure_dev_buf(&self, slot: &mut Option<OwnedVkBuf>, bytes: usize) -> Result<vk::Buffer> {
+        let req = bytes.max(64).next_multiple_of(16);
+        if slot.as_ref().is_none_or(|b| b.bytes < req) {
+            if let Some(old) = slot.take() {
+                old.destroy(&self.gpu.device);
+            }
+            *slot = Some(self.alloc_train_buf(req)?);
+        }
+        Ok(slot.as_ref().unwrap().buf)
+    }
+
+    fn ensure_host_stage<'a>(
+        gpu: &Gpu,
+        slot: &'a mut Option<OwnedVkBuf>,
+        bytes: usize,
+    ) -> Result<&'a OwnedVkBuf> {
+        let prefer_host = [
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+        ];
+        ensure_head_buf(gpu, slot, bytes, &prefer_host)
+    }
+
+    unsafe fn cmd_copy_and_barrier_to_compute(
+        &self,
+        copies: &[(vk::Buffer, u64, vk::Buffer, u64, u64)],
+    ) {
+        if copies.is_empty() {
+            return;
+        }
+        let d = &self.gpu.device;
+        for &(src, src_off, dst, dst_off, size) in copies {
+            if size == 0 {
+                continue;
+            }
+            let region = [vk::BufferCopy {
+                src_offset: src_off,
+                dst_offset: dst_off,
+                size,
+            }];
+            unsafe { d.cmd_copy_buffer(self.cmd_buf, src, dst, &region) };
+        }
+        let barrier = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+        unsafe {
+            d.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &barrier,
+                &[],
+                &[],
+            );
+        }
+    }
+
+    unsafe fn cmd_barrier_and_copy_to_host(
+        &self,
+        copies: &[(vk::Buffer, u64, vk::Buffer, u64, u64)],
+    ) {
+        let d = &self.gpu.device;
+        if copies.is_empty() {
+            let end_b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            unsafe {
+                d.cmd_pipeline_barrier(
+                    self.cmd_buf,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &end_b,
+                    &[],
+                    &[],
+                );
+            }
+            return;
+        }
+        let to_xfer = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+        unsafe {
+            d.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &to_xfer,
+                &[],
+                &[],
+            );
+        }
+        for &(src, src_off, dst, dst_off, size) in copies {
+            if size == 0 {
+                continue;
+            }
+            let region = [vk::BufferCopy {
+                src_offset: src_off,
+                dst_offset: dst_off,
+                size,
+            }];
+            unsafe { d.cmd_copy_buffer(self.cmd_buf, src, dst, &region) };
+        }
+        let to_host = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        unsafe {
+            d.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &to_host,
+                &[],
+                &[],
+            );
+        }
     }
 
     fn upload_bytes_staged(
@@ -2737,6 +2903,38 @@ impl GlimmerVulkan {
         gz: u32,
         reduce_dx: Option<(vk::Buffer, u32)>,
     ) -> Result<()> {
+        self.dispatch_and_wait_staged(
+            st,
+            pipeline,
+            b0,
+            b1,
+            b2,
+            params,
+            gx,
+            gy,
+            gz,
+            reduce_dx,
+            &[],
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_and_wait_staged(
+        &self,
+        st: &mut VkState,
+        pipeline: vk::Pipeline,
+        b0: vk::Buffer,
+        b1: vk::Buffer,
+        b2: vk::Buffer,
+        params: &MatmulParams,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        reduce_dx: Option<(vk::Buffer, u32)>,
+        stage_in: &[(vk::Buffer, u64, vk::Buffer, u64, u64)],
+        stage_out: &[(vk::Buffer, u64, vk::Buffer, u64, u64)],
+    ) -> Result<()> {
         let d = &self.gpu.device;
         self.update_main_desc(st, b0, b1, b2);
         if let Some((dx_buf, _)) = reduce_dx {
@@ -2758,6 +2956,7 @@ impl GlimmerVulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| anyhow::anyhow!("begin_command_buffer: {e:?}"))?;
+            self.cmd_copy_and_barrier_to_compute(stage_in);
             d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(
                 self.cmd_buf,
@@ -2818,18 +3017,7 @@ impl GlimmerVulkan {
                 );
                 d.cmd_dispatch(self.cmd_buf, n_elems.div_ceil(256), 1, 1);
             }
-            let barrier = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            d.cmd_pipeline_barrier(
-                self.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &barrier,
-                &[],
-                &[],
-            );
+            self.cmd_barrier_and_copy_to_host(stage_out);
             d.end_command_buffer(self.cmd_buf)
                 .map_err(|e| anyhow::anyhow!("end_command_buffer: {e:?}"))?;
             d.reset_fences(&[self.fence])
@@ -2899,7 +3087,26 @@ impl GlimmerVulkan {
             w_elem_offset,
             split_k: 1,
         };
-        let res = self.dispatch_and_wait(&mut st, pipe, bx, bw, by, &params, gx, gy, 1, None);
+        let res = if self.is_discrete_vram() {
+            let dbx = self.ensure_dev_buf(&mut st.dev_in, bytes_x)?;
+            let dby = self.ensure_dev_buf(&mut st.dev_out, bytes_y)?;
+            self.dispatch_and_wait_staged(
+                &mut st,
+                pipe,
+                dbx,
+                bw,
+                dby,
+                &params,
+                gx,
+                gy,
+                1,
+                None,
+                &[(bx, 0, dbx, 0, bytes_x as u64)],
+                &[(dby, 0, by, 0, bytes_y as u64)],
+            )
+        } else {
+            self.dispatch_and_wait(&mut st, pipe, bx, bw, by, &params, gx, gy, 1, None)
+        };
         st.counters.dispatches += 1;
         let out = res.map(|()| {
             let t_cvt2 = Instant::now();
@@ -2997,9 +3204,28 @@ impl GlimmerVulkan {
         st.counters.cvt_ms += t_cvt.elapsed().as_secs_f64() * 1e3;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
+        let discrete = self.is_discrete_vram();
+        let dbx = if discrete {
+            self.ensure_dev_buf(&mut st.dev_in, bytes_x)?
+        } else {
+            bx
+        };
+        let mut stage_out_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)> = Vec::new();
         let d = &self.gpu.device;
-        for (ji, &(bw, _, _, by, _, _, _)) in resolved.iter().enumerate() {
-            update_storage_desc_set(d, self.desc_sets_multi[ji], &[bx, bw, by]);
+        for (ji, &(bw, _, out_dim, by, _, _, _)) in resolved.iter().enumerate() {
+            let comp_by = if discrete {
+                let bytes_y = t * out_dim * 4;
+                let dby = if ji == 0 {
+                    self.ensure_dev_buf(&mut st.dev_out, bytes_y)?
+                } else {
+                    self.ensure_dev_buf(&mut st.dev_multi_out[ji - 1], bytes_y)?
+                };
+                stage_out_copies.push((dby, 0, by, 0, bytes_y as u64));
+                dby
+            } else {
+                by
+            };
+            update_storage_desc_set(d, self.desc_sets_multi[ji], &[dbx, bw, comp_by]);
         }
 
         let res = (|| -> Result<()> {
@@ -3012,6 +3238,9 @@ impl GlimmerVulkan {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| anyhow::anyhow!("begin_command_buffer: {e:?}"))?;
+                if discrete {
+                    self.cmd_copy_and_barrier_to_compute(&[(bx, 0, dbx, 0, bytes_x as u64)]);
+                }
                 for (ji, &(_, w_off, out_dim, _, pipe, gx, gy)) in resolved.iter().enumerate() {
                     let params = MatmulParams {
                         t: t as u32,
@@ -3042,18 +3271,7 @@ impl GlimmerVulkan {
                     );
                     d.cmd_dispatch(self.cmd_buf, gx, gy, 1);
                 }
-                let barrier = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
-                d.cmd_pipeline_barrier(
-                    self.cmd_buf,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &barrier,
-                    &[],
-                    &[],
-                );
+                self.cmd_barrier_and_copy_to_host(&stage_out_copies);
             }
             self.submit_and_wait_cmd()
         })();
@@ -3128,6 +3346,15 @@ impl GlimmerVulkan {
             w_elem_offset,
             split_k,
         };
+        let discrete = self.is_discrete_vram();
+        let (comp_bdy, comp_bdx) = if discrete {
+            (
+                self.ensure_dev_buf(&mut st.dev_in, bytes_dy)?,
+                self.ensure_dev_buf(&mut st.dev_out, bytes_dx)?,
+            )
+        } else {
+            (bdy, bdx)
+        };
         let (out_buf, reduce_dx) = if split_k > 1 {
             let p_bytes = (split_k as usize) * bytes_dx;
             let p_buf = match self.ensure_partials(&mut st, p_bytes) {
@@ -3137,11 +3364,31 @@ impl GlimmerVulkan {
                     return Err(e);
                 }
             };
-            (p_buf, Some((bdx, (t * in_dim) as u32)))
+            (p_buf, Some((comp_bdx, (t * in_dim) as u32)))
         } else {
-            (bdx, None)
+            (comp_bdx, None)
         };
-        let res = self.dispatch_and_wait(&mut st, pipe, bdy, bw, out_buf, &params, gx, gy, split_k, reduce_dx);
+        let res = if discrete {
+            self.dispatch_and_wait_staged(
+                &mut st,
+                pipe,
+                comp_bdy,
+                bw,
+                out_buf,
+                &params,
+                gx,
+                gy,
+                split_k,
+                reduce_dx,
+                &[
+                    (bdy, 0, comp_bdy, 0, bytes_dy as u64),
+                    (bdx, 0, comp_bdx, 0, bytes_dx as u64),
+                ],
+                &[(comp_bdx, 0, bdx, 0, bytes_dx as u64)],
+            )
+        } else {
+            self.dispatch_and_wait(&mut st, pipe, bdy, bw, out_buf, &params, gx, gy, split_k, reduce_dx)
+        };
         st.counters.dispatches += 1;
         if res.is_ok() {
             let t_cvt2 = Instant::now();
@@ -3270,23 +3517,50 @@ impl GlimmerVulkan {
             };
             copy_f64_to_f32(dy, dst_ptr);
         }
+        let discrete = self.is_discrete_vram();
         let dx_ptr = st.scratch_out.as_ref().unwrap().ptr;
         if add_to_existing {
             copy_f64_to_f32(dx, dx_ptr as *mut f32);
-        } else {
+        } else if !discrete {
             unsafe { std::ptr::write_bytes(dx_ptr, 0, bytes_dx) };
         }
         st.counters.cvt_ms += t_cvt.elapsed().as_secs_f64() * 1e3;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
+        let comp_bdx = if discrete {
+            self.ensure_dev_buf(&mut st.dev_out, bytes_dx)?
+        } else {
+            bdx
+        };
+        let mut stage_in_copies: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)> = Vec::new();
         let d = &self.gpu.device;
-        for (ji, &(bdy, bw, _, _, _, _, _, split_k)) in resolved.iter().enumerate() {
-            let out_b = if split_k > 1 { p_buf } else { bdx };
-            update_storage_desc_set(d, self.desc_sets_multi[ji], &[bdy, bw, out_b]);
+        for (ji, &(bdy, bw, _, out_dim, _, _, _, split_k)) in resolved.iter().enumerate() {
+            let comp_bdy = if discrete {
+                let bytes_dy = t * out_dim * 4;
+                let db = if ji == 0 {
+                    self.ensure_dev_buf(&mut st.dev_in, bytes_dy)?
+                } else {
+                    self.ensure_dev_buf(&mut st.dev_multi_in[ji - 1], bytes_dy)?
+                };
+                stage_in_copies.push((bdy, 0, db, 0, bytes_dy as u64));
+                db
+            } else {
+                bdy
+            };
+            let out_b = if split_k > 1 { p_buf } else { comp_bdx };
+            update_storage_desc_set(d, self.desc_sets_multi[ji], &[comp_bdy, bw, out_b]);
             if split_k > 1 {
-                update_storage_desc_set(d, self.desc_sets_reduce_multi[ji], &[p_buf, bdx]);
+                update_storage_desc_set(d, self.desc_sets_reduce_multi[ji], &[p_buf, comp_bdx]);
             }
         }
+        if discrete && add_to_existing {
+            stage_in_copies.push((bdx, 0, comp_bdx, 0, bytes_dx as u64));
+        }
+        let stage_out_copies = if discrete {
+            vec![(comp_bdx, 0, bdx, 0, bytes_dx as u64)]
+        } else {
+            Vec::new()
+        };
 
         let n_elems = (t * in_dim) as u32;
         let res = (|| -> Result<()> {
@@ -3299,6 +3573,18 @@ impl GlimmerVulkan {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| anyhow::anyhow!("begin_command_buffer: {e:?}"))?;
+                if discrete {
+                    if !add_to_existing {
+                        d.cmd_fill_buffer(
+                            self.cmd_buf,
+                            comp_bdx,
+                            0,
+                            (bytes_dx.next_multiple_of(4)) as u64,
+                            0,
+                        );
+                    }
+                    self.cmd_copy_and_barrier_to_compute(&stage_in_copies);
+                }
                 let mid = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
@@ -3382,18 +3668,7 @@ impl GlimmerVulkan {
                         d.cmd_dispatch(self.cmd_buf, n_elems.div_ceil(256), 1, 1);
                     }
                 }
-                let end_b = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
-                d.cmd_pipeline_barrier(
-                    self.cmd_buf,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &end_b,
-                    &[],
-                    &[],
-                );
+                self.cmd_barrier_and_copy_to_host(&stage_out_copies);
             }
             self.submit_and_wait_cmd()
         })();
@@ -3459,8 +3734,18 @@ impl GlimmerVulkan {
             self.release_if_transient(&mut st, transient, key);
             bail!("lm_head index range exceeds u32 addressing");
         }
-        let logits_buf = ensure_head_buf(&self.gpu, &mut st.head.logits, bytes_logits, &prefer_dev)?.buf;
+        let discrete = self.is_discrete_vram();
+        let logits_buf = if discrete {
+            self.ensure_dev_buf(&mut st.head.logits, bytes_logits)?
+        } else {
+            ensure_head_buf(&self.gpu, &mut st.head.logits, bytes_logits, &prefer_dev)?.buf
+        };
         let argmax_buf = ensure_head_buf(&self.gpu, &mut st.head.argmax, t * 4, &prefer_host)?.buf;
+        let comp_bx = if discrete {
+            self.ensure_dev_buf(&mut st.dev_in, bytes_x)?
+        } else {
+            bx
+        };
 
         let t_cvt = Instant::now();
         copy_f64_to_f32(x, st.scratch_in.as_ref().unwrap().ptr as *mut f32);
@@ -3484,7 +3769,7 @@ impl GlimmerVulkan {
             cap: cap as f32,
         };
 
-        self.update_main_desc(&mut st, bx, bw, logits_buf);
+        self.update_main_desc(&mut st, comp_bx, bw, logits_buf);
         let d = &self.gpu.device;
         update_storage_desc_set(d, self.desc_set_head_softcap, &[logits_buf, argmax_buf]);
 
@@ -3506,6 +3791,9 @@ impl GlimmerVulkan {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| anyhow::anyhow!("begin_command_buffer: {e:?}"))?;
+                if discrete {
+                    self.cmd_copy_and_barrier_to_compute(&[(bx, 0, comp_bx, 0, bytes_x as u64)]);
+                }
                 d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe_mm);
                 d.cmd_bind_descriptor_sets(
                     self.cmd_buf,
@@ -3695,7 +3983,12 @@ impl GlimmerVulkan {
             self.release_if_transient(&mut st, transient, key);
             bail!("lm_head index range exceeds u32 addressing");
         }
-        let dlogits_buf = ensure_head_buf(&self.gpu, &mut st.head.dlogits, bytes_dlogits, &prefer_dev)?.buf;
+        let discrete = self.is_discrete_vram();
+        let dlogits_buf = if discrete {
+            self.ensure_dev_buf(&mut st.head.dlogits, bytes_dlogits)?
+        } else {
+            ensure_head_buf(&self.gpu, &mut st.head.dlogits, bytes_dlogits, &prefer_dev)?.buf
+        };
         let meta_buf = ensure_head_buf(&self.gpu, &mut st.head.meta, meta_u32.len() * 4, &prefer_host)?.buf;
         let sp_ids_buf = ensure_head_buf(&self.gpu, &mut st.head.sp_ids, sp_ids.len().max(1) * 4, &prefer_host)?.buf;
         let sp_probs_buf = ensure_head_buf(&self.gpu, &mut st.head.sp_probs, sp_probs.len().max(1) * 4, &prefer_host)?.buf;
@@ -3726,8 +4019,16 @@ impl GlimmerVulkan {
         // Pass 1: multi-WG online-softmax partial (max_v, sum_e) -> reduce + sparse TV/CE/mean_g.
         let split_v = if vocab >= 8192 { HEAD_SPLIT_V } else { 1 };
         let st_part_bytes = sum_n_act * split_v * 4;
-        let part_max_buf = ensure_head_buf(&self.gpu, &mut st.head.part_max, st_part_bytes, &prefer_dev)?.buf;
-        let part_sum_buf = ensure_head_buf(&self.gpu, &mut st.head.part_sum, st_part_bytes, &prefer_dev)?.buf;
+        let part_max_buf = if discrete {
+            self.ensure_dev_buf(&mut st.head.part_max, st_part_bytes)?
+        } else {
+            ensure_head_buf(&self.gpu, &mut st.head.part_max, st_part_bytes, &prefer_dev)?.buf
+        };
+        let part_sum_buf = if discrete {
+            self.ensure_dev_buf(&mut st.head.part_sum, st_part_bytes)?
+        } else {
+            ensure_head_buf(&self.gpu, &mut st.head.part_sum, st_part_bytes, &prefer_dev)?.buf
+        };
 
         let d = &self.gpu.device;
         update_storage_desc_set(
@@ -3891,9 +4192,22 @@ impl GlimmerVulkan {
                 weights_f32.len(),
             );
             // Zero scratch_out when split_k == 1 since mm_dx accumulates `+=` in place.
-            std::ptr::write_bytes(st.scratch_out.as_ref().unwrap().ptr, 0, bytes_dh);
+            if !discrete {
+                std::ptr::write_bytes(st.scratch_out.as_ref().unwrap().ptr, 0, bytes_dh);
+            }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let comp_bdh = if discrete {
+            self.ensure_dev_buf(&mut st.dev_out, bytes_dh)?
+        } else {
+            bdh
+        };
+        let stage_out_dh = if discrete {
+            vec![(comp_bdh, 0, bdh, 0, bytes_dh as u64)]
+        } else {
+            Vec::new()
+        };
 
         // Pass 2: fused loss grad + softcap backward -> lm_head.matmul_add_dx -> read back d_act_h.
         let split_k = self.choose_dx_split_k(sum_n_act, vocab, in_dim, w_elem_offset);
@@ -3913,9 +4227,9 @@ impl GlimmerVulkan {
                     return Err(e);
                 }
             };
-            (p_buf, Some((bdh, (sum_n_act * in_dim) as u32)))
+            (p_buf, Some((comp_bdh, (sum_n_act * in_dim) as u32)))
         } else {
-            (bdh, None)
+            (comp_bdh, None)
         };
 
         update_storage_desc_set(
@@ -3977,6 +4291,27 @@ impl GlimmerVulkan {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| anyhow::anyhow!("begin_command_buffer: {e:?}"))?;
+                if discrete {
+                    d.cmd_fill_buffer(
+                        self.cmd_buf,
+                        comp_bdh,
+                        0,
+                        (bytes_dh.next_multiple_of(4)) as u64,
+                        0,
+                    );
+                    let fill_b = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                    d.cmd_pipeline_barrier(
+                        self.cmd_buf,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &fill_b,
+                        &[],
+                        &[],
+                    );
+                }
                 d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.head_gr_dense.pipe);
                 d.cmd_bind_descriptor_sets(
                     self.cmd_buf,
@@ -4088,18 +4423,7 @@ impl GlimmerVulkan {
                     d.cmd_dispatch(self.cmd_buf, n_elems.div_ceil(256), 1, 1);
                 }
 
-                let end_b = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
-                d.cmd_pipeline_barrier(
-                    self.cmd_buf,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::HOST,
-                    vk::DependencyFlags::empty(),
-                    &end_b,
-                    &[],
-                    &[],
-                );
+                self.cmd_barrier_and_copy_to_host(&stage_out_dh);
             }
             self.submit_and_wait_cmd()
         })();
@@ -4247,17 +4571,27 @@ impl GlimmerVulkan {
         }
 
         // Fallback for `top_k > MAX_HEAD_TOPK` (exceeds shader shared-memory winner array).
-        let st = self.state.borrow();
+        let mut st = self.state.borrow_mut();
         if head.gen != st.head.gen || st.head.logits.is_none() {
             bail!("stale or missing GPU-resident head logits handle");
         }
-        let base_ptr = st.head.logits.as_ref().unwrap().ptr as *const f32;
+        let (logits_buf, base_ptr) = {
+            let b = st.head.logits.as_ref().unwrap();
+            (b.buf, b.ptr as *const f32)
+        };
         let mut row_buf = vec![0.0f32; vocab];
         let mut out = Vec::with_capacity(abs_rows.len());
         let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
         for &r in abs_rows {
-            unsafe {
-                std::ptr::copy_nonoverlapping(base_ptr.add(r * vocab), row_buf.as_mut_ptr(), vocab);
+            if !base_ptr.is_null() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(base_ptr.add(r * vocab), row_buf.as_mut_ptr(), vocab);
+                }
+            } else {
+                let dst_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(row_buf.as_mut_ptr() as *mut u8, vocab * 4)
+                };
+                self.download_bytes_staged(&mut st, logits_buf, (r * vocab * 4) as u64, dst_bytes)?;
             }
             top.clear();
             for (tid, &lv) in row_buf.iter().enumerate() {
@@ -4732,37 +5066,95 @@ impl GlimmerVulkan {
         if total_t == 0 || qr.len() != total_t * qd {
             bail!("attn_fwd qr len ({}) != total_t*qd ({})", qr.len(), total_t * qd);
         }
-        let prefer_host = [
-            vk::MemoryPropertyFlags::HOST_VISIBLE
-                | vk::MemoryPropertyFlags::HOST_COHERENT
-                | vk::MemoryPropertyFlags::HOST_CACHED,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        ];
+        let discrete = self.is_discrete_vram();
+        let bytes_q = total_t * qd * 4;
+        let bytes_kv = total_kv * kvd * 4;
+        let bytes_meta = meta_u32.len() * 4;
+        let bytes_out = total_t * qd * 4;
+        let bytes_lse = total_t * n_heads * 4;
+
         let mut st = self.state.borrow_mut();
-        let q_buf = ensure_head_buf(&self.gpu, &mut st.attn.q, total_t * qd * 4, &prefer_host)?.buf;
-        let k_buf = ensure_head_buf(&self.gpu, &mut st.attn.k, total_kv * kvd * 4, &prefer_host)?.buf;
-        let v_buf = ensure_head_buf(&self.gpu, &mut st.attn.v, total_kv * kvd * 4, &prefer_host)?.buf;
-        let meta_buf = ensure_head_buf(&self.gpu, &mut st.attn.meta, meta_u32.len() * 4, &prefer_host)?.buf;
-        let out_buf = ensure_head_buf(&self.gpu, &mut st.attn.out, total_t * qd * 4, &prefer_host)?.buf;
-        let lse_buf = ensure_head_buf(&self.gpu, &mut st.attn.lse, total_t * n_heads * 4, &prefer_host)?.buf;
+        let (q_buf, k_buf, v_buf, meta_buf, out_buf, lse_buf) = if discrete {
+            (
+                self.ensure_dev_buf(&mut st.attn.q, bytes_q)?,
+                self.ensure_dev_buf(&mut st.attn.k, bytes_kv)?,
+                self.ensure_dev_buf(&mut st.attn.v, bytes_kv)?,
+                self.ensure_dev_buf(&mut st.attn.meta, bytes_meta)?,
+                self.ensure_dev_buf(&mut st.attn.out, bytes_out)?,
+                self.ensure_dev_buf(&mut st.attn.lse, bytes_lse)?,
+            )
+        } else {
+            let prefer_host = [
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ];
+            (
+                ensure_head_buf(&self.gpu, &mut st.attn.q, bytes_q, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.attn.k, bytes_kv, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.attn.v, bytes_kv, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.attn.meta, bytes_meta, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.attn.out, bytes_out, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.attn.lse, bytes_lse, &prefer_host)?.buf,
+            )
+        };
+
+        let mut stage_in: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)> = Vec::new();
+        let mut stage_out: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)> = Vec::new();
+        let (off_out, off_lse) = (0usize, bytes_out.next_multiple_of(16));
 
         let t_cvt = Instant::now();
-        copy_f64_to_f32(qr, st.attn.q.as_ref().unwrap().ptr as *mut f32);
-        let k_ptr = st.attn.k.as_ref().unwrap().ptr as *mut f32;
-        let v_ptr = st.attn.v.as_ref().unwrap().ptr as *mut f32;
-        let mut kv_off = 0usize;
-        for it in items {
-            let n_el = (it.prefix_len + it.block_len) * kvd;
-            copy_f64_to_f32(&it.k_all[..n_el], unsafe { k_ptr.add(kv_off) });
-            copy_f64_to_f32(&it.v_all[..n_el], unsafe { v_ptr.add(kv_off) });
-            kv_off += n_el;
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                meta_u32.as_ptr(),
-                st.attn.meta.as_ref().unwrap().ptr as *mut u32,
-                meta_u32.len(),
-            );
+        if discrete {
+            let off_q = 0usize;
+            let off_k = (off_q + bytes_q).next_multiple_of(16);
+            let off_v = (off_k + bytes_kv).next_multiple_of(16);
+            let off_meta = (off_v + bytes_kv).next_multiple_of(16);
+            let need_stage = (off_meta + bytes_meta).max(off_lse + bytes_lse);
+            let stage = Self::ensure_host_stage(&self.gpu, &mut st.host_stage, need_stage)?;
+            let s_buf = stage.buf;
+            let s_ptr = stage.ptr;
+            copy_f64_to_f32(qr, unsafe { s_ptr.add(off_q) as *mut f32 });
+            let k_ptr = unsafe { s_ptr.add(off_k) as *mut f32 };
+            let v_ptr = unsafe { s_ptr.add(off_v) as *mut f32 };
+            let mut kv_off = 0usize;
+            for it in items {
+                let n_el = (it.prefix_len + it.block_len) * kvd;
+                copy_f64_to_f32(&it.k_all[..n_el], unsafe { k_ptr.add(kv_off) });
+                copy_f64_to_f32(&it.v_all[..n_el], unsafe { v_ptr.add(kv_off) });
+                kv_off += n_el;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    meta_u32.as_ptr(),
+                    s_ptr.add(off_meta) as *mut u32,
+                    meta_u32.len(),
+                );
+            }
+            stage_in.push((s_buf, off_q as u64, q_buf, 0, bytes_q as u64));
+            stage_in.push((s_buf, off_k as u64, k_buf, 0, bytes_kv as u64));
+            stage_in.push((s_buf, off_v as u64, v_buf, 0, bytes_kv as u64));
+            stage_in.push((s_buf, off_meta as u64, meta_buf, 0, bytes_meta as u64));
+            stage_out.push((out_buf, 0, s_buf, off_out as u64, bytes_out as u64));
+            stage_out.push((lse_buf, 0, s_buf, off_lse as u64, bytes_lse as u64));
+        } else {
+            copy_f64_to_f32(qr, st.attn.q.as_ref().unwrap().ptr as *mut f32);
+            let k_ptr = st.attn.k.as_ref().unwrap().ptr as *mut f32;
+            let v_ptr = st.attn.v.as_ref().unwrap().ptr as *mut f32;
+            let mut kv_off = 0usize;
+            for it in items {
+                let n_el = (it.prefix_len + it.block_len) * kvd;
+                copy_f64_to_f32(&it.k_all[..n_el], unsafe { k_ptr.add(kv_off) });
+                copy_f64_to_f32(&it.v_all[..n_el], unsafe { v_ptr.add(kv_off) });
+                kv_off += n_el;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    meta_u32.as_ptr(),
+                    st.attn.meta.as_ref().unwrap().ptr as *mut u32,
+                    meta_u32.len(),
+                );
+            }
         }
         st.counters.cvt_ms += t_cvt.elapsed().as_secs_f64() * 1e3;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
@@ -4794,6 +5186,7 @@ impl GlimmerVulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| anyhow::anyhow!("begin_command_buffer(attn_fwd): {e:?}"))?;
+            self.cmd_copy_and_barrier_to_compute(&stage_in);
             d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.attn_fwd.pipe);
             d.cmd_bind_descriptor_sets(
                 self.cmd_buf,
@@ -4811,27 +5204,27 @@ impl GlimmerVulkan {
                 pb,
             );
             d.cmd_dispatch(self.cmd_buf, max_b as u32, n_heads as u32, items.len() as u32);
-            let end_b = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            d.cmd_pipeline_barrier(
-                self.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &end_b,
-                &[],
-                &[],
-            );
+            self.cmd_barrier_and_copy_to_host(&stage_out);
         }
         self.submit_and_wait_cmd()?;
         st.counters.dispatches += 1;
         let t_cvt2 = Instant::now();
-        let attn_out = copy_f32_to_f64_vec(st.attn.out.as_ref().unwrap().ptr as *const f32, total_t * qd);
-        let lse = unsafe {
-            std::slice::from_raw_parts(st.attn.lse.as_ref().unwrap().ptr as *const f32, total_t * n_heads)
-        }
-        .to_vec();
+        let (attn_out, lse) = if discrete {
+            let s_ptr = st.host_stage.as_ref().unwrap().ptr;
+            let ao = copy_f32_to_f64_vec(unsafe { s_ptr.add(off_out) as *const f32 }, total_t * qd);
+            let lse = unsafe {
+                std::slice::from_raw_parts(s_ptr.add(off_lse) as *const f32, total_t * n_heads)
+            }
+            .to_vec();
+            (ao, lse)
+        } else {
+            let ao = copy_f32_to_f64_vec(st.attn.out.as_ref().unwrap().ptr as *const f32, total_t * qd);
+            let lse = unsafe {
+                std::slice::from_raw_parts(st.attn.lse.as_ref().unwrap().ptr as *const f32, total_t * n_heads)
+            }
+            .to_vec();
+            (ao, lse)
+        };
         st.counters.cvt_ms += t_cvt2.elapsed().as_secs_f64() * 1e3;
         Ok((attn_out, lse))
     }
@@ -4871,49 +5264,129 @@ impl GlimmerVulkan {
             total_kv += it.prefix_len + it.block_len;
             max_b = max_b.max(it.block_len);
         }
-        let prefer_host = [
-            vk::MemoryPropertyFlags::HOST_VISIBLE
-                | vk::MemoryPropertyFlags::HOST_COHERENT
-                | vk::MemoryPropertyFlags::HOST_CACHED,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        ];
+        let discrete = self.is_discrete_vram();
+        let bytes_q = total_t * qd * 4;
+        let bytes_kv = total_kv * kvd * 4;
+        let bytes_lse = total_t * n_heads * 4;
+        let bytes_meta = meta_u32.len() * 4;
+        let bytes_dkv = total_t * kvd * 4;
+
         let mut st = self.state.borrow_mut();
-        let q_buf = ensure_head_buf(&self.gpu, &mut st.attn.q, total_t * qd * 4, &prefer_host)?.buf;
-        let k_buf = ensure_head_buf(&self.gpu, &mut st.attn.k, total_kv * kvd * 4, &prefer_host)?.buf;
-        let v_buf = ensure_head_buf(&self.gpu, &mut st.attn.v, total_kv * kvd * 4, &prefer_host)?.buf;
-        let out_buf = ensure_head_buf(&self.gpu, &mut st.attn.out, total_t * qd * 4, &prefer_host)?.buf;
-        let dout_buf = ensure_head_buf(&self.gpu, &mut st.attn.dout, total_t * qd * 4, &prefer_host)?.buf;
-        let lse_buf = ensure_head_buf(&self.gpu, &mut st.attn.lse, total_t * n_heads * 4, &prefer_host)?.buf;
-        let di_buf = ensure_head_buf(&self.gpu, &mut st.attn.di, total_t * n_heads * 4, &prefer_host)?.buf;
-        let meta_buf = ensure_head_buf(&self.gpu, &mut st.attn.meta, meta_u32.len() * 4, &prefer_host)?.buf;
-        let dq_buf = ensure_head_buf(&self.gpu, &mut st.attn.dq, total_t * qd * 4, &prefer_host)?.buf;
-        let dk_buf = ensure_head_buf(&self.gpu, &mut st.attn.dk, total_t * kvd * 4, &prefer_host)?.buf;
-        let dv_buf = ensure_head_buf(&self.gpu, &mut st.attn.dv, total_t * kvd * 4, &prefer_host)?.buf;
+        let (q_buf, k_buf, v_buf, out_buf, dout_buf, lse_buf, di_buf, meta_buf, dq_buf, dk_buf, dv_buf) =
+            if discrete {
+                (
+                    self.ensure_dev_buf(&mut st.attn.q, bytes_q)?,
+                    self.ensure_dev_buf(&mut st.attn.k, bytes_kv)?,
+                    self.ensure_dev_buf(&mut st.attn.v, bytes_kv)?,
+                    self.ensure_dev_buf(&mut st.attn.out, bytes_q)?,
+                    self.ensure_dev_buf(&mut st.attn.dout, bytes_q)?,
+                    self.ensure_dev_buf(&mut st.attn.lse, bytes_lse)?,
+                    self.ensure_dev_buf(&mut st.attn.di, bytes_lse)?,
+                    self.ensure_dev_buf(&mut st.attn.meta, bytes_meta)?,
+                    self.ensure_dev_buf(&mut st.attn.dq, bytes_q)?,
+                    self.ensure_dev_buf(&mut st.attn.dk, bytes_dkv)?,
+                    self.ensure_dev_buf(&mut st.attn.dv, bytes_dkv)?,
+                )
+            } else {
+                let prefer_host = [
+                    vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT
+                        | vk::MemoryPropertyFlags::HOST_CACHED,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                ];
+                (
+                    ensure_head_buf(&self.gpu, &mut st.attn.q, bytes_q, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.k, bytes_kv, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.v, bytes_kv, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.out, bytes_q, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.dout, bytes_q, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.lse, bytes_lse, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.di, bytes_lse, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.meta, bytes_meta, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.dq, bytes_q, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.dk, bytes_dkv, &prefer_host)?.buf,
+                    ensure_head_buf(&self.gpu, &mut st.attn.dv, bytes_dkv, &prefer_host)?.buf,
+                )
+            };
+
+        let mut stage_in: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)> = Vec::new();
+        let mut stage_out: Vec<(vk::Buffer, u64, vk::Buffer, u64, u64)> = Vec::new();
+        let off_dq = 0usize;
+        let off_dk = (off_dq + bytes_q).next_multiple_of(16);
+        let off_dv = (off_dk + bytes_dkv).next_multiple_of(16);
 
         let t_cvt = Instant::now();
-        copy_f64_to_f32(qr, st.attn.q.as_ref().unwrap().ptr as *mut f32);
-        copy_f64_to_f32(attn_out, st.attn.out.as_ref().unwrap().ptr as *mut f32);
-        copy_f64_to_f32(d_ao, st.attn.dout.as_ref().unwrap().ptr as *mut f32);
-        let k_ptr = st.attn.k.as_ref().unwrap().ptr as *mut f32;
-        let v_ptr = st.attn.v.as_ref().unwrap().ptr as *mut f32;
-        let mut kv_off = 0usize;
-        for it in items {
-            let n_el = (it.prefix_len + it.block_len) * kvd;
-            copy_f64_to_f32(&it.k_all[..n_el], unsafe { k_ptr.add(kv_off) });
-            copy_f64_to_f32(&it.v_all[..n_el], unsafe { v_ptr.add(kv_off) });
-            kv_off += n_el;
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                lse_f32.as_ptr(),
-                st.attn.lse.as_ref().unwrap().ptr as *mut f32,
-                lse_f32.len(),
-            );
-            std::ptr::copy_nonoverlapping(
-                meta_u32.as_ptr(),
-                st.attn.meta.as_ref().unwrap().ptr as *mut u32,
-                meta_u32.len(),
-            );
+        if discrete {
+            let off_q = 0usize;
+            let off_k = (off_q + bytes_q).next_multiple_of(16);
+            let off_v = (off_k + bytes_kv).next_multiple_of(16);
+            let off_out = (off_v + bytes_kv).next_multiple_of(16);
+            let off_dout = (off_out + bytes_q).next_multiple_of(16);
+            let off_lse = (off_dout + bytes_q).next_multiple_of(16);
+            let off_meta = (off_lse + bytes_lse).next_multiple_of(16);
+            let need_stage = (off_meta + bytes_meta).max(off_dv + bytes_dkv);
+            let stage = Self::ensure_host_stage(&self.gpu, &mut st.host_stage, need_stage)?;
+            let s_buf = stage.buf;
+            let s_ptr = stage.ptr;
+            copy_f64_to_f32(qr, unsafe { s_ptr.add(off_q) as *mut f32 });
+            copy_f64_to_f32(attn_out, unsafe { s_ptr.add(off_out) as *mut f32 });
+            copy_f64_to_f32(d_ao, unsafe { s_ptr.add(off_dout) as *mut f32 });
+            let k_ptr = unsafe { s_ptr.add(off_k) as *mut f32 };
+            let v_ptr = unsafe { s_ptr.add(off_v) as *mut f32 };
+            let mut kv_off = 0usize;
+            for it in items {
+                let n_el = (it.prefix_len + it.block_len) * kvd;
+                copy_f64_to_f32(&it.k_all[..n_el], unsafe { k_ptr.add(kv_off) });
+                copy_f64_to_f32(&it.v_all[..n_el], unsafe { v_ptr.add(kv_off) });
+                kv_off += n_el;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    lse_f32.as_ptr(),
+                    s_ptr.add(off_lse) as *mut f32,
+                    lse_f32.len(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    meta_u32.as_ptr(),
+                    s_ptr.add(off_meta) as *mut u32,
+                    meta_u32.len(),
+                );
+            }
+            stage_in.push((s_buf, off_q as u64, q_buf, 0, bytes_q as u64));
+            stage_in.push((s_buf, off_k as u64, k_buf, 0, bytes_kv as u64));
+            stage_in.push((s_buf, off_v as u64, v_buf, 0, bytes_kv as u64));
+            stage_in.push((s_buf, off_out as u64, out_buf, 0, bytes_q as u64));
+            stage_in.push((s_buf, off_dout as u64, dout_buf, 0, bytes_q as u64));
+            stage_in.push((s_buf, off_lse as u64, lse_buf, 0, bytes_lse as u64));
+            stage_in.push((s_buf, off_meta as u64, meta_buf, 0, bytes_meta as u64));
+            stage_out.push((dq_buf, 0, s_buf, off_dq as u64, bytes_q as u64));
+            stage_out.push((dk_buf, 0, s_buf, off_dk as u64, bytes_dkv as u64));
+            stage_out.push((dv_buf, 0, s_buf, off_dv as u64, bytes_dkv as u64));
+        } else {
+            copy_f64_to_f32(qr, st.attn.q.as_ref().unwrap().ptr as *mut f32);
+            copy_f64_to_f32(attn_out, st.attn.out.as_ref().unwrap().ptr as *mut f32);
+            copy_f64_to_f32(d_ao, st.attn.dout.as_ref().unwrap().ptr as *mut f32);
+            let k_ptr = st.attn.k.as_ref().unwrap().ptr as *mut f32;
+            let v_ptr = st.attn.v.as_ref().unwrap().ptr as *mut f32;
+            let mut kv_off = 0usize;
+            for it in items {
+                let n_el = (it.prefix_len + it.block_len) * kvd;
+                copy_f64_to_f32(&it.k_all[..n_el], unsafe { k_ptr.add(kv_off) });
+                copy_f64_to_f32(&it.v_all[..n_el], unsafe { v_ptr.add(kv_off) });
+                kv_off += n_el;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    lse_f32.as_ptr(),
+                    st.attn.lse.as_ref().unwrap().ptr as *mut f32,
+                    lse_f32.len(),
+                );
+                std::ptr::copy_nonoverlapping(
+                    meta_u32.as_ptr(),
+                    st.attn.meta.as_ref().unwrap().ptr as *mut u32,
+                    meta_u32.len(),
+                );
+            }
         }
         st.counters.cvt_ms += t_cvt.elapsed().as_secs_f64() * 1e3;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
@@ -4950,6 +5423,7 @@ impl GlimmerVulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| anyhow::anyhow!("begin_command_buffer(attn_bwd): {e:?}"))?;
+            self.cmd_copy_and_barrier_to_compute(&stage_in);
             d.cmd_bind_pipeline(self.cmd_buf, vk::PipelineBindPoint::COMPUTE, self.extra.attn_dq.pipe);
             d.cmd_bind_descriptor_sets(
                 self.cmd_buf,
@@ -4999,25 +5473,25 @@ impl GlimmerVulkan {
             );
             d.cmd_dispatch(self.cmd_buf, max_b as u32, n_kv as u32, items.len() as u32);
 
-            let end_b = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            d.cmd_pipeline_barrier(
-                self.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &end_b,
-                &[],
-                &[],
-            );
+            self.cmd_barrier_and_copy_to_host(&stage_out);
         }
         self.submit_and_wait_cmd()?;
         st.counters.dispatches += 1;
         let t_cvt2 = Instant::now();
-        let d_qr = copy_f32_to_f64_vec(st.attn.dq.as_ref().unwrap().ptr as *const f32, total_t * qd);
-        let d_kr = copy_f32_to_f64_vec(st.attn.dk.as_ref().unwrap().ptr as *const f32, total_t * kvd);
-        let d_vb = copy_f32_to_f64_vec(st.attn.dv.as_ref().unwrap().ptr as *const f32, total_t * kvd);
+        let (d_qr, d_kr, d_vb) = if discrete {
+            let s_ptr = st.host_stage.as_ref().unwrap().ptr;
+            (
+                copy_f32_to_f64_vec(unsafe { s_ptr.add(off_dq) as *const f32 }, total_t * qd),
+                copy_f32_to_f64_vec(unsafe { s_ptr.add(off_dk) as *const f32 }, total_t * kvd),
+                copy_f32_to_f64_vec(unsafe { s_ptr.add(off_dv) as *const f32 }, total_t * kvd),
+            )
+        } else {
+            (
+                copy_f32_to_f64_vec(st.attn.dq.as_ref().unwrap().ptr as *const f32, total_t * qd),
+                copy_f32_to_f64_vec(st.attn.dk.as_ref().unwrap().ptr as *const f32, total_t * kvd),
+                copy_f32_to_f64_vec(st.attn.dv.as_ref().unwrap().ptr as *const f32, total_t * kvd),
+            )
+        };
         st.counters.cvt_ms += t_cvt2.elapsed().as_secs_f64() * 1e3;
         Ok((d_qr, d_kr, d_vb))
     }
@@ -5514,22 +5988,47 @@ impl GlimmerVulkan {
         r: usize,
         d: usize,
     ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
-        let prefer_host = [
-            vk::MemoryPropertyFlags::HOST_VISIBLE
-                | vk::MemoryPropertyFlags::HOST_COHERENT
-                | vk::MemoryPropertyFlags::HOST_CACHED,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        ];
+        let discrete = self.is_discrete_vram();
+        let bytes_a = n_items * in_d * 4;
+        let bytes_b = n_items * r * 4;
+        let bytes_c = n_items * d * 4;
         let mut st = self.state.borrow_mut();
         let down_buf = st.train.params.get(&(fc_down.as_ptr() as usize, fc_down.len()))
             .ok_or_else(|| anyhow::anyhow!("fc_down not registered on GPU"))?.w.buf;
         let up_buf = st.train.params.get(&(fc_up.as_ptr() as usize, fc_up.len()))
             .ok_or_else(|| anyhow::anyhow!("fc_up not registered on GPU"))?.w.buf;
-        let a_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_a, n_items * in_d * 4, &prefer_host)?.buf;
-        let b_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_b, n_items * r * 4, &prefer_host)?.buf;
-        let c_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_c, n_items * d * 4, &prefer_host)?.buf;
+        let (a_buf, b_buf, c_buf) = if discrete {
+            (
+                self.ensure_dev_buf(&mut st.train.tf_a, bytes_a)?,
+                self.ensure_dev_buf(&mut st.train.tf_b, bytes_b)?,
+                self.ensure_dev_buf(&mut st.train.tf_c, bytes_c)?,
+            )
+        } else {
+            let prefer_host = [
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ];
+            (
+                ensure_head_buf(&self.gpu, &mut st.train.tf_a, bytes_a, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_b, bytes_b, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_c, bytes_c, &prefer_host)?.buf,
+            )
+        };
 
-        copy_f64_to_f32(normed_all, st.train.tf_a.as_ref().unwrap().ptr as *mut f32);
+        let s_buf = if discrete {
+            let stage = Self::ensure_host_stage(
+                &self.gpu,
+                &mut st.host_stage,
+                bytes_a.max(bytes_b).max(bytes_c),
+            )?;
+            copy_f64_to_f32(normed_all, stage.ptr as *mut f32);
+            stage.buf
+        } else {
+            copy_f64_to_f32(normed_all, st.train.tf_a.as_ref().unwrap().ptr as *mut f32);
+            vk::Buffer::null()
+        };
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let dev = &self.gpu.device;
         unsafe {
@@ -5541,22 +6040,27 @@ impl GlimmerVulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| anyhow::anyhow!("begin_command_buffer(tff1): {e:?}"))?;
+            if discrete {
+                self.cmd_copy_and_barrier_to_compute(&[(s_buf, 0, a_buf, 0, bytes_a as u64)]);
+            }
             self.record_f32_mm(
                 0, a_buf, down_buf, b_buf,
                 F32MmParams { m: n_items as u32, n: r as u32, k: in_d as u32, flags: F32_MM_TRANS_B, a_off: 0, b_off: 0, c_off: 0, alpha: 1.0 },
             );
-            let end_b = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            dev.cmd_pipeline_barrier(
-                self.cmd_buf, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(), &end_b, &[], &[],
-            );
+            if discrete {
+                self.cmd_barrier_and_copy_to_host(&[(b_buf, 0, s_buf, 0, bytes_b as u64)]);
+            } else {
+                self.cmd_barrier_and_copy_to_host(&[]);
+            }
         }
         self.submit_and_wait_cmd()?;
         st.counters.dispatches += 1;
 
-        let h_pre = copy_f32_to_f64_vec(st.train.tf_b.as_ref().unwrap().ptr as *const f32, n_items * r);
+        let h_pre = if discrete {
+            copy_f32_to_f64_vec(st.host_stage.as_ref().unwrap().ptr as *const f32, n_items * r)
+        } else {
+            copy_f32_to_f64_vec(st.train.tf_b.as_ref().unwrap().ptr as *const f32, n_items * r)
+        };
         let h_act: Vec<f64> = h_pre
             .iter()
             .map(|&v| {
@@ -5564,7 +6068,11 @@ impl GlimmerVulkan {
                 v * s
             })
             .collect();
-        copy_f64_to_f32(&h_act, st.train.tf_b.as_ref().unwrap().ptr as *mut f32);
+        if discrete {
+            copy_f64_to_f32(&h_act, st.host_stage.as_ref().unwrap().ptr as *mut f32);
+        } else {
+            copy_f64_to_f32(&h_act, st.train.tf_b.as_ref().unwrap().ptr as *mut f32);
+        }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         unsafe {
             dev.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
@@ -5575,21 +6083,26 @@ impl GlimmerVulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| anyhow::anyhow!("begin_command_buffer(tff2): {e:?}"))?;
+            if discrete {
+                self.cmd_copy_and_barrier_to_compute(&[(s_buf, 0, b_buf, 0, bytes_b as u64)]);
+            }
             self.record_f32_mm(
                 0, b_buf, up_buf, c_buf,
                 F32MmParams { m: n_items as u32, n: d as u32, k: r as u32, flags: F32_MM_TRANS_B, a_off: 0, b_off: 0, c_off: 0, alpha: 1.0 },
             );
-            let end_b = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            dev.cmd_pipeline_barrier(
-                self.cmd_buf, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(), &end_b, &[], &[],
-            );
+            if discrete {
+                self.cmd_barrier_and_copy_to_host(&[(c_buf, 0, s_buf, 0, bytes_c as u64)]);
+            } else {
+                self.cmd_barrier_and_copy_to_host(&[]);
+            }
         }
         self.submit_and_wait_cmd()?;
         st.counters.dispatches += 1;
-        let ctx_raw = copy_f32_to_f64_vec(st.train.tf_c.as_ref().unwrap().ptr as *const f32, n_items * d);
+        let ctx_raw = if discrete {
+            copy_f32_to_f64_vec(st.host_stage.as_ref().unwrap().ptr as *const f32, n_items * d)
+        } else {
+            copy_f32_to_f64_vec(st.train.tf_c.as_ref().unwrap().ptr as *const f32, n_items * d)
+        };
         Ok((h_pre, h_act, ctx_raw))
     }
 
@@ -5609,12 +6122,10 @@ impl GlimmerVulkan {
         r: usize,
         d: usize,
     ) -> Result<Vec<f64>> {
-        let prefer_host = [
-            vk::MemoryPropertyFlags::HOST_VISIBLE
-                | vk::MemoryPropertyFlags::HOST_COHERENT
-                | vk::MemoryPropertyFlags::HOST_CACHED,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        ];
+        let discrete = self.is_discrete_vram();
+        let bytes_a = n_items * in_d * 4;
+        let bytes_b = n_items * r * 4;
+        let bytes_c = n_items * d * 4;
         let mut st = self.state.borrow_mut();
         let (down_w, down_g) = {
             let p = st.train.params.get(&(fc_down.as_ptr() as usize, fc_down.len()))
@@ -5626,13 +6137,41 @@ impl GlimmerVulkan {
                 .ok_or_else(|| anyhow::anyhow!("fc_up not registered on GPU"))?;
             (p.w.buf, p.g.buf)
         };
-        let a_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_a, n_items * in_d * 4, &prefer_host)?.buf;
-        let b_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_b, n_items * r * 4, &prefer_host)?.buf;
-        let c_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_c, n_items * d * 4, &prefer_host)?.buf;
-        let dha_buf = Self::ensure_scratch_slot(&self.gpu, &mut st.train.lora_z[0], n_items * r * 4)?.buf;
+        let (a_buf, b_buf, c_buf, dha_buf) = if discrete {
+            (
+                self.ensure_dev_buf(&mut st.train.tf_a, bytes_a)?,
+                self.ensure_dev_buf(&mut st.train.tf_b, bytes_b)?,
+                self.ensure_dev_buf(&mut st.train.tf_c, bytes_c)?,
+                self.ensure_dev_buf(&mut st.dev_out, bytes_b.max(bytes_a))?,
+            )
+        } else {
+            let prefer_host = [
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ];
+            (
+                ensure_head_buf(&self.gpu, &mut st.train.tf_a, bytes_a, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_b, bytes_b, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_c, bytes_c, &prefer_host)?.buf,
+                Self::ensure_scratch_slot(&self.gpu, &mut st.train.lora_z[0], bytes_b)?.buf,
+            )
+        };
 
-        copy_f64_to_f32(h_act_all, st.train.tf_b.as_ref().unwrap().ptr as *mut f32);
-        copy_f64_to_f32(d_ctx_raw_all, st.train.tf_c.as_ref().unwrap().ptr as *mut f32);
+        let off_c1 = bytes_b.next_multiple_of(16);
+        let off_b2 = bytes_a.next_multiple_of(16);
+        let s_buf = if discrete {
+            let need_stage = (off_c1 + bytes_c).max(off_b2 + bytes_b);
+            let stage = Self::ensure_host_stage(&self.gpu, &mut st.host_stage, need_stage)?;
+            copy_f64_to_f32(h_act_all, stage.ptr as *mut f32);
+            copy_f64_to_f32(d_ctx_raw_all, unsafe { stage.ptr.add(off_c1) as *mut f32 });
+            stage.buf
+        } else {
+            copy_f64_to_f32(h_act_all, st.train.tf_b.as_ref().unwrap().ptr as *mut f32);
+            copy_f64_to_f32(d_ctx_raw_all, st.train.tf_c.as_ref().unwrap().ptr as *mut f32);
+            vk::Buffer::null()
+        };
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let dev = &self.gpu.device;
         unsafe {
@@ -5644,6 +6183,12 @@ impl GlimmerVulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| anyhow::anyhow!("begin_command_buffer(tfb1): {e:?}"))?;
+            if discrete {
+                self.cmd_copy_and_barrier_to_compute(&[
+                    (s_buf, 0, b_buf, 0, bytes_b as u64),
+                    (s_buf, off_c1 as u64, c_buf, 0, bytes_c as u64),
+                ]);
+            }
             self.record_f32_mm(
                 0, c_buf, b_buf, up_g,
                 F32MmParams { m: d as u32, n: r as u32, k: n_items as u32, flags: F32_MM_TRANS_A | F32_MM_ACC_OUT, a_off: 0, b_off: 0, c_off: 0, alpha: 1.0 },
@@ -5652,18 +6197,20 @@ impl GlimmerVulkan {
                 1, c_buf, up_w, dha_buf,
                 F32MmParams { m: n_items as u32, n: r as u32, k: d as u32, flags: 0, a_off: 0, b_off: 0, c_off: 0, alpha: 1.0 },
             );
-            let end_b = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            dev.cmd_pipeline_barrier(
-                self.cmd_buf, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(), &end_b, &[], &[],
-            );
+            if discrete {
+                self.cmd_barrier_and_copy_to_host(&[(dha_buf, 0, s_buf, 0, bytes_b as u64)]);
+            } else {
+                self.cmd_barrier_and_copy_to_host(&[]);
+            }
         }
         self.submit_and_wait_cmd()?;
         st.counters.dispatches += 1;
 
-        let d_h_act = copy_f32_to_f64_vec(st.train.lora_z[0].as_ref().unwrap().ptr as *const f32, n_items * r);
+        let d_h_act = if discrete {
+            copy_f32_to_f64_vec(st.host_stage.as_ref().unwrap().ptr as *const f32, n_items * r)
+        } else {
+            copy_f32_to_f64_vec(st.train.lora_z[0].as_ref().unwrap().ptr as *const f32, n_items * r)
+        };
         let d_h_pre: Vec<f64> = h_pre_all
             .iter()
             .zip(&d_h_act)
@@ -5673,9 +6220,16 @@ impl GlimmerVulkan {
             })
             .collect();
 
-        copy_f64_to_f32(normed_all, st.train.tf_a.as_ref().unwrap().ptr as *mut f32);
-        copy_f64_to_f32(&d_h_pre, st.train.tf_b.as_ref().unwrap().ptr as *mut f32);
-        let dnt_buf = Self::ensure_scratch_slot(&self.gpu, &mut st.train.lora_dz[0], n_items * in_d * 4)?.buf;
+        let dnt_buf = if discrete {
+            let s_ptr = st.host_stage.as_ref().unwrap().ptr;
+            copy_f64_to_f32(normed_all, s_ptr as *mut f32);
+            copy_f64_to_f32(&d_h_pre, unsafe { s_ptr.add(off_b2) as *mut f32 });
+            dha_buf
+        } else {
+            copy_f64_to_f32(normed_all, st.train.tf_a.as_ref().unwrap().ptr as *mut f32);
+            copy_f64_to_f32(&d_h_pre, st.train.tf_b.as_ref().unwrap().ptr as *mut f32);
+            Self::ensure_scratch_slot(&self.gpu, &mut st.train.lora_dz[0], bytes_a)?.buf
+        };
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         unsafe {
             dev.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
@@ -5686,6 +6240,12 @@ impl GlimmerVulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| anyhow::anyhow!("begin_command_buffer(tfb2): {e:?}"))?;
+            if discrete {
+                self.cmd_copy_and_barrier_to_compute(&[
+                    (s_buf, 0, a_buf, 0, bytes_a as u64),
+                    (s_buf, off_b2 as u64, b_buf, 0, bytes_b as u64),
+                ]);
+            }
             self.record_f32_mm(
                 0, b_buf, a_buf, down_g,
                 F32MmParams { m: r as u32, n: in_d as u32, k: n_items as u32, flags: F32_MM_TRANS_A | F32_MM_ACC_OUT, a_off: 0, b_off: 0, c_off: 0, alpha: 1.0 },
@@ -5694,17 +6254,19 @@ impl GlimmerVulkan {
                 1, b_buf, down_w, dnt_buf,
                 F32MmParams { m: n_items as u32, n: in_d as u32, k: r as u32, flags: 0, a_off: 0, b_off: 0, c_off: 0, alpha: 1.0 },
             );
-            let end_b = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            dev.cmd_pipeline_barrier(
-                self.cmd_buf, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(), &end_b, &[], &[],
-            );
+            if discrete {
+                self.cmd_barrier_and_copy_to_host(&[(dnt_buf, 0, s_buf, 0, bytes_a as u64)]);
+            } else {
+                self.cmd_barrier_and_copy_to_host(&[]);
+            }
         }
         self.submit_and_wait_cmd()?;
         st.counters.dispatches += 1;
-        Ok(copy_f32_to_f64_vec(st.train.lora_dz[0].as_ref().unwrap().ptr as *const f32, n_items * in_d))
+        if discrete {
+            Ok(copy_f32_to_f64_vec(st.host_stage.as_ref().unwrap().ptr as *const f32, n_items * in_d))
+        } else {
+            Ok(copy_f32_to_f64_vec(st.train.lora_dz[0].as_ref().unwrap().ptr as *const f32, n_items * in_d))
+        }
     }
 
     /// Compute `C[m, n] = alpha * A[k, m]^T @ B[k, n]` on the Vulkan GPU using the tiled
@@ -5736,18 +6298,45 @@ impl GlimmerVulkan {
                 k * n
             );
         }
-        let prefer_host = [
-            vk::MemoryPropertyFlags::HOST_VISIBLE
-                | vk::MemoryPropertyFlags::HOST_COHERENT
-                | vk::MemoryPropertyFlags::HOST_CACHED,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        ];
+        let discrete = self.is_discrete_vram();
+        let bytes_a = (k * m).max(1) * 4;
+        let bytes_b = (k * n).max(1) * 4;
+        let bytes_c = (m * n).max(1) * 4;
         let mut st = self.state.borrow_mut();
-        let a_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_a, (k * m).max(1) * 4, &prefer_host)?.buf;
-        let b_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_b, (k * n).max(1) * 4, &prefer_host)?.buf;
-        let c_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_c, (m * n).max(1) * 4, &prefer_host)?.buf;
-        copy_f64_to_f32(a, st.train.tf_a.as_ref().unwrap().ptr as *mut f32);
-        copy_f64_to_f32(b, st.train.tf_b.as_ref().unwrap().ptr as *mut f32);
+        let (a_buf, b_buf, c_buf) = if discrete {
+            (
+                self.ensure_dev_buf(&mut st.train.tf_a, bytes_a)?,
+                self.ensure_dev_buf(&mut st.train.tf_b, bytes_b)?,
+                self.ensure_dev_buf(&mut st.train.tf_c, bytes_c)?,
+            )
+        } else {
+            let prefer_host = [
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ];
+            (
+                ensure_head_buf(&self.gpu, &mut st.train.tf_a, bytes_a, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_b, bytes_b, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_c, bytes_c, &prefer_host)?.buf,
+            )
+        };
+        let off_b = bytes_a.next_multiple_of(16);
+        let s_buf = if discrete {
+            let stage = Self::ensure_host_stage(
+                &self.gpu,
+                &mut st.host_stage,
+                (off_b + bytes_b).max(bytes_c),
+            )?;
+            copy_f64_to_f32(a, stage.ptr as *mut f32);
+            copy_f64_to_f32(b, unsafe { stage.ptr.add(off_b) as *mut f32 });
+            stage.buf
+        } else {
+            copy_f64_to_f32(a, st.train.tf_a.as_ref().unwrap().ptr as *mut f32);
+            copy_f64_to_f32(b, st.train.tf_b.as_ref().unwrap().ptr as *mut f32);
+            vk::Buffer::null()
+        };
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let dev = &self.gpu.device;
         unsafe {
@@ -5759,6 +6348,12 @@ impl GlimmerVulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| anyhow::anyhow!("begin_command_buffer(at_b): {e:?}"))?;
+            if discrete {
+                self.cmd_copy_and_barrier_to_compute(&[
+                    (s_buf, 0, a_buf, 0, (k * m * 4) as u64),
+                    (s_buf, off_b as u64, b_buf, 0, (k * n * 4) as u64),
+                ]);
+            }
             self.record_f32_mm(
                 0,
                 a_buf,
@@ -5775,23 +6370,20 @@ impl GlimmerVulkan {
                     alpha,
                 },
             );
-            let end_b = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            dev.cmd_pipeline_barrier(
-                self.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &end_b,
-                &[],
-                &[],
-            );
+            if discrete {
+                self.cmd_barrier_and_copy_to_host(&[(c_buf, 0, s_buf, 0, (m * n * 4) as u64)]);
+            } else {
+                self.cmd_barrier_and_copy_to_host(&[]);
+            }
         }
         self.submit_and_wait_cmd()?;
         st.counters.dispatches += 1;
         std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-        let c_ptr = st.train.tf_c.as_ref().unwrap().ptr as *const f32;
+        let c_ptr = if discrete {
+            st.host_stage.as_ref().unwrap().ptr as *const f32
+        } else {
+            st.train.tf_c.as_ref().unwrap().ptr as *const f32
+        };
         let c_slice = unsafe { std::slice::from_raw_parts(c_ptr, m * n) };
         Ok(f(c_slice))
     }
@@ -5903,6 +6495,7 @@ impl GlimmerVulkan {
         if k == 0 {
             return Ok(());
         }
+        let discrete = self.is_discrete_vram();
         let prefer_host = [
             vk::MemoryPropertyFlags::HOST_VISIBLE
                 | vk::MemoryPropertyFlags::HOST_COHERENT
@@ -5913,16 +6506,30 @@ impl GlimmerVulkan {
         let mut k0 = 0usize;
         while k0 < k {
             let ck = (k - k0).min(max_chunk_k);
+            let bytes_a = ck * n * 4;
             let mut st = self.state.borrow_mut();
-            let a_buf =
-                ensure_head_buf(&self.gpu, &mut st.train.tf_a, ck * n * 4, &prefer_host)?.buf;
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    x_f32.as_ptr().add(k0 * n),
-                    st.train.tf_a.as_ref().unwrap().ptr as *mut f32,
-                    ck * n,
-                );
-            }
+            let (a_buf, s_buf) = if discrete {
+                let ab = self.ensure_dev_buf(&mut st.train.tf_a, bytes_a)?;
+                let stage = Self::ensure_host_stage(&self.gpu, &mut st.host_stage, bytes_a)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        x_f32.as_ptr().add(k0 * n),
+                        stage.ptr as *mut f32,
+                        ck * n,
+                    );
+                }
+                (ab, stage.buf)
+            } else {
+                let ab = ensure_head_buf(&self.gpu, &mut st.train.tf_a, bytes_a, &prefer_host)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        x_f32.as_ptr().add(k0 * n),
+                        ab.ptr as *mut f32,
+                        ck * n,
+                    );
+                }
+                (ab.buf, vk::Buffer::null())
+            };
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
             let d = &self.gpu.device;
             unsafe {
@@ -5934,6 +6541,9 @@ impl GlimmerVulkan {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| anyhow::anyhow!("begin_command_buffer(xtx): {e:?}"))?;
+                if discrete {
+                    self.cmd_copy_and_barrier_to_compute(&[(s_buf, 0, a_buf, 0, bytes_a as u64)]);
+                }
                 self.record_f32_mm(
                     0,
                     a_buf,
@@ -6265,10 +6875,24 @@ impl GlimmerVulkan {
             Ok(slot.as_ref().unwrap().buf)
         };
 
+        let discrete = self.is_discrete_vram();
         let max_ck = chunks.iter().map(|c| c.2).max().unwrap_or(1);
+        let max_bytes_a = (max_ck * m) * 4;
+        let max_bytes_b = (max_ck * n) * 4;
+        let off_stage_b = max_bytes_a.next_multiple_of(16);
         let mut st = self.state.borrow_mut();
-        let a_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_a, (max_ck * m) * 4, &prefer_host)?.buf;
-        let b_buf = ensure_head_buf(&self.gpu, &mut st.train.tf_b, (max_ck * n) * 4, &prefer_host)?.buf;
+        let (a_buf, b_buf, s_buf) = if discrete {
+            let ab = self.ensure_dev_buf(&mut st.train.tf_a, max_bytes_a)?;
+            let bb = self.ensure_dev_buf(&mut st.train.tf_b, max_bytes_b)?;
+            let sb = Self::ensure_host_stage(&self.gpu, &mut st.host_stage, off_stage_b + max_bytes_b)?.buf;
+            (ab, bb, sb)
+        } else {
+            (
+                ensure_head_buf(&self.gpu, &mut st.train.tf_a, max_bytes_a, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_b, max_bytes_b, &prefer_host)?.buf,
+                vk::Buffer::null(),
+            )
+        };
         let stats_buf = ensure_head_buf(&self.gpu, &mut st.train.ada_stats, 16, &prefer_host)?.buf;
         let ada_v_buf = st.train.ada_v.as_ref().unwrap().buf;
         let w_lo_buf = if use_paged_lo {
@@ -6295,8 +6919,15 @@ impl GlimmerVulkan {
         let n_chunks = chunks.len();
         for (chunk_idx, &(s_it, e_it, ck)) in chunks[..n_chunks - 1].iter().enumerate() {
             let t_cvt = Instant::now();
-            let a_base = st.train.tf_a.as_ref().unwrap().ptr as *mut f32;
-            let b_base = st.train.tf_b.as_ref().unwrap().ptr as *mut f32;
+            let (a_base, b_base) = if discrete {
+                let sp = st.host_stage.as_ref().unwrap().ptr;
+                (sp as *mut f32, unsafe { sp.add(off_stage_b) as *mut f32 })
+            } else {
+                (
+                    st.train.tf_a.as_ref().unwrap().ptr as *mut f32,
+                    st.train.tf_b.as_ref().unwrap().ptr as *mut f32,
+                )
+            };
             let mut tok_off = 0usize;
             for &(dy_i, x_i, k_i) in &micro_items[s_it..e_it] {
                 if k_i == 0 {
@@ -6323,6 +6954,12 @@ impl GlimmerVulkan {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| anyhow::anyhow!("begin_command_buffer(ada_acc): {e:?}"))?;
+                if discrete {
+                    self.cmd_copy_and_barrier_to_compute(&[
+                        (s_buf, 0, a_buf, 0, (ck * m * 4) as u64),
+                        (s_buf, off_stage_b as u64, b_buf, 0, (ck * n * 4) as u64),
+                    ]);
+                }
                 self.record_f32_mm(
                     0,
                     a_buf,
@@ -6360,8 +6997,15 @@ impl GlimmerVulkan {
         let (last_s, last_e, last_ck) = chunks[n_chunks - 1];
         let t_cvt = Instant::now();
         {
-            let a_base = st.train.tf_a.as_ref().unwrap().ptr as *mut f32;
-            let b_base = st.train.tf_b.as_ref().unwrap().ptr as *mut f32;
+            let (a_base, b_base) = if discrete {
+                let sp = st.host_stage.as_ref().unwrap().ptr;
+                (sp as *mut f32, unsafe { sp.add(off_stage_b) as *mut f32 })
+            } else {
+                (
+                    st.train.tf_a.as_ref().unwrap().ptr as *mut f32,
+                    st.train.tf_b.as_ref().unwrap().ptr as *mut f32,
+                )
+            };
             let mut tok_off = 0usize;
             for &(dy_i, x_i, k_i) in &micro_items[last_s..last_e] {
                 if k_i == 0 {
@@ -6443,6 +7087,13 @@ impl GlimmerVulkan {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(|e| anyhow::anyhow!("begin_command_buffer(ada): {e:?}"))?;
+
+            if discrete {
+                self.cmd_copy_and_barrier_to_compute(&[
+                    (s_buf, 0, a_buf, 0, (last_ck * m * 4) as u64),
+                    (s_buf, off_stage_b as u64, b_buf, 0, (last_ck * n * 4) as u64),
+                ]);
+            }
 
             // 1. dW[m, n] = (+=) dY[last_ck, m]^T @ X[last_ck, n]
             self.record_f32_mm(
@@ -6730,6 +7381,19 @@ impl GlimmerVulkan {
         }
         tr.ada_v_id = 0;
         tr.ada_v_elems = 0;
+        if let Some(b) = st.host_stage.take() {
+            b.destroy(d);
+        }
+        let st = &mut *st;
+        for s in [&mut st.dev_in, &mut st.dev_out]
+            .into_iter()
+            .chain(st.dev_multi_in.iter_mut())
+            .chain(st.dev_multi_out.iter_mut())
+        {
+            if let Some(b) = s.take() {
+                b.destroy(d);
+            }
+        }
     }
 }
 
@@ -6753,7 +7417,18 @@ impl Drop for GlimmerVulkan {
                 s.destroy(d);
             }
             let st = &mut *st;
-            for s in st.scratch_multi_in.iter_mut().chain(st.scratch_multi_out.iter_mut()) {
+            for s in st
+                .scratch_multi_in
+                .iter_mut()
+                .chain(st.scratch_multi_out.iter_mut())
+                .chain(st.dev_multi_in.iter_mut())
+                .chain(st.dev_multi_out.iter_mut())
+            {
+                if let Some(b) = s.take() {
+                    b.destroy(d);
+                }
+            }
+            for s in [&mut st.dev_in, &mut st.dev_out, &mut st.host_stage] {
                 if let Some(b) = s.take() {
                     b.destroy(d);
                 }
@@ -7561,13 +8236,26 @@ mod tests {
             .map(|l| 30.0 * ((l * 0.5) / 30.0).tanh())
             .collect();
         {
-            let st = vk.state.borrow();
-            let ptr = st.head.logits.as_ref().unwrap().ptr as *mut f32;
+            let mut st = vk.state.borrow_mut();
+            let (logits_buf, ptr) = {
+                let b = st.head.logits.as_ref().unwrap();
+                (b.buf, b.ptr as *mut f32)
+            };
+            let mut row3 = vec![0.0f32; v];
+            let mut row4 = vec![0.0f32; v];
+            if ptr.is_null() {
+                let r3_b = unsafe { std::slice::from_raw_parts_mut(row3.as_mut_ptr() as *mut u8, v * 4) };
+                vk.download_bytes_staged(&mut st, logits_buf, (3 * v * 4) as u64, r3_b).unwrap();
+            }
             for (row, idx_vals) in [
                 (3usize, vec![(17, 9.5f32), (3, 9.5f32), (250, 9.5f32), (9, f32::NAN), (12, f32::INFINITY)]),
             ] {
                 for (c, val) in idx_vals {
-                    unsafe { *ptr.add(row * v + c) = val };
+                    if !ptr.is_null() {
+                        unsafe { *ptr.add(row * v + c) = val };
+                    } else {
+                        row3[c] = val;
+                    }
                     cpu_logits[row * v + c] = val as f64;
                 }
             }
@@ -7579,8 +8267,18 @@ mod tests {
                 } else {
                     f32::NAN
                 };
-                unsafe { *ptr.add(4 * v + c) = val };
+                if !ptr.is_null() {
+                    unsafe { *ptr.add(4 * v + c) = val };
+                } else {
+                    row4[c] = val;
+                }
                 cpu_logits[4 * v + c] = val as f64;
+            }
+            if ptr.is_null() {
+                let r3_b = unsafe { std::slice::from_raw_parts(row3.as_ptr() as *const u8, v * 4) };
+                let r4_b = unsafe { std::slice::from_raw_parts(row4.as_ptr() as *const u8, v * 4) };
+                vk.upload_bytes_staged(&mut st, logits_buf, (3 * v * 4) as u64, r3_b).unwrap();
+                vk.upload_bytes_staged(&mut st, logits_buf, (4 * v * 4) as u64, r4_b).unwrap();
             }
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
