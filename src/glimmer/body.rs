@@ -872,12 +872,24 @@ pub(crate) fn forward_one_layer_batch_on(
         }
     };
 
-    let gated: Vec<f64> = (0..total_t * qd)
-        .map(|idx| attn_out[idx] * sigmoid(gate_pre[idx]))
-        .collect();
+    let mut gated = vec![0.0f64; total_t * qd];
+    let g_ptr = gated.as_mut_ptr() as usize;
+    par_index_range(total_t * qd, 32_768, |i0, i1| unsafe {
+        let gp = g_ptr as *mut f64;
+        for idx in i0..i1 {
+            *gp.add(idx) = attn_out[idx] * sigmoid(gate_pre[idx]);
+        }
+    });
     let ao = layer.o_proj.matmul_t_on(&gated, total_t, backend)?;
     let ao_norm = rms_norm_forward(&ao, Some(&layer.post_attn_norm), cfg.post_norm_eps, total_t, h);
-    let ffn_inp: Vec<f64> = (0..total_t * h).map(|idx| inp_sa[idx] + ao_norm[idx]).collect();
+    let mut ffn_inp = vec![0.0f64; total_t * h];
+    let fi_ptr = ffn_inp.as_mut_ptr() as usize;
+    par_index_range(total_t * h, 32_768, |i0, i1| unsafe {
+        let fp = fi_ptr as *mut f64;
+        for idx in i0..i1 {
+            *fp.add(idx) = inp_sa[idx] + ao_norm[idx];
+        }
+    });
 
     let fn_in = rms_norm_forward(&ffn_inp, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, total_t, h);
     let (fg, fu) = match backend {
@@ -897,9 +909,14 @@ pub(crate) fn forward_one_layer_batch_on(
             layer.ff_up_proj.matmul_t_on(&fn_in, total_t, backend)?,
         ),
     };
-    let fm: Vec<f64> = (0..total_t * inter)
-        .map(|idx| fg[idx] * sigmoid(fg[idx]) * fu[idx])
-        .collect();
+    let mut fm = vec![0.0f64; total_t * inter];
+    let fm_ptr = fm.as_mut_ptr() as usize;
+    par_index_range(total_t * inter, 32_768, |i0, i1| unsafe {
+        let fp = fm_ptr as *mut f64;
+        for idx in i0..i1 {
+            *fp.add(idx) = fg[idx] * sigmoid(fg[idx]) * fu[idx];
+        }
+    });
     let fo = layer.ff_down_proj.matmul_t_on(&fm, total_t, backend)?;
     let fo_norm = rms_norm_forward(&fo, Some(&layer.post_ffn_norm), cfg.post_norm_eps, total_t, h);
     for (si, &t) in lens.iter().enumerate() {
