@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: Apache-2.0
+// Clean-room online-softmax GQA attention forward for Muse Glimmer 1.5 SoloSpec batches:
+//   attn_out[gi, bi, qh, d] = sum_j softmax(q[gi, bi, qh] . k_all[gi, j, kvh] * scale) * v_all[gi, j, kvh, d]
+// One 128-thread workgroup handles one (bi, qh, gi) query row using a single online pass over j
+// (no sequence-length limit) and writes both `attn_out` and `lse` (`m + log(sum_e)`) for 1-pass bwd.
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float qr[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float k_all[]; };
+layout(std430, binding = 2) readonly buffer VBuf { float v_all[]; };
+// 4 uints per item: [prefix_len, block_len, q_row_off, kv_row_off]
+layout(std430, binding = 3) readonly buffer MetaBuf { uint meta[]; };
+layout(std430, binding = 4) writeonly buffer OutBuf { float attn_out[]; };
+layout(std430, binding = 5) writeonly buffer LseBuf { float lse_out[]; };
+
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint n_kv;
+    uint head_dim;
+    uint mask_mode; // 0 = Causal, 1 = BidirectionalBlock
+    uint window;    // 0 = full attention
+    float attn_scale;
+} p;
+
+const uint MAX_D_PER_LANE = 4u; // supports head_dim <= 512
+
+shared float s_red[128];
+
+void main() {
+    uint bi = gl_WorkGroupID.x;
+    uint qh = gl_WorkGroupID.y;
+    uint gi = gl_WorkGroupID.z;
+
+    uint p_len = meta[gi * 4u + 0u];
+    uint b_len = meta[gi * 4u + 1u];
+    if (bi >= b_len || qh >= p.n_heads) {
+        return;
+    }
+    uint q_row_off = meta[gi * 4u + 2u];
+    uint kv_row_off = meta[gi * 4u + 3u];
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = p.head_dim;
+    uint qd = p.n_heads * hd;
+    uint kvd = p.n_kv * hd;
+    uint g_size = p.n_heads / p.n_kv;
+    uint kvh = qh / g_size;
+
+    uint total = p_len + b_len;
+    uint abs_i = p_len + bi;
+    uint j_hi = (p.mask_mode == 0u) ? (abs_i + 1u) : total;
+    uint j_lo = (p.window > 0u && abs_i + 1u > p.window) ? (abs_i + 1u - p.window) : 0u;
+
+    uint q_base = (q_row_off + bi) * qd + qh * hd;
+    float qv[MAX_D_PER_LANE];
+    float acc[MAX_D_PER_LANE];
+    for (uint s = 0u; s < MAX_D_PER_LANE; ++s) {
+        uint d = tid + s * 128u;
+        qv[s] = (d < hd) ? qr[q_base + d] : 0.0;
+        acc[s] = 0.0;
+    }
+
+    float m = -3.402823466e+38;
+    float l = 0.0;
+    bool has_any = false;
+
+    for (uint j = j_lo; j < j_hi; ++j) {
+        if (p.window > 0u) {
+            uint diff = (abs_i >= j) ? (abs_i - j) : (j - abs_i);
+            if (diff >= p.window) {
+                continue;
+            }
+        }
+        uint k_base = (kv_row_off + j) * kvd + kvh * hd;
+        float part = 0.0;
+        for (uint s = 0u; s < MAX_D_PER_LANE; ++s) {
+            uint d = tid + s * 128u;
+            if (d < hd) {
+                part = fma(qv[s], k_all[k_base + d], part);
+            }
+        }
+        s_red[tid] = part;
+        barrier();
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_red[tid] += s_red[tid + stride];
+            }
+            barrier();
+        }
+        float sc = s_red[0] * p.attn_scale;
+        if (!has_any) {
+            m = sc;
+            l = 1.0;
+            for (uint s = 0u; s < MAX_D_PER_LANE; ++s) {
+                uint d = tid + s * 128u;
+                if (d < hd) {
+                    acc[s] = v_all[k_base + d];
+                }
+            }
+            has_any = true;
+        } else {
+            float m_new = max(m, sc);
+            float alpha = exp(m - m_new);
+            float beta = exp(sc - m_new);
+            l = l * alpha + beta;
+            for (uint s = 0u; s < MAX_D_PER_LANE; ++s) {
+                uint d = tid + s * 128u;
+                if (d < hd) {
+                    acc[s] = fma(beta, v_all[k_base + d], acc[s] * alpha);
+                }
+            }
+            m = m_new;
+        }
+        barrier();
+    }
+
+    float inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+    for (uint s = 0u; s < MAX_D_PER_LANE; ++s) {
+        uint d = tid + s * 128u;
+        if (d < hd) {
+            attn_out[q_base + d] = acc[s] * inv_l;
+        }
+    }
+    if (tid == 0u) {
+        lse_out[(q_row_off + bi) * p.n_heads + qh] = (l > 0.0) ? (m + log(l)) : 0.0;
+    }
+}

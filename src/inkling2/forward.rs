@@ -515,9 +515,9 @@ impl Body {
         let mut k = conv(site(k_in, &a.wk, Proj::K), k_in, &a.k_sconv);
         head_norm(&mut k, t, nkv, hd, None, c.qk_l2_clip_threshold, None);
         let v = rms(&conv(site(v_in, &a.wv, Proj::V), v_in, &a.v_sconv), hd, None, c.rms_norm_eps);
-        let mut rel = linear(q_in, t, &a.wr, n);
+        let mut rel = site(q_in, &a.wr, Proj::Rel);
         head_norm(&mut rel, t, nh, c.d_rel, Some(&a.rel_scale), c.rel_l2_clip_threshold, log);
-        let sinks = linear(q_in, t, &a.sink, n);
+        let sinks = site(q_in, &a.sink, Proj::Sink);
         let ext = c.rel_extent_of(l.idx);
         let window = l.sliding.then_some(c.sliding_window_size);
         let mut o = if is_f32::<R>() {
@@ -528,7 +528,7 @@ impl Body {
         } else {
             own_core(&q, &k, &v, &rel, &sinks, &a.rel_proj, (t, nh, nkv, hd, c.d_rel, ext), window)
         };
-        let gate = linear(q_in, t, &a.gate, n);
+        let gate = site(q_in, &a.gate, Proj::Gate);
         for (x, g) in o.iter_mut().zip(gate) {
             *x = *x * g.sigmoid();
         }

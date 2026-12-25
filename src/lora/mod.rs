@@ -23,7 +23,10 @@ pub use mask::{
     CLAIM_DENSITY, BASE_CLAIM_SHA256_PREFIX,
 };
 pub use peft::{PeftAdapter, PeftConfig};
-pub use targets::{canonical_tml, parse_layers, parse_targets, resolve_module, Proj, Targets, NAME_TABLE};
+pub use targets::{
+    canonical_tml, gguf_name, hf_name, hf_short_name, parse_layers, parse_targets, parse_targets_extended,
+    resolve_module, resolve_module_for_layers, tml_name, Proj, Targets, EXTENDED_NAME_TABLE, NAME_TABLE,
+};
 pub use ties::{claim_mask, exclusive_merge, ties, MergeRow};
 
 use thiserror::Error;

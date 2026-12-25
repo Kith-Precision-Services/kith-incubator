@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+// Multi-WG in-place logit scaling + softcap (`cap * tanh(z * om / cap)`) and partial
+// lowest-index argmax over `[T, vocab]`. Grid: `(split_v, t, 1)` so large vocabs saturate all CUs.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer LogitsBuf { float logits[]; };
+layout(std430, binding = 1) writeonly buffer PartValBuf { float part_val[]; };
+layout(std430, binding = 2) writeonly buffer PartIdxBuf { uint part_idx[]; };
+
+layout(push_constant) uniform Params {
+    uint t;
+    uint vocab;
+    uint split_v;
+    float output_multiplier;
+    float cap;
+} p;
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+    uint s = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    if (row >= p.t || s >= p.split_v) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * p.vocab;
+    uint step = p.split_v * 256u;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xFFFFFFFFu;
+    bool has_any = false;
+
+    for (uint c = s * 256u + tid; c < p.vocab; c += step) {
+        float val = logits[base + c] * p.output_multiplier;
+        if (p.cap > 0.0) {
+            float u = clamp(val / p.cap, -20.0, 20.0);
+            val = p.cap * tanh(u);
+        }
+        logits[base + c] = val;
+        if (!has_any || val > best_v || (val == best_v && c < best_i)) {
+            best_v = val;
+            best_i = c;
+            has_any = true;
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            uint oi = s_idx[tid + stride];
+            uint ci = s_idx[tid];
+            if (oi != 0xFFFFFFFFu) {
+                float ov = s_val[tid + stride];
+                float cv = s_val[tid];
+                if (ci == 0xFFFFFFFFu || ov > cv || (ov == cv && oi < ci)) {
+                    s_val[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        uint slot = row * p.split_v + s;
+        part_val[slot] = s_val[0];
+        part_idx[slot] = s_idx[0];
+    }
+}

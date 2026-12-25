@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+// Clean-room general tiled f32 GEMM for Muse Glimmer 1.5 LoRA & TailFusion fwd/bwd:
+//   C[m, n] = (acc ? C[m, n] : 0) + alpha * op(A)[m, k] @ op(B)[k, n]
+// Optional SiLU fusion on output (flags bit 3) for TailFusion `fc_down`.
+// Tile: 32 x 32 outputs per 16 x 16 workgroup (2x2 per thread = 4 VGPRs), BK = 32 (8 KiB LDS).
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ABuf { float data_a[]; };
+layout(std430, binding = 1) readonly buffer BBuf { float data_b[]; };
+layout(std430, binding = 2) buffer CBuf { float data_c[]; };
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n;
+    uint k;
+    uint flags; // bit 0: trans_a, bit 1: trans_b, bit 2: acc_out, bit 3: silu_out
+    uint a_off;
+    uint b_off;
+    uint c_off;
+    float alpha;
+} p;
+
+const uint BM = 32u;
+const uint BN = 32u;
+const uint BK = 32u;
+
+shared float sa[BK][BM];
+shared float sb[BK][BN];
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+    uint row0 = gl_WorkGroupID.y * BM;
+    uint col0 = gl_WorkGroupID.x * BN;
+    bool trans_a = (p.flags & 1u) != 0u;
+    bool trans_b = (p.flags & 2u) != 0u;
+    bool acc_out = (p.flags & 4u) != 0u;
+    bool silu_out = (p.flags & 8u) != 0u;
+
+    float acc[2][2];
+    acc[0][0] = 0.0; acc[0][1] = 0.0;
+    acc[1][0] = 0.0; acc[1][1] = 0.0;
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        uint kn = min(BK, p.k - k0);
+        for (uint e = tid; e < BM * BK; e += 256u) {
+            uint r = e >> 5;
+            uint kk = e & 31u;
+            uint gm = row0 + r;
+            uint gk = k0 + kk;
+            float val = 0.0;
+            if (gm < p.m && gk < p.k) {
+                uint idx = trans_a ? (gk * p.m + gm) : (gm * p.k + gk);
+                val = data_a[p.a_off + idx];
+            }
+            sa[kk][r] = val;
+        }
+        for (uint e = tid; e < BK * BN; e += 256u) {
+            uint kk = e >> 5;
+            uint c = e & 31u;
+            uint gk = k0 + kk;
+            uint gn = col0 + c;
+            float val = 0.0;
+            if (gk < p.k && gn < p.n) {
+                uint idx = trans_b ? (gn * p.k + gk) : (gk * p.n + gn);
+                val = data_b[p.b_off + idx];
+            }
+            sb[kk][c] = val;
+        }
+        barrier();
+
+        for (uint kk = 0u; kk < kn; ++kk) {
+            float a0 = sa[kk][ty];
+            float a1 = sa[kk][ty + 16u];
+            float b0 = sb[kk][tx];
+            float b1 = sb[kk][tx + 16u];
+            acc[0][0] = fma(a0, b0, acc[0][0]);
+            acc[0][1] = fma(a0, b1, acc[0][1]);
+            acc[1][0] = fma(a1, b0, acc[1][0]);
+            acc[1][1] = fma(a1, b1, acc[1][1]);
+        }
+        barrier();
+    }
+
+    for (uint i = 0u; i < 2u; ++i) {
+        uint gm = row0 + ty + i * 16u;
+        if (gm < p.m) {
+            for (uint j = 0u; j < 2u; ++j) {
+                uint gn = col0 + tx + j * 16u;
+                if (gn < p.n) {
+                    float v = acc[i][j] * p.alpha;
+                    if (silu_out) {
+                        float s = (v >= 0.0) ? (1.0 / (1.0 + exp(-v))) : (exp(v) / (1.0 + exp(v)));
+                        v *= s;
+                    }
+                    uint dst = p.c_off + gm * p.n + gn;
+                    if (acc_out) {
+                        data_c[dst] += v;
+                    } else {
+                        data_c[dst] = v;
+                    }
+                }
+            }
+        }
+    }
+}

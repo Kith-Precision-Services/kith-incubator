@@ -585,27 +585,53 @@ pub enum LoraProj {
     K,
     V,
     O,
+    Rel,
+    Gate,
+    Sink,
 }
 
 impl LoraProj {
+    pub const ALL_SOLOSPEC: [LoraProj; 7] = [
+        LoraProj::Q,
+        LoraProj::K,
+        LoraProj::V,
+        LoraProj::O,
+        LoraProj::Rel,
+        LoraProj::Gate,
+        LoraProj::Sink,
+    ];
+
     pub fn stem(self) -> &'static str {
         match self {
             LoraProj::Q => "attn_q",
             LoraProj::K => "attn_k",
             LoraProj::V => "attn_v",
             LoraProj::O => "attn_output",
+            LoraProj::Rel => "attn_rel",
+            LoraProj::Gate => "attn_gate",
+            LoraProj::Sink => "attn_sink_proj",
         }
     }
 
     pub fn parse_list(s: &str) -> Result<Vec<LoraProj>, String> {
+        let trimmed = s.trim().to_ascii_lowercase();
+        if matches!(trimmed.as_str(), "solospec" | "all" | "attn_all") {
+            return Ok(LoraProj::ALL_SOLOSPEC.to_vec());
+        }
+        if trimmed == "attn" {
+            return Ok(vec![LoraProj::Q, LoraProj::K, LoraProj::V, LoraProj::O]);
+        }
         let mut out = Vec::new();
         for tok in s.split(',').map(|x| x.trim().to_ascii_lowercase()).filter(|x| !x.is_empty()) {
             let p = match tok.as_str() {
-                "q" | "attn_q" => LoraProj::Q,
-                "k" | "attn_k" => LoraProj::K,
-                "v" | "attn_v" => LoraProj::V,
-                "o" | "o_proj" | "attn_output" => LoraProj::O,
-                other => return Err(format!("unknown LoRA target {other:?} (want q,k,v,o)")),
+                "q" | "q_proj" | "wq_du" | "attn_q" => LoraProj::Q,
+                "k" | "k_proj" | "wk_dv" | "attn_k" => LoraProj::K,
+                "v" | "v_proj" | "wv_dv" | "attn_v" => LoraProj::V,
+                "o" | "o_proj" | "wo_ud" | "attn_output" => LoraProj::O,
+                "r" | "rel" | "r_proj" | "wr_du" | "attn_rel" => LoraProj::Rel,
+                "gate" | "gate_proj" | "gate_attn" | "attn_gate" => LoraProj::Gate,
+                "sink" | "sink_proj" | "attn_sink_proj" => LoraProj::Sink,
+                other => return Err(format!("unknown LoRA target {other:?} (want q,k,v,o,r,gate,sink)")),
             };
             if !out.contains(&p) {
                 out.push(p);
@@ -909,6 +935,9 @@ impl RecutLora {
                     LoraProj::Q => (nh * hd, h),
                     LoraProj::K | LoraProj::V => (nkv * hd, h),
                     LoraProj::O => (h, nh * hd),
+                    LoraProj::Rel => (nh * cfg.d_rel, h),
+                    LoraProj::Gate => (nh * hd, h),
+                    LoraProj::Sink => (nh, h),
                 };
                 // Kaiming uniform bound for linear A: sqrt(1 / in_d)
                 let bound = (1.0 / (in_d as f64)).sqrt();
@@ -1622,9 +1651,9 @@ impl RecutLayer {
         let v_n = rms_opt(tape, &v_r, None, eps)?;
         let vv = tape.op(Op::Reshape { shape: sh_rc(&[t, nkv * hd]) }, &[&v_n])?;
 
-        let rel_raw = tape.op(Op::Matmul { ta: false, tb: true }, &[&q_in, &self.wrel])?;
+        let rel_raw = linear_with_lora(tape, &q_in, &self.wrel, LoraProj::Rel, loras)?;
         let rel = head_norm(tape, &rel_raw, nh, d_rel, Some(&self.rel_clip), cfg.rel_clip, log)?;
-        let sinks = tape.op(Op::Matmul { ta: false, tb: true }, &[&q_in, &self.wsink])?; // [T, nh]
+        let sinks = linear_with_lora(tape, &q_in, &self.wsink, LoraProj::Sink, loras)?; // [T, nh]
 
         // Attention scores + sliced relative bias + mask + per-row sink
         let group = nh / nkv;
@@ -1655,7 +1684,7 @@ impl RecutLayer {
         let ctx = tape.op(Op::Permute { perm: sh_rc(&[1, 0, 2]) }, &[&ctx])?;
         let ctx = tape.op(Op::Reshape { shape: sh_rc(&[t, nh * hd]) }, &[&ctx])?;
 
-        let gate_lin = tape.op(Op::Matmul { ta: false, tb: true }, &[&q_in, &self.wgate])?;
+        let gate_lin = linear_with_lora(tape, &q_in, &self.wgate, LoraProj::Gate, loras)?;
         let gate = tape.op(Op::Sigmoid, &[&gate_lin])?;
         let gated = tape.op(Op::Mul, &[&ctx, &gate])?;
         let attn_o = linear_with_lora(tape, &gated, &self.wo, LoraProj::O, loras)?;

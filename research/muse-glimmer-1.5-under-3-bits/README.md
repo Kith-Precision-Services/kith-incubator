@@ -140,4 +140,4 @@ the saved answers, the quantizer and the weights are not here either. The mixed 
   variant of [QTIP](https://arxiv.org/abs/2406.11235). Our table of values is our own. We have not tried these files in
   ExLlamaV3, and do not expect it to read them.
 - LDLQ rounding comes from [QuIP](https://arxiv.org/abs/2307.13304).
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) made the block formats named here, their quantizers and the divergence test; none of its code is in this repository.
+- Standard GGUF block formats (`Q8_0`, `Q6_K`, `Q4_K`) follow the public GGUF specification; all encoders and tests in this repository are clean-room Apache-2.0 implementations.

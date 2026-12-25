@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+// Clean-room K-parallel skinny f32 GEMM for small (M, N) and large K (LoRA z = x @ A^T,
+// dz = dy @ B, TailFusion fc_down / d_h_act) so all GPU compute units stay saturated instead
+// of launching 2-32 workgroups with `glimmer_f32_mm.comp`:
+//   C[m, n] = (acc ? C[m, n] : 0) + alpha * op(A)[m, k] @ op(B)[k, n]
+// Grid: `(n, ceil(m / 4), 1)`. 128 threads cooperate along K with zero barriers in K loop.
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ABuf { float data_a[]; };
+layout(std430, binding = 1) readonly buffer BBuf { float data_b[]; };
+layout(std430, binding = 2) buffer CBuf { float data_c[]; };
+
+layout(push_constant) uniform Push {
+    uint m;
+    uint n;
+    uint k;
+    uint flags; // bit 0: trans_a, bit 1: trans_b, bit 2: acc_out
+    uint a_off;
+    uint b_off;
+    uint c_off;
+    float alpha;
+} p;
+
+const uint RM = 4u;
+shared float s_red[RM][128];
+
+void main() {
+    uint col = gl_WorkGroupID.x;
+    uint row0 = gl_WorkGroupID.y * RM;
+    if (col >= p.n || row0 >= p.m) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint n_r = min(RM, p.m - row0);
+    bool trans_a = (p.flags & 1u) != 0u;
+    bool trans_b = (p.flags & 2u) != 0u;
+    bool acc_out = (p.flags & 4u) != 0u;
+
+    float acc[RM];
+    acc[0] = 0.0; acc[1] = 0.0; acc[2] = 0.0; acc[3] = 0.0;
+
+    for (uint kk = tid; kk < p.k; kk += 128u) {
+        float bv = trans_b ? data_b[p.b_off + col * p.k + kk] : data_b[p.b_off + kk * p.n + col];
+        for (uint r = 0u; r < n_r; ++r) {
+            uint gm = row0 + r;
+            float av = trans_a ? data_a[p.a_off + kk * p.m + gm] : data_a[p.a_off + gm * p.k + kk];
+            acc[r] = fma(av, bv, acc[r]);
+        }
+    }
+
+    for (uint r = 0u; r < n_r; ++r) {
+        s_red[r][tid] = acc[r];
+    }
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            for (uint r = 0u; r < n_r; ++r) {
+                s_red[r][tid] += s_red[r][tid + stride];
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        for (uint r = 0u; r < n_r; ++r) {
+            uint dst = p.c_off + (row0 + r) * p.n + col;
+            float val = s_red[r][0] * p.alpha;
+            if (acc_out) {
+                data_c[dst] += val;
+            } else {
+                data_c[dst] = val;
+            }
+        }
+    }
+}

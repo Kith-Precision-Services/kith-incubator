@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Clean-room split-K partial reducer for `glimmer_bf16_mm_dx_skinny`:
+//   dx[i] += sum_{s=0..split_k-1} partials[s * n_elems + i]
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer PARTIALS { float data_partials[]; };
+layout(binding = 1) buffer DX { float data_dx[]; };
+
+layout(push_constant) uniform Push {
+    uint n_elems;
+    uint split_k;
+} p;
+
+void main() {
+    const uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.n_elems) {
+        return;
+    }
+    float acc = 0.0;
+    for (uint s = 0u; s < p.split_k; ++s) {
+        acc += data_partials[s * p.n_elems + idx];
+    }
+    data_dx[idx] += acc;
+}

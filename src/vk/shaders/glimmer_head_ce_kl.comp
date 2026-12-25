@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fused GPU-resident CE + KL(p_ref || p_cand) + softcap forward/backward over full vocab.
+// Dispatched with (c_len, 1, 1) workgroups of 256 threads (1 WG per supervised row).
+//
+// Inputs:
+//   binding 0 (rw): cand_logits [c_len * vocab] — raw `cand @ lm_head^T` on entry;
+//                   softcapped in-place, and when `want_grad != 0`, overwritten in-place
+//                   with `d_logits` ready for `lm_head.matmul_add_dx`.
+//   binding 1 (rw): ref_logits  [c_len * vocab] — raw `ref @ lm_head^T` when `has_ref != 0`
+//                   (softcapped in-place); unused when `has_ref == 0`.
+//   binding 2 (ro): targets     [c_len]         — next-token target IDs.
+//   binding 3 (wo): out_stats   [c_len * 2]     — `[ce_i, kl_i]` per row.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer CandLogitsBuf {
+    float cand[];
+};
+
+layout(std430, binding = 1) buffer RefLogitsBuf {
+    float ref_l[];
+};
+
+layout(std430, binding = 2) readonly buffer TargetsBuf {
+    uint targets[];
+};
+
+layout(std430, binding = 3) writeonly buffer OutStatsBuf {
+    float out_stats[];
+};
+
+layout(push_constant) uniform Params {
+    uint c_len;
+    uint vocab;
+    uint has_ref;
+    uint want_grad;
+    float output_multiplier;
+    float cap;
+    float kl_beta;
+    float eff_scale;
+} p;
+
+shared float smem_c[256];
+shared float smem_r[256];
+
+float apply_softcap(float raw) {
+    float x = raw * p.output_multiplier;
+    if (p.cap > 0.0) {
+        float t = clamp(x / p.cap, -20.0, 20.0);
+        x = p.cap * tanh(t);
+    }
+    return x;
+}
+
+void main() {
+    uint ai = gl_WorkGroupID.x;
+    if (ai >= p.c_len) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint base = ai * p.vocab;
+    uint target = targets[ai];
+
+    // Pass 1: apply softcap in-place and reduce row maxes.
+    float max_c = -3.402823466e38;
+    float max_r = -3.402823466e38;
+    for (uint j = tid; j < p.vocab; j += 256u) {
+        float lc = apply_softcap(cand[base + j]);
+        cand[base + j] = lc;
+        if (lc > max_c) {
+            max_c = lc;
+        }
+        if (p.has_ref != 0u) {
+            float lr = apply_softcap(ref_l[base + j]);
+            ref_l[base + j] = lr;
+            if (lr > max_r) {
+                max_r = lr;
+            }
+        }
+    }
+    smem_c[tid] = max_c;
+    smem_r[tid] = max_r;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            smem_c[tid] = max(smem_c[tid], smem_c[tid + s]);
+            if (p.has_ref != 0u) {
+                smem_r[tid] = max(smem_r[tid], smem_r[tid + s]);
+            }
+        }
+        barrier();
+    }
+    float row_max_c = smem_c[0];
+    float row_max_r = smem_r[0];
+
+    // Pass 2: sum exp(l - row_max) for logsumexp.
+    float sum_ec = 0.0;
+    float sum_er = 0.0;
+    for (uint j = tid; j < p.vocab; j += 256u) {
+        sum_ec += exp(cand[base + j] - row_max_c);
+        if (p.has_ref != 0u) {
+            sum_er += exp(ref_l[base + j] - row_max_r);
+        }
+    }
+    smem_c[tid] = sum_ec;
+    smem_r[tid] = sum_er;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            smem_c[tid] += smem_c[tid + s];
+            if (p.has_ref != 0u) {
+                smem_r[tid] += smem_r[tid + s];
+            }
+        }
+        barrier();
+    }
+    float z_c = smem_c[0];
+    float z_r = smem_r[0];
+    float lse_c = row_max_c + log(z_c);
+    float lse_r = (p.has_ref != 0u) ? (row_max_r + log(z_r)) : 0.0;
+    float inv_zc = 1.0 / z_c;
+    float inv_zr = (p.has_ref != 0u) ? (1.0 / z_r) : 0.0;
+    float lse_diff = lse_c - lse_r;
+
+    // Capture target logit before Pass 3 potentially overwrites cand[base + target] with d_logits.
+    float lc_target = cand[base + target];
+    barrier();
+
+    // Pass 3: compute KL(p_ref || p_cand) and (if want_grad) overwrite cand[] with d_logits.
+    float kl_acc = 0.0;
+    for (uint j = tid; j < p.vocab; j += 256u) {
+        float lc = cand[base + j];
+        float pc = exp(lc - row_max_c) * inv_zc;
+        float pr = 0.0;
+        if (p.has_ref != 0u) {
+            float lr = ref_l[base + j];
+            pr = exp(lr - row_max_r) * inv_zr;
+            if (pr > 0.0) {
+                kl_acc += pr * ((lr - lc) + lse_diff);
+            }
+        }
+        if (p.want_grad != 0u) {
+            float one_hot = (j == target) ? 1.0 : 0.0;
+            float g = (p.has_ref != 0u)
+                ? (((1.0 + p.kl_beta) * pc - one_hot - p.kl_beta * pr) * p.eff_scale)
+                : ((pc - one_hot) * p.eff_scale);
+            if (p.cap > 0.0) {
+                float s = lc / p.cap;
+                g *= (1.0 - s * s);
+            }
+            cand[base + j] = g * p.output_multiplier;
+        }
+    }
+    smem_r[tid] = kl_acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            smem_r[tid] += smem_r[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        out_stats[ai * 2u + 0u] = max(lse_c - lc_target, 0.0);
+        out_stats[ai * 2u + 1u] = (p.has_ref != 0u) ? max(smem_r[0], 0.0) : 0.0;
+    }
+}

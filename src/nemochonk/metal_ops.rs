@@ -1,0 +1,767 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Native Apple Silicon Metal `simdgroup_float8x8` compute kernels for NemoChonk-Nano:
+//! - `nc_f32_mm_t_mma`: `Y[M, N] = X[M, K] @ W[N, K]^T` (F32)
+//! - `nc_bf16_mm_t_mma`: `Y[M, N] = X[M, K] @ W_bf16[N, K]^T` (BF16 weights)
+//! - `nc_mxfp4_mm_t_mma`: `Y[M, N] = X[M, K] @ dequant(W_mxfp4[N, K/2], S[N, K/32])^T` (InterleavedLoHi MXFP4)
+//! - `nc_xtx_mma`: `H[K, K] += X[M, K]^T @ X[M, K]` (F32 Hessian accumulation)
+//! - `nc_xtx_blk128_mma`: `H_blk[K/128, 128, 128] += block-diagonal X^T X` (ultra-fast `w2` Hessian)
+
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_void};
+
+use anyhow::{bail, Result};
+
+#[cfg(target_os = "macos")]
+const NEMO_OPS_MSL: &str = r#"
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+struct MmParams {
+    uint M;
+    uint N;
+    uint K;
+};
+
+struct XtxParams {
+    uint M;
+    uint K;
+    uint accum;
+};
+
+static inline float bf16_to_f32(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+constant float kMxfp4Lut[16] = {
+    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
+};
+
+static inline float e8m0_half_f32(uchar e) {
+    if (e < 2u) {
+        return ldexp(1.0f, int(e) - 128);
+    }
+    return as_type<float>(uint(e - 1u) << 23);
+}
+
+// Y[M, N] = X[M, K] @ W[N, K]^T (F32)
+kernel void nc_f32_mm_t_mma(
+    device const float* X [[buffer(0)]],
+    device const float* W [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 32, BN = 32, BK = 32;
+    uint row0 = tgid.y * BM, col0 = tgid.x * BN;
+    if (row0 >= p.M || col0 >= p.N) return;
+    uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
+
+    threadgroup float As[BM][BK];
+    threadgroup float Bs[BN][BK];
+    simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK, k = idx % BK;
+            As[r][k] = (row0 + r < p.M && k0 + k < p.K) ? X[(row0 + r) * p.K + (k0 + k)] : 0.0f;
+        }
+        for (uint idx = tid; idx < BN * BK; idx += 128) {
+            uint n = idx / BK, k = idx % BK;
+            Bs[n][k] = (col0 + n < p.N && k0 + k < p.K) ? W[(col0 + n) * p.K + (k0 + k)] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 m0, m1, b0, b1;
+            simdgroup_load(m0, &As[sg_m + 0][kk], BK);
+            simdgroup_load(m1, &As[sg_m + 8][kk], BK);
+            simdgroup_load(b0, &Bs[sg_n + 0][kk], BK, 0, true);
+            simdgroup_load(b1, &Bs[sg_n + 8][kk], BK, 0, true);
+            simdgroup_multiply_accumulate(a00, m0, b0, a00);
+            simdgroup_multiply_accumulate(a01, m0, b1, a01);
+            simdgroup_multiply_accumulate(a10, m1, b0, a10);
+            simdgroup_multiply_accumulate(a11, m1, b1, a11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float Cs[BM][BN];
+    simdgroup_store(a00, &Cs[sg_m + 0][sg_n + 0], BN);
+    simdgroup_store(a01, &Cs[sg_m + 0][sg_n + 8], BN);
+    simdgroup_store(a10, &Cs[sg_m + 8][sg_n + 0], BN);
+    simdgroup_store(a11, &Cs[sg_m + 8][sg_n + 8], BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint r = idx / BN, n = idx % BN;
+        if (row0 + r < p.M && col0 + n < p.N) Y[(row0 + r) * p.N + (col0 + n)] = Cs[r][n];
+    }
+}
+
+// Y[M, N] = X[M, K] @ W_bf16[N, K]^T
+kernel void nc_bf16_mm_t_mma(
+    device const float* X [[buffer(0)]],
+    device const ushort* W [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 32, BN = 32, BK = 32;
+    uint row0 = tgid.y * BM, col0 = tgid.x * BN;
+    if (row0 >= p.M || col0 >= p.N) return;
+    uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
+
+    threadgroup float As[BM][BK];
+    threadgroup float Bs[BN][BK];
+    simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK, k = idx % BK;
+            As[r][k] = (row0 + r < p.M && k0 + k < p.K) ? X[(row0 + r) * p.K + (k0 + k)] : 0.0f;
+        }
+        for (uint idx = tid; idx < BN * BK; idx += 128) {
+            uint n = idx / BK, k = idx % BK;
+            Bs[n][k] = (col0 + n < p.N && k0 + k < p.K) ? bf16_to_f32(W[(col0 + n) * p.K + (k0 + k)]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 m0, m1, b0, b1;
+            simdgroup_load(m0, &As[sg_m + 0][kk], BK);
+            simdgroup_load(m1, &As[sg_m + 8][kk], BK);
+            simdgroup_load(b0, &Bs[sg_n + 0][kk], BK, 0, true);
+            simdgroup_load(b1, &Bs[sg_n + 8][kk], BK, 0, true);
+            simdgroup_multiply_accumulate(a00, m0, b0, a00);
+            simdgroup_multiply_accumulate(a01, m0, b1, a01);
+            simdgroup_multiply_accumulate(a10, m1, b0, a10);
+            simdgroup_multiply_accumulate(a11, m1, b1, a11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float Cs[BM][BN];
+    simdgroup_store(a00, &Cs[sg_m + 0][sg_n + 0], BN);
+    simdgroup_store(a01, &Cs[sg_m + 0][sg_n + 8], BN);
+    simdgroup_store(a10, &Cs[sg_m + 8][sg_n + 0], BN);
+    simdgroup_store(a11, &Cs[sg_m + 8][sg_n + 8], BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint r = idx / BN, n = idx % BN;
+        if (row0 + r < p.M && col0 + n < p.N) Y[(row0 + r) * p.N + (col0 + n)] = Cs[r][n];
+    }
+}
+
+// Y[M, N] = X[M, K] @ dequant_interleaved(W_u8[N, K/2], S_u8[N, K/32])^T (K % 32 == 0)
+kernel void nc_mxfp4_mm_t_mma(
+    device const float* X [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device const uchar* S [[buffer(2)]],
+    device float* Y [[buffer(3)]],
+    constant MmParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 32, BN = 32, BK = 32;
+    uint row0 = tgid.y * BM, col0 = tgid.x * BN;
+    if (row0 >= p.M || col0 >= p.N) return;
+    uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
+    uint half_k = p.K >> 1;
+    uint nblk = p.K >> 5;
+
+    threadgroup float As[BM][BK];
+    threadgroup float Bs[BN][BK];
+    simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        uint blk = k0 >> 5;
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK, k = idx % BK;
+            As[r][k] = (row0 + r < p.M && k0 + k < p.K) ? X[(row0 + r) * p.K + (k0 + k)] : 0.0f;
+        }
+        // 32 rows * 16 packed bytes = 512 bytes -> 4 bytes/thread
+        for (uint idx = tid; idx < BN * 16; idx += 128) {
+            uint n = idx >> 4, j = idx & 15u;
+            uint gn = col0 + n;
+            if (gn < p.N) {
+                float d = e8m0_half_f32(S[gn * nblk + blk]);
+                uchar byte = W[gn * half_k + (k0 >> 1) + j];
+                Bs[n][2u * j]      = kMxfp4Lut[byte & 0x0Fu] * d;
+                Bs[n][2u * j + 1u] = kMxfp4Lut[(byte >> 4) & 0x0Fu] * d;
+            } else {
+                Bs[n][2u * j] = 0.0f;
+                Bs[n][2u * j + 1u] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 m0, m1, b0, b1;
+            simdgroup_load(m0, &As[sg_m + 0][kk], BK);
+            simdgroup_load(m1, &As[sg_m + 8][kk], BK);
+            simdgroup_load(b0, &Bs[sg_n + 0][kk], BK, 0, true);
+            simdgroup_load(b1, &Bs[sg_n + 8][kk], BK, 0, true);
+            simdgroup_multiply_accumulate(a00, m0, b0, a00);
+            simdgroup_multiply_accumulate(a01, m0, b1, a01);
+            simdgroup_multiply_accumulate(a10, m1, b0, a10);
+            simdgroup_multiply_accumulate(a11, m1, b1, a11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float Cs[BM][BN];
+    simdgroup_store(a00, &Cs[sg_m + 0][sg_n + 0], BN);
+    simdgroup_store(a01, &Cs[sg_m + 0][sg_n + 8], BN);
+    simdgroup_store(a10, &Cs[sg_m + 8][sg_n + 0], BN);
+    simdgroup_store(a11, &Cs[sg_m + 8][sg_n + 8], BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint r = idx / BN, n = idx % BN;
+        if (row0 + r < p.M && col0 + n < p.N) Y[(row0 + r) * p.N + (col0 + n)] = Cs[r][n];
+    }
+}
+
+// H[K, K] += X[M, K]^T @ X[M, K] (exact upper+lower symmetric F32 accumulation)
+kernel void nc_xtx_mma(
+    device const float* X [[buffer(0)]],
+    device float* H [[buffer(1)]],
+    constant XtxParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 32, BN = 32, BK = 32;
+    uint r0 = tgid.y * BM, c0 = tgid.x * BN;
+    if (r0 >= p.K || c0 >= p.K) return;
+    uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
+
+    threadgroup float As[BM][BK]; // X^T tile: [r0..r0+32, m0..m0+32]
+    threadgroup float Bs[BK][BN]; // X tile:   [m0..m0+32, c0..c0+32]
+    simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint m0 = 0; m0 < p.M; m0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK, k = idx % BK;
+            As[r][k] = (m0 + k < p.M && r0 + r < p.K) ? X[(m0 + k) * p.K + (r0 + r)] : 0.0f;
+        }
+        for (uint idx = tid; idx < BK * BN; idx += 128) {
+            uint k = idx / BN, c = idx % BN;
+            Bs[k][c] = (m0 + k < p.M && c0 + c < p.K) ? X[(m0 + k) * p.K + (c0 + c)] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 m0m, m1m, b0m, b1m;
+            simdgroup_load(m0m, &As[sg_m + 0][kk], BK);
+            simdgroup_load(m1m, &As[sg_m + 8][kk], BK);
+            simdgroup_load(b0m, &Bs[kk][sg_n + 0], BN);
+            simdgroup_load(b1m, &Bs[kk][sg_n + 8], BN);
+            simdgroup_multiply_accumulate(a00, m0m, b0m, a00);
+            simdgroup_multiply_accumulate(a01, m0m, b1m, a01);
+            simdgroup_multiply_accumulate(a10, m1m, b0m, a10);
+            simdgroup_multiply_accumulate(a11, m1m, b1m, a11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float Cs[BM][BN];
+    simdgroup_store(a00, &Cs[sg_m + 0][sg_n + 0], BN);
+    simdgroup_store(a01, &Cs[sg_m + 0][sg_n + 8], BN);
+    simdgroup_store(a10, &Cs[sg_m + 8][sg_n + 0], BN);
+    simdgroup_store(a11, &Cs[sg_m + 8][sg_n + 8], BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint r = idx / BN, c = idx % BN;
+        if (r0 + r < p.K && c0 + c < p.K) {
+            uint dst = (r0 + r) * p.K + (c0 + c);
+            H[dst] = p.accum ? (H[dst] + Cs[r][c]) : Cs[r][c];
+        }
+    }
+}
+
+// Block-128 diagonal X^T X: H_blk[blk, 128, 128] += X[:, blk*128..(blk+1)*128]^T @ X[:, blk*128..(blk+1)*128]
+// Grid: (4, 4, K/128), Block: 128
+kernel void nc_xtx_blk128_mma(
+    device const float* X [[buffer(0)]],
+    device float* H_blk [[buffer(1)]],
+    constant XtxParams& p [[buffer(2)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 32, BN = 32, BK = 32;
+    uint blk = tgid.z;
+    uint base_k = blk * 128u;
+    uint r0 = tgid.y * BM, c0 = tgid.x * BN;
+    if (base_k + r0 >= p.K || base_k + c0 >= p.K) return;
+    uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
+
+    threadgroup float As[BM][BK];
+    threadgroup float Bs[BK][BN];
+    simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint m0 = 0; m0 < p.M; m0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK, k = idx % BK;
+            As[r][k] = (m0 + k < p.M) ? X[(m0 + k) * p.K + base_k + r0 + r] : 0.0f;
+        }
+        for (uint idx = tid; idx < BK * BN; idx += 128) {
+            uint k = idx / BN, c = idx % BN;
+            Bs[k][c] = (m0 + k < p.M) ? X[(m0 + k) * p.K + base_k + c0 + c] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 m0m, m1m, b0m, b1m;
+            simdgroup_load(m0m, &As[sg_m + 0][kk], BK);
+            simdgroup_load(m1m, &As[sg_m + 8][kk], BK);
+            simdgroup_load(b0m, &Bs[kk][sg_n + 0], BN);
+            simdgroup_load(b1m, &Bs[kk][sg_n + 8], BN);
+            simdgroup_multiply_accumulate(a00, m0m, b0m, a00);
+            simdgroup_multiply_accumulate(a01, m0m, b1m, a01);
+            simdgroup_multiply_accumulate(a10, m1m, b0m, a10);
+            simdgroup_multiply_accumulate(a11, m1m, b1m, a11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float Cs[BM][BN];
+    simdgroup_store(a00, &Cs[sg_m + 0][sg_n + 0], BN);
+    simdgroup_store(a01, &Cs[sg_m + 0][sg_n + 8], BN);
+    simdgroup_store(a10, &Cs[sg_m + 8][sg_n + 0], BN);
+    simdgroup_store(a11, &Cs[sg_m + 8][sg_n + 8], BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong blk_off = ulong(blk) * 16384ul;
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint r = idx / BN, c = idx % BN;
+        ulong dst = blk_off + ulong(r0 + r) * 128ul + ulong(c0 + c);
+        H_blk[dst] = p.accum ? (H_blk[dst] + Cs[r][c]) : Cs[r][c];
+    }
+}
+"#;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MtlCtx {
+    _opaque: [u8; 0],
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MtlBuf {
+    _opaque: [u8; 0],
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MtlSlot {
+    index: u32,
+    buf: *mut MtlBuf,
+    bytes: *const c_void,
+    len: u32,
+}
+
+#[repr(C)]
+struct MmParams {
+    m: u32,
+    n: u32,
+    k: u32,
+}
+
+#[repr(C)]
+struct XtxParams {
+    m: u32,
+    k: u32,
+    accum: u32,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn mtl_init(msl_source: *const c_char, err_buf: *mut c_char, err_cap: usize) -> *mut MtlCtx;
+    fn mtl_destroy(ctx: *mut MtlCtx);
+    fn mtl_buf_alloc(ctx: *mut MtlCtx, bytes: usize) -> *mut MtlBuf;
+    fn mtl_buf_ptr(buf: *mut MtlBuf) -> *mut c_void;
+    fn mtl_buf_free(buf: *mut MtlBuf);
+    fn mtl_dispatch_slots(
+        ctx: *mut MtlCtx,
+        fn_name: *const c_char,
+        slots: *const MtlSlot,
+        nslots: u32,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        tx: u32,
+        ty: u32,
+        tz: u32,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+struct GrowBuf {
+    raw: *mut MtlBuf,
+    cap: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl GrowBuf {
+    fn new() -> Self {
+        Self {
+            raw: std::ptr::null_mut(),
+            cap: 0,
+        }
+    }
+
+    fn ensure(&mut self, ctx: *mut MtlCtx, bytes: usize) -> Result<*mut MtlBuf> {
+        let need = bytes.max(64);
+        if !self.raw.is_null() && self.cap >= need {
+            return Ok(self.raw);
+        }
+        if !self.raw.is_null() {
+            unsafe { mtl_buf_free(self.raw) };
+            self.raw = std::ptr::null_mut();
+            self.cap = 0;
+        }
+        let alloc = need.next_power_of_two().max(need);
+        let raw = unsafe { mtl_buf_alloc(ctx, alloc) };
+        if raw.is_null() {
+            bail!("NemoMetalOps buffer alloc failed for {alloc} bytes");
+        }
+        self.raw = raw;
+        self.cap = alloc;
+        Ok(raw)
+    }
+
+    fn slice_mut<T>(&self, len: usize) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(mtl_buf_ptr(self.raw) as *mut T, len) }
+    }
+
+    fn slice<T>(&self, len: usize) -> &[T] {
+        unsafe { std::slice::from_raw_parts(mtl_buf_ptr(self.raw) as *const T, len) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for GrowBuf {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { mtl_buf_free(self.raw) };
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub struct NemoMetalOps {
+    ctx: *mut MtlCtx,
+    fn_f32_mm: CString,
+    fn_bf16_mm: CString,
+    fn_mxfp4_mm: CString,
+    fn_xtx: CString,
+    fn_xtx_blk128: CString,
+    buf_x: GrowBuf,
+    buf_w: GrowBuf,
+    buf_s: GrowBuf,
+    buf_y: GrowBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for NemoMetalOps {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            unsafe { mtl_destroy(self.ctx) };
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl NemoMetalOps {
+    pub fn new() -> Result<Self> {
+        let src = CString::new(NEMO_OPS_MSL)?;
+        let mut err = [0 as c_char; 2048];
+        let ctx = unsafe { mtl_init(src.as_ptr(), err.as_mut_ptr(), err.len()) };
+        if ctx.is_null() {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("NemoMetalOps Metal init failed: {msg}");
+        }
+        Ok(Self {
+            ctx,
+            fn_f32_mm: CString::new("nc_f32_mm_t_mma")?,
+            fn_bf16_mm: CString::new("nc_bf16_mm_t_mma")?,
+            fn_mxfp4_mm: CString::new("nc_mxfp4_mm_t_mma")?,
+            fn_xtx: CString::new("nc_xtx_mma")?,
+            fn_xtx_blk128: CString::new("nc_xtx_blk128_mma")?,
+            buf_x: GrowBuf::new(),
+            buf_w: GrowBuf::new(),
+            buf_s: GrowBuf::new(),
+            buf_y: GrowBuf::new(),
+        })
+    }
+
+    /// `Y[M, N] = X[M, K] @ W[N, K]^T` (F32).
+    pub fn mm_f32_t(&mut self, x: &[f32], w: &[f32], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
+        if m == 0 || n == 0 {
+            return Ok(Vec::new());
+        }
+        let bx = self.buf_x.ensure(self.ctx, x.len() * 4)?;
+        self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
+        let bw = self.buf_w.ensure(self.ctx, w.len() * 4)?;
+        self.buf_w.slice_mut::<f32>(w.len()).copy_from_slice(w);
+        let by = self.buf_y.ensure(self.ctx, m * n * 4)?;
+        let p = MmParams { m: m as u32, n: n as u32, k: k as u32 };
+        let slots = [
+            MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 1, buf: bw, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 2, buf: by, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 3, buf: std::ptr::null_mut(), bytes: (&p as *const MmParams) as *const c_void, len: std::mem::size_of::<MmParams>() as u32 },
+        ];
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe {
+            mtl_dispatch_slots(
+                self.ctx,
+                self.fn_f32_mm.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u32,
+                n.div_ceil(32) as u32,
+                m.div_ceil(32) as u32,
+                1,
+                128,
+                1,
+                1,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("nc_f32_mm_t_mma failed: {msg}");
+        }
+        Ok(self.buf_y.slice::<f32>(m * n).to_vec())
+    }
+
+    /// `Y[M, N] = X[M, K] @ W_bf16[N, K]^T` (raw BF16 bytes).
+    pub fn mm_bf16_t(&mut self, x: &[f32], w_bf16_bytes: &[u8], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
+        if m == 0 || n == 0 {
+            return Ok(Vec::new());
+        }
+        let bx = self.buf_x.ensure(self.ctx, x.len() * 4)?;
+        self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
+        let bw = self.buf_w.ensure(self.ctx, w_bf16_bytes.len())?;
+        self.buf_w.slice_mut::<u8>(w_bf16_bytes.len()).copy_from_slice(w_bf16_bytes);
+        let by = self.buf_y.ensure(self.ctx, m * n * 4)?;
+        let p = MmParams { m: m as u32, n: n as u32, k: k as u32 };
+        let slots = [
+            MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 1, buf: bw, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 2, buf: by, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 3, buf: std::ptr::null_mut(), bytes: (&p as *const MmParams) as *const c_void, len: std::mem::size_of::<MmParams>() as u32 },
+        ];
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe {
+            mtl_dispatch_slots(
+                self.ctx,
+                self.fn_bf16_mm.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u32,
+                n.div_ceil(32) as u32,
+                m.div_ceil(32) as u32,
+                1,
+                128,
+                1,
+                1,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("nc_bf16_mm_t_mma failed: {msg}");
+        }
+        Ok(self.buf_y.slice::<f32>(m * n).to_vec())
+    }
+
+    /// `Y[M, N] = X[M, K] @ dequant_interleaved(W_u8[N, K/2], S_u8[N, K/32])^T`.
+    pub fn mm_mxfp4_t(
+        &mut self,
+        x: &[f32],
+        w_u8: &[u8],
+        s_u8: &[u8],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Vec<f32>> {
+        if m == 0 || n == 0 {
+            return Ok(Vec::new());
+        }
+        let bx = self.buf_x.ensure(self.ctx, x.len() * 4)?;
+        self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
+        let bw = self.buf_w.ensure(self.ctx, w_u8.len())?;
+        self.buf_w.slice_mut::<u8>(w_u8.len()).copy_from_slice(w_u8);
+        let bs = self.buf_s.ensure(self.ctx, s_u8.len())?;
+        self.buf_s.slice_mut::<u8>(s_u8.len()).copy_from_slice(s_u8);
+        let by = self.buf_y.ensure(self.ctx, m * n * 4)?;
+        let p = MmParams { m: m as u32, n: n as u32, k: k as u32 };
+        let slots = [
+            MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 1, buf: bw, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 2, buf: bs, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 3, buf: by, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 4, buf: std::ptr::null_mut(), bytes: (&p as *const MmParams) as *const c_void, len: std::mem::size_of::<MmParams>() as u32 },
+        ];
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe {
+            mtl_dispatch_slots(
+                self.ctx,
+                self.fn_mxfp4_mm.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u32,
+                n.div_ceil(32) as u32,
+                m.div_ceil(32) as u32,
+                1,
+                128,
+                1,
+                1,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("nc_mxfp4_mm_t_mma failed: {msg}");
+        }
+        Ok(self.buf_y.slice::<f32>(m * n).to_vec())
+    }
+
+    /// Compute `H[K, K] = X[M, K]^T @ X[M, K]` (F32 -> accumulated in caller's F64 buffer).
+    pub fn xtx_f32(&mut self, x: &[f32], m: usize, k: usize) -> Result<Vec<f32>> {
+        if m == 0 {
+            return Ok(vec![0.0f32; k * k]);
+        }
+        let bx = self.buf_x.ensure(self.ctx, x.len() * 4)?;
+        self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
+        let bh = self.buf_y.ensure(self.ctx, k * k * 4)?;
+        let p = XtxParams { m: m as u32, k: k as u32, accum: 0 };
+        let slots = [
+            MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 1, buf: bh, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 2, buf: std::ptr::null_mut(), bytes: (&p as *const XtxParams) as *const c_void, len: std::mem::size_of::<XtxParams>() as u32 },
+        ];
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe {
+            mtl_dispatch_slots(
+                self.ctx,
+                self.fn_xtx.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u32,
+                k.div_ceil(32) as u32,
+                k.div_ceil(32) as u32,
+                1,
+                128,
+                1,
+                1,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("nc_xtx_mma failed: {msg}");
+        }
+        Ok(self.buf_y.slice::<f32>(k * k).to_vec())
+    }
+
+    /// Compute block-128 diagonal `H_blk[K/128, 128, 128] = block_diag(X[M, K]^T @ X[M, K])`.
+    pub fn xtx_blk128_f32(&mut self, x: &[f32], m: usize, k: usize) -> Result<Vec<f32>> {
+        if !k.is_multiple_of(128) {
+            bail!("xtx_blk128_f32: k={k} not divisible by 128");
+        }
+        let nblk = k / 128;
+        if m == 0 {
+            return Ok(vec![0.0f32; nblk * 128 * 128]);
+        }
+        let bx = self.buf_x.ensure(self.ctx, x.len() * 4)?;
+        self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
+        let bh = self.buf_y.ensure(self.ctx, nblk * 128 * 128 * 4)?;
+        let p = XtxParams { m: m as u32, k: k as u32, accum: 0 };
+        let slots = [
+            MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 1, buf: bh, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 2, buf: std::ptr::null_mut(), bytes: (&p as *const XtxParams) as *const c_void, len: std::mem::size_of::<XtxParams>() as u32 },
+        ];
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe {
+            mtl_dispatch_slots(
+                self.ctx,
+                self.fn_xtx_blk128.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u32,
+                4,
+                4,
+                nblk as u32,
+                128,
+                1,
+                1,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("nc_xtx_blk128_mma failed: {msg}");
+        }
+        Ok(self.buf_y.slice::<f32>(nblk * 128 * 128).to_vec())
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::nemochonk::load::{dequant_mxfp4_matrix, Mxfp4Order};
+
+    #[test]
+    fn metal_ops_mxfp4_gemm_and_xtx_match_cpu_reference() {
+        let mut ops = NemoMetalOps::new().unwrap();
+        let (m, n, k) = (37usize, 48usize, 128usize);
+        let x: Vec<f32> = (0..m * k).map(|i| ((i * 19 % 31) as f32 - 15.0) * 0.03).collect();
+        let w_u8: Vec<u8> = (0..n * (k / 2)).map(|i| ((i * 73 + 11) & 0xFF) as u8).collect();
+        let s_u8: Vec<u8> = (0..n * (k / 32)).map(|i| 120u8 + (i % 12) as u8).collect();
+        let w_f32 = dequant_mxfp4_matrix(&w_u8, &s_u8, n, k, Mxfp4Order::InterleavedLoHi).unwrap();
+
+        let y_gpu = ops.mm_mxfp4_t(&x, &w_u8, &s_u8, m, n, k).unwrap();
+        let y_f32 = ops.mm_f32_t(&x, &w_f32, m, n, k).unwrap();
+        for i in 0..m * n {
+            let mut ref_v = 0.0f32;
+            let r = i / n;
+            let c = i % n;
+            for j in 0..k {
+                ref_v += x[r * k + j] * w_f32[c * k + j];
+            }
+            assert!((y_gpu[i] - ref_v).abs() < 1e-3, "mxfp4 mismatch at {i}: {} vs {ref_v}", y_gpu[i]);
+            assert!((y_f32[i] - ref_v).abs() < 1e-3, "f32 mismatch at {i}: {} vs {ref_v}", y_f32[i]);
+        }
+
+        let h_full = ops.xtx_f32(&x, m, k).unwrap();
+        let h_blk = ops.xtx_blk128_f32(&x, m, k).unwrap();
+        for r in 0..k {
+            for c in 0..k {
+                let mut s = 0.0f32;
+                for t in 0..m {
+                    s += x[t * k + r] * x[t * k + c];
+                }
+                assert!((h_full[r * k + c] - s).abs() < 1e-3);
+                assert!((h_blk[r * 128 + c] - s).abs() < 1e-3);
+            }
+        }
+    }
+}

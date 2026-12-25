@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Clean-room skinny BF16 backward matmul for Muse Glimmer 1.5 (`t <= MAX_T`):
+//   dx[t, in_dim] += dy[t, out_dim] @ W[out_dim, in_dim]
+//
+// Workgroup: 64 X-lanes (columns) x 4 K-splits = 256 threads/WG.
+// Every lane in a 64-lane subgroup shares the exact same `k` row, so `dy[r, k]` is a uniform
+// scalar broadcast and 64 adjacent BF16 weights form one contiguous 128-byte cache line.
+// `gl_WorkGroupID.z` partitions `out_dim` into `split_k` contiguous K-bands so narrow `in_dim`
+// shapes saturate all compute units and stream sequential rows:
+//   - `split_k == 1`: binding 2 is `dx` and accumulates `dx += sum`.
+//   - `split_k > 1`:  binding 2 is `partials[split_k, t, in_dim]` and writes `partials[ks] = sum`
+//                     (followed by `glimmer_bf16_mm_dx_reduce` in the same command buffer).
+
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MAX_T = 8u;
+
+layout(binding = 0) readonly buffer DY { float data_dy[]; };
+layout(binding = 1) readonly buffer W { uint data_w_u32[]; };
+layout(binding = 2) buffer OUT { float data_out[]; };
+
+layout(push_constant) uniform Push {
+    uint t;
+    uint out_dim;
+    uint in_dim;
+    uint w_elem_offset;
+    uint split_k;
+} p;
+
+shared float red[4][64];
+
+float load_bf16(uint elem_idx) {
+    uint packed = data_w_u32[elem_idx >> 1];
+    uint bits = ((elem_idx & 1u) == 0u) ? (packed << 16) : (packed & 0xFFFF0000u);
+    return uintBitsToFloat(bits);
+}
+
+void main() {
+    const uint tx = gl_LocalInvocationID.x;
+    const uint ty = gl_LocalInvocationID.y;
+    const uint wg_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    const uint ks = gl_WorkGroupID.z;
+    const uint c = wg_idx * 64u + tx;
+    const bool col_ok = (c < p.in_dim);
+
+    const uint k_chunk = (p.out_dim + p.split_k - 1u) / p.split_k;
+    const uint k_start = ks * k_chunk;
+    const uint k_end = min(p.out_dim, k_start + k_chunk);
+
+    float acc[MAX_T];
+    for (uint r = 0u; r < MAX_T; ++r) {
+        acc[r] = 0.0;
+    }
+
+    if (col_ok && k_start < k_end) {
+        const bool even_pair = (((p.w_elem_offset | p.in_dim) & 1u) == 0u);
+        if (even_pair) {
+            const uint base_u32 = (p.w_elem_offset + c) >> 1;
+            const uint stride_u32 = p.in_dim >> 1;
+            const bool hi_half = ((c & 1u) != 0u);
+
+            uint k = k_start + ty * 4u;
+            for (; k + 3u < k_end; k += 16u) {
+                const uint idx0 = base_u32 + k * stride_u32;
+                const uint p0 = data_w_u32[idx0];
+                const uint p1 = data_w_u32[idx0 + stride_u32];
+                const uint p2 = data_w_u32[idx0 + stride_u32 * 2u];
+                const uint p3 = data_w_u32[idx0 + stride_u32 * 3u];
+
+                const float w0 = uintBitsToFloat(hi_half ? (p0 & 0xFFFF0000u) : (p0 << 16));
+                const float w1 = uintBitsToFloat(hi_half ? (p1 & 0xFFFF0000u) : (p1 << 16));
+                const float w2 = uintBitsToFloat(hi_half ? (p2 & 0xFFFF0000u) : (p2 << 16));
+                const float w3 = uintBitsToFloat(hi_half ? (p3 & 0xFFFF0000u) : (p3 << 16));
+
+                for (uint r = 0u; r < p.t; ++r) {
+                    const uint db = r * p.out_dim + k;
+                    float a = acc[r];
+                    a = fma(data_dy[db],      w0, a);
+                    a = fma(data_dy[db + 1u], w1, a);
+                    a = fma(data_dy[db + 2u], w2, a);
+                    a = fma(data_dy[db + 3u], w3, a);
+                    acc[r] = a;
+                }
+            }
+            for (; k < k_end; ++k) {
+                const uint packed = data_w_u32[base_u32 + k * stride_u32];
+                const float w = uintBitsToFloat(hi_half ? (packed & 0xFFFF0000u) : (packed << 16));
+                for (uint r = 0u; r < p.t; ++r) {
+                    acc[r] = fma(data_dy[r * p.out_dim + k], w, acc[r]);
+                }
+            }
+        } else {
+            uint k = k_start + ty * 4u;
+            for (; k + 3u < k_end; k += 16u) {
+                const uint e0 = p.w_elem_offset + k * p.in_dim + c;
+                const float w0 = load_bf16(e0);
+                const float w1 = load_bf16(e0 + p.in_dim);
+                const float w2 = load_bf16(e0 + p.in_dim * 2u);
+                const float w3 = load_bf16(e0 + p.in_dim * 3u);
+                for (uint r = 0u; r < p.t; ++r) {
+                    const uint db = r * p.out_dim + k;
+                    float a = acc[r];
+                    a = fma(data_dy[db],      w0, a);
+                    a = fma(data_dy[db + 1u], w1, a);
+                    a = fma(data_dy[db + 2u], w2, a);
+                    a = fma(data_dy[db + 3u], w3, a);
+                    acc[r] = a;
+                }
+            }
+            for (; k < k_end; ++k) {
+                const float w = load_bf16(p.w_elem_offset + k * p.in_dim + c);
+                for (uint r = 0u; r < p.t; ++r) {
+                    acc[r] = fma(data_dy[r * p.out_dim + k], w, acc[r]);
+                }
+            }
+        }
+    }
+
+    const uint slice_base = ks * p.t * p.in_dim;
+    for (uint r = 0u; r < p.t; ++r) {
+        red[ty][tx] = acc[r];
+        barrier();
+        if (ty < 2u) {
+            red[ty][tx] += red[ty + 2u][tx];
+        }
+        barrier();
+        if (ty == 0u && col_ok) {
+            const float sum = red[0][tx] + red[1][tx];
+            const uint dst = r * p.in_dim + c;
+            if (p.split_k == 1u) {
+                data_out[dst] += sum;
+            } else {
+                data_out[slice_base + dst] = sum;
+            }
+        }
+        barrier();
+    }
+}

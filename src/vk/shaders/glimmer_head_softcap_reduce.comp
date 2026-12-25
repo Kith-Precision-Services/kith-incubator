@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// Reduces `split_v` partial `(best_v, best_i)` argmax candidates per row into `argmax_out[row]`.
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer PartValBuf { float part_val[]; };
+layout(std430, binding = 1) readonly buffer PartIdxBuf { uint part_idx[]; };
+layout(std430, binding = 2) writeonly buffer ArgmaxBuf { uint argmax_out[]; };
+
+layout(push_constant) uniform Params {
+    uint t;
+    uint split_v;
+} p;
+
+shared float s_val[64];
+shared uint s_idx[64];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.t) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * p.split_v;
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xFFFFFFFFu;
+    for (uint s = tid; s < p.split_v; s += 64u) {
+        uint idx = part_idx[base + s];
+        if (idx == 0xFFFFFFFFu) {
+            continue;
+        }
+        float val = part_val[base + s];
+        if (best_i == 0xFFFFFFFFu || val > best_v || (val == best_v && idx < best_i)) {
+            best_v = val;
+            best_i = idx;
+        }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            uint oi = s_idx[tid + stride];
+            uint ci = s_idx[tid];
+            if (oi != 0xFFFFFFFFu) {
+                float ov = s_val[tid + stride];
+                float cv = s_val[tid];
+                if (ci == 0xFFFFFFFFu || ov > cv || (ov == cv && oi < ci)) {
+                    s_val[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        argmax_out[row] = (s_idx[0] == 0xFFFFFFFFu) ? 0u : s_idx[0];
+    }
+}

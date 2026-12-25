@@ -155,6 +155,8 @@ pub enum Value {
     U32(u32),
     U64(u64),
     F32(f32),
+    Bool(bool),
+    U32Array(Vec<u32>),
 }
 
 /// One F32 tensor, its data row-major in the numpy shape; `ne` is that shape reversed, as GGUF stores it.
@@ -265,6 +267,18 @@ pub fn encode_raw(kv: &[(String, Value)], tensors: &[RawTensor]) -> Vec<u8> {
             Value::F32(x) => {
                 b.extend_from_slice(&T_F32.to_le_bytes());
                 b.extend_from_slice(&x.to_le_bytes());
+            }
+            Value::Bool(v) => {
+                b.extend_from_slice(&T_BOOL.to_le_bytes());
+                b.push(u8::from(*v));
+            }
+            Value::U32Array(xs) => {
+                b.extend_from_slice(&T_ARRAY.to_le_bytes());
+                b.extend_from_slice(&T_U32.to_le_bytes());
+                b.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+                for x in xs {
+                    b.extend_from_slice(&x.to_le_bytes());
+                }
             }
         }
     }
@@ -432,6 +446,18 @@ pub(crate) fn encode(kv: &[(String, Value)], tensors: &[Tensor]) -> Vec<u8> {
             Value::F32(x) => {
                 b.extend_from_slice(&T_F32.to_le_bytes());
                 b.extend_from_slice(&x.to_le_bytes());
+            }
+            Value::Bool(v) => {
+                b.extend_from_slice(&T_BOOL.to_le_bytes());
+                b.push(u8::from(*v));
+            }
+            Value::U32Array(xs) => {
+                b.extend_from_slice(&T_ARRAY.to_le_bytes());
+                b.extend_from_slice(&T_U32.to_le_bytes());
+                b.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+                for x in xs {
+                    b.extend_from_slice(&x.to_le_bytes());
+                }
             }
         }
     }
@@ -635,7 +661,11 @@ fn skip_value(c: &mut Cur<'_>, vtype: u32, depth: usize) -> Result<Option<Value>
         return Err(LinkError::Gguf(format!("GGUF array nesting exceeds max depth {MAX_ARRAY_DEPTH}")));
     }
     match vtype {
-        T_U8 | T_I8 | T_BOOL => { c.take(1)?; Ok(None) }
+        T_U8 | T_I8 => { c.take(1)?; Ok(None) }
+        T_BOOL => {
+            let b = c.take(1)?[0];
+            Ok(Some(Value::Bool(b != 0)))
+        }
         T_U16 | T_I16 => { c.take(2)?; Ok(None) }
         T_U32 => Ok(Some(Value::U32(c.u32()?))),
         T_I32 => { c.take(4)?; Ok(None) }
@@ -652,10 +682,18 @@ fn skip_value(c: &mut Cur<'_>, vtype: u32, depth: usize) -> Result<Option<Value>
             if len > remaining {
                 return Err(LinkError::Gguf(format!("GGUF array length {len} exceeds remaining {remaining} bytes")));
             }
-            for _ in 0..len {
-                skip_value(c, elem, depth + 1)?;
+            if elem == T_U32 && depth == 0 {
+                let mut arr = Vec::with_capacity(len);
+                for _ in 0..len {
+                    arr.push(c.u32()?);
+                }
+                Ok(Some(Value::U32Array(arr)))
+            } else {
+                for _ in 0..len {
+                    skip_value(c, elem, depth + 1)?;
+                }
+                Ok(None)
             }
-            Ok(None)
         }
         t => Err(LinkError::Gguf(format!("unknown GGUF metadata value type {t}"))),
     }

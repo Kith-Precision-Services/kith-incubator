@@ -86,6 +86,19 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
         "sconv", "nano_ops", "mm", "mm_f16", "elt", "rows", "acc", "sitstep", "skinny", "thin",
         "grouped", "grouped_mm", "grouped_dw", "head", "expert_fold", "cvt16",
         "attn_tile", "attn_tile_bwd", "matmul_bf16u16_f32",
+        "glimmer_bf16_mm_t_skinny", "glimmer_bf16_mm_dx_skinny", "glimmer_bf16_mm_dx_reduce",
+        "glimmer_bf16_mm_t_tile", "glimmer_bf16_mm_dx_tile",
+        "glimmer_head_softcap_argmax", "glimmer_head_loss_stats", "glimmer_head_loss_grad",
+        "glimmer_head_softcap_partial", "glimmer_head_softcap_reduce",
+        "glimmer_head_stats_partial", "glimmer_head_stats_reduce",
+        "glimmer_head_grad_dense", "glimmer_head_grad_sparse",
+        "glimmer_head_ce_kl",
+        "glimmer_head_topk",
+        "glimmer_attn_fwd", "glimmer_attn_bwd_dq", "glimmer_attn_bwd_dkv",
+        "glimmer_f32_mm", "glimmer_f32_mm_skinny", "glimmer_adamw", "glimmer_sum_sq",
+        "glimmer_adafactor_row_stats", "glimmer_adafactor_col_stats",
+        "glimmer_adafactor_factors", "glimmer_adafactor_urms",
+        "glimmer_adafactor_clip", "glimmer_adafactor_step_bf16",
     ];
 
     let mut jobs: Vec<(String, String, bool)> = Vec::new();
@@ -95,7 +108,13 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
     for name in DP {
         jobs.push((name.to_string(), format!("{name}_dp"), true));
     }
-    for name in ["attn_cm", "attn_cm_bwd", "mm_cm_bf16"] {
+    for name in [
+        "attn_cm",
+        "attn_cm_bwd",
+        "mm_cm_bf16",
+        "glimmer_bf16_mm_t_cm",
+        "glimmer_bf16_mm_dx_cm",
+    ] {
         let out = out_dir.join(format!("{name}.spv"));
         if !cm_bf16 {
             std::fs::write(&out, []).unwrap();
@@ -150,6 +169,8 @@ fn compile_metal_bridge(root: &Path) {
     let src = root.join("src/metal/metal_bridge.m");
     println!("cargo:rerun-if-changed=src/metal/metal_bridge.m");
     println!("cargo:rerun-if-changed=src/metal/shaders/incubator.metal");
+    println!("cargo:rerun-if-changed=src/metal/shaders/fitq2_pmfast32.metal");
+    println!("cargo:rerun-if-changed=src/metal/shaders/fitq2_pmsplit_fast.metal");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let obj = out_dir.join("metal_bridge.o");
     let lib = out_dir.join("libincubator_metal_bridge.a");

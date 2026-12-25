@@ -25,7 +25,7 @@ typedef struct MtlBatch {
     uint32_t dispatches;
 } MtlBatch;
 
-MtlCtx *mtl_init(const char *msl_source, char *err_buf, size_t err_cap) {
+MtlCtx *mtl_init_ex(const char *msl_source, int32_t precise_math, char *err_buf, size_t err_cap) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
@@ -39,8 +39,14 @@ MtlCtx *mtl_init(const char *msl_source, char *err_buf, size_t err_cap) {
         }
         NSString *src = [NSString stringWithUTF8String:msl_source];
         MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+        if (precise_math) {
+            opts.languageVersion = MTLLanguageVersion3_2;
+        }
         if (@available(macOS 15.0, *)) {
             opts.mathMode = MTLMathModeSafe;
+            if (precise_math) {
+                opts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+            }
         }
         NSError *error = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&error];
@@ -58,6 +64,10 @@ MtlCtx *mtl_init(const char *msl_source, char *err_buf, size_t err_cap) {
         ctx->pipelines = [[NSMutableDictionary alloc] init];
         return ctx;
     }
+}
+
+MtlCtx *mtl_init(const char *msl_source, char *err_buf, size_t err_cap) {
+    return mtl_init_ex(msl_source, 0, err_buf, err_cap);
 }
 
 void mtl_destroy(MtlCtx *ctx) {
@@ -257,6 +267,72 @@ int32_t mtl_batch_commit_wait(MtlBatch *batch, char *err_buf, size_t err_cap) {
         free(batch);
     }
     return rc;
+}
+
+MtlBuf *mtl_buf_alloc_private(MtlCtx *ctx, size_t bytes) {
+    if (!ctx) return NULL;
+    size_t alloc_bytes = bytes == 0 ? 16 : bytes;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [ctx->device newBufferWithLength:alloc_bytes options:MTLResourceStorageModePrivate];
+        if (!buf) return NULL;
+        MtlBuf *h = (MtlBuf *)calloc(1, sizeof(MtlBuf));
+        h->buffer = buf;
+        h->size = bytes;
+        return h;
+    }
+}
+
+typedef struct MtlSlot {
+    uint32_t index;
+    MtlBuf *buf;
+    const void *bytes;
+    uint32_t len;
+} MtlSlot;
+
+int32_t mtl_dispatch_slots(
+    MtlCtx *ctx,
+    const char *fn_name,
+    const MtlSlot *slots,
+    uint32_t nslots,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !fn_name) return -1;
+    if (gx == 0 || gy == 0 || gz == 0) return 0;
+    @autoreleasepool {
+        id<MTLComputePipelineState> pso = mtl_get_pipeline(ctx, fn_name, err_buf, err_cap);
+        if (!pso) return -2;
+        id<MTLCommandBuffer> cmd = [ctx->queue commandBuffer];
+        if (!cmd) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "commandBuffer returned nil");
+            return -3;
+        }
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        for (uint32_t i = 0; i < nslots; i++) {
+            if (slots[i].buf) {
+                [enc setBuffer:slots[i].buf->buffer offset:0 atIndex:slots[i].index];
+            } else if (slots[i].bytes && slots[i].len > 0) {
+                [enc setBytes:slots[i].bytes length:slots[i].len atIndex:slots[i].index];
+            }
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+            threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if ([cmd status] == MTLCommandBufferStatusError) {
+            if (err_buf && err_cap > 0) {
+                NSError *e = [cmd error];
+                const char *msg = e ? [[e localizedDescription] UTF8String] : "MTLCommandBufferStatusError";
+                snprintf(err_buf, err_cap, "%s: %s", fn_name, msg ? msg : "error");
+            }
+            return -4;
+        }
+        return 0;
+    }
 }
 
 void mtl_batch_abort(MtlBatch *batch) {

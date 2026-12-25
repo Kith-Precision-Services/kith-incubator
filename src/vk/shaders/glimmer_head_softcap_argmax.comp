@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: Apache-2.0
+// In-place logit scaling + softcap (`cap * tanh(z * om / cap)`) and exact lowest-index argmax
+// per row over `[T, vocab]`. One workgroup of 256 threads processes one row.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer LogitsBuf {
+    float logits[];
+};
+
+layout(std430, binding = 1) writeonly buffer ArgmaxBuf {
+    uint argmax_out[];
+};
+
+layout(push_constant) uniform Params {
+    uint t;
+    uint vocab;
+    float output_multiplier;
+    float cap;
+} p;
+
+shared float s_val[256];
+shared uint s_idx[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= p.t) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * p.vocab;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0u;
+
+    for (uint c = tid; c < p.vocab; c += 256u) {
+        float val = logits[base + c] * p.output_multiplier;
+        if (p.cap > 0.0) {
+            float u = clamp(val / p.cap, -20.0, 20.0);
+            val = p.cap * tanh(u);
+        }
+        logits[base + c] = val;
+        if (val > best_v || (val == best_v && c < best_i)) {
+            best_v = val;
+            best_i = c;
+        }
+    }
+
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            float ov = s_val[tid + stride];
+            uint oi = s_idx[tid + stride];
+            float cv = s_val[tid];
+            uint ci = s_idx[tid];
+            if (ov > cv || (ov == cv && oi < ci)) {
+                s_val[tid] = ov;
+                s_idx[tid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        argmax_out[row] = s_idx[0];
+    }
+}

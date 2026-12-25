@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#![recursion_limit = "512"]
 //! Incubator: standalone Rust Vulkan (ash) + Apple Metal + CPU autograd, LoRA, and training engine.
 //!
 //! Throughout these docs and messages, "it" is the model being trained: its body, heads, tokens and experts.
@@ -9,6 +10,7 @@
 pub mod contract;
 pub mod core;
 pub mod cpu;
+pub mod glimmer;
 pub mod gpt_oss;
 pub mod keep;
 pub mod lift;
@@ -19,6 +21,7 @@ pub mod loss;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod nano;
+pub mod nemochonk;
 pub mod round;
 pub mod rows;
 pub mod slide;

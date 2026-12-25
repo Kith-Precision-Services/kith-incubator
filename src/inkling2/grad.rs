@@ -537,11 +537,11 @@ impl<'a, D: CpuReal + 'static> Walker<'a, D> {
         let v = self.reshape(&v, &[self.t * nkv, hd])?;
         let v = self.rms(&v, None, eps)?;
         let v = self.reshape(&v, &[self.t, nkv * hd])?;
-        let rel = self.linear(q_in, &a.wr)?;
+        let rel = self.site(q_in, &a.wr, Proj::Rel, l.idx, pass)?;
         let rel = self.head_norm(&rel, nh, d_rel, Some(&a.rel_scale), rel_thr, log)?;
-        let sinks = self.linear(q_in, &a.sink)?;
+        let sinks = self.site(q_in, &a.sink, Proj::Sink, l.idx, pass)?;
         let o = self.core(l, &q, &k, &v, &rel, &sinks)?;
-        let gate = self.linear(q_in, &a.gate)?;
+        let gate = self.site(q_in, &a.gate, Proj::Gate, l.idx, pass)?;
         let gate = self.op(Op::Sigmoid, &[&gate])?;
         let o = self.mul(&o, &gate)?;
         let y = self.site(&o, &a.wo, Proj::O, l.idx, pass)?;

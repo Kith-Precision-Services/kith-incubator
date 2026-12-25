@@ -12,7 +12,7 @@
 //! config): q [nh hd, hidden], k and v [nkv hd, hidden], o [hidden, nh hd].
 
 use crate::lora::expert::ExpertProj;
-use crate::lora::{resolve_module, LoraLinear, MaskedLora, Proj, SharedAExpertLora};
+use crate::lora::{resolve_module, resolve_module_for_layers, LoraLinear, MaskedLora, Proj, SharedAExpertLora};
 
 use super::config::Config;
 use super::BodyError;
@@ -64,6 +64,10 @@ fn site_of(name: &str) -> Result<(usize, Proj), BodyError> {
     resolve_module(name).map_err(|e| BodyError::Adapter(format!("{name}: {e}")))
 }
 
+fn site_of_for_layers(name: &str, max_layers: usize) -> Result<(usize, Proj), BodyError> {
+    resolve_module_for_layers(name, max_layers).map_err(|e| BodyError::Adapter(format!("{name}: {e}")))
+}
+
 fn f64s(v: &[f32]) -> Vec<f64> {
     v.iter().map(|&x| x as f64).collect()
 }
@@ -82,6 +86,18 @@ impl Adapter {
         let mut ad = Adapter::default();
         for l in linears {
             let (layer, proj) = site_of(&l.name)?;
+            let alpha = if l.is_bare() { 0.0 } else { l.alpha as f64 };
+            ad.push(OprojLora::at(proj, layer, l.r, alpha, f64s(&l.a.data), f64s(&l.b.data)), &l.name)?;
+        }
+        Ok(ad)
+    }
+
+    /// Attention LoRA from `LoraLinear`s against an explicit decoder depth `n_layers` (supports deeper models such as
+    /// non-looped Inkling-2-Small in addition to 24-layer Inkling-2-Mini).
+    pub fn from_lora_for_layers(linears: &[LoraLinear], n_layers: usize) -> Result<Adapter, BodyError> {
+        let mut ad = Adapter::default();
+        for l in linears {
+            let (layer, proj) = site_of_for_layers(&l.name, n_layers)?;
             let alpha = if l.is_bare() { 0.0 } else { l.alpha as f64 };
             ad.push(OprojLora::at(proj, layer, l.r, alpha, f64s(&l.a.data), f64s(&l.b.data)), &l.name)?;
         }
@@ -156,6 +172,9 @@ impl Adapter {
             Proj::Q => (nh * hd, c.hidden_size),
             Proj::K | Proj::V => (nkv * hd, c.hidden_size),
             Proj::O => (c.hidden_size, nh * hd),
+            Proj::Rel => (nh * c.d_rel, c.hidden_size),
+            Proj::Gate => (nh * hd, c.hidden_size),
+            Proj::Sink => (nh, c.hidden_size),
         }
     }
 

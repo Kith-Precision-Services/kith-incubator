@@ -40,6 +40,7 @@ pub mod real;
 pub mod recut;
 pub mod sconv;
 pub mod slid;
+pub mod solospec;
 
 
 pub use adapter::{Adapter, OprojLora};
@@ -50,6 +51,13 @@ pub use grad::Grads;
 pub use prove::{prove_body, Proof};
 pub use real::Real;
 pub use slid::SlidExperts;
+pub use solospec::{
+    build_draft_block_embeddings, compress_adapter_svd, export_solospec_gguf, export_solospec_peft,
+    import_solospec_gguf, import_solospec_peft, init_solospec_adapter, route_block_shared_moe,
+    svd_compress_lora, BlockMaskMode, BlockMoeRouting, BlockMoeRoutingConfig, DraftSchedule,
+    GgufLoraNaming, LayerPrefixCache, PeftNaming, RelBiasNegMode, SoloSpecConfig, SoloSpecDraftOut,
+    SvdCompressionReport, TopKCarry, VerifierPrefixCache, SOLOSPEC_CONFIG_FILE,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BodyError {

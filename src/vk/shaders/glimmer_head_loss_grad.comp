@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fused SoloSpec TV/CE/EL logit gradient + softcap backward (`*(1 - (capped/cap)^2) * om`)
+// written directly into packed `[sum_n_act, vocab]` for `lm_head.matmul_add_dx`.
+// Assumes sparse verifier `(token_id, prob)` entries are unique per row.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer LogitsBuf {
+    float logits[];
+};
+
+// 4 uints per active row: [abs_row, sp_offset, sp_len, argmax_p]
+layout(std430, binding = 1) readonly buffer RowMetaBuf {
+    uint row_meta[];
+};
+
+layout(std430, binding = 2) readonly buffer SpIdsBuf {
+    uint sp_ids[];
+};
+
+layout(std430, binding = 3) readonly buffer SpProbsBuf {
+    float sp_probs[];
+};
+
+// 6 floats per active row: [tv, ce, mean_g, max_v, log_z, inv_sum]
+layout(std430, binding = 4) readonly buffer RowStatsBuf {
+    float row_stats[];
+};
+
+// 2 floats per active row: [tv_w, ce_w]
+layout(std430, binding = 5) readonly buffer RowWeightsBuf {
+    float row_weights[];
+};
+
+layout(std430, binding = 6) writeonly buffer DActLogitsBuf {
+    float d_act_logits[];
+};
+
+layout(push_constant) uniform Params {
+    uint sum_n_act;
+    uint vocab;
+    uint ce_mode; // 0 = HardArgmax, 1 = SoftDist
+    float output_multiplier;
+    float cap;
+} p;
+
+float apply_softcap_bwd(float g, float capped_val) {
+    if (p.cap > 0.0) {
+        float s = capped_val / p.cap;
+        g *= (1.0 - s * s);
+    }
+    return g * p.output_multiplier;
+}
+
+void main() {
+    uint ai = gl_WorkGroupID.x;
+    if (ai >= p.sum_n_act) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint abs_row = row_meta[ai * 4u + 0u];
+    uint sp_off = row_meta[ai * 4u + 1u];
+    uint sp_len = row_meta[ai * 4u + 2u];
+    uint argmax_p = row_meta[ai * 4u + 3u];
+    uint base = abs_row * p.vocab;
+    uint dst_base = ai * p.vocab;
+
+    uint sb = ai * 6u;
+    float mean_g = row_stats[sb + 2u];
+    float max_v = row_stats[sb + 3u];
+    float inv_sum = row_stats[sb + 5u];
+    float tv_w = row_weights[ai * 2u + 0u];
+    float ce_w = row_weights[ai * 2u + 1u];
+    float base_coeff = tv_w * (0.5 - mean_g) + ce_w;
+
+    for (uint c = tid; c < p.vocab; c += 256u) {
+        float capped = logits[base + c];
+        float qv = exp(capped - max_v) * inv_sum;
+        d_act_logits[dst_base + c] = apply_softcap_bwd(qv * base_coeff, capped);
+    }
+
+    memoryBarrierBuffer();
+    barrier();
+
+    for (uint k = tid; k < sp_len; k += 256u) {
+        uint tok = sp_ids[sp_off + k];
+        float pv = sp_probs[sp_off + k];
+        float capped = logits[base + tok];
+        float qv = exp(capped - max_v) * inv_sum;
+        float g = 0.0;
+        if (tv_w != 0.0) {
+            float s = (qv > pv) ? 0.5 : ((qv < pv) ? -0.5 : 0.0);
+            g += tv_w * qv * (s - mean_g);
+        }
+        if (ce_w != 0.0) {
+            float d_ce = (p.ce_mode == 0u)
+                ? (qv - ((tok == argmax_p) ? 1.0 : 0.0))
+                : (qv - pv);
+            g += ce_w * d_ce;
+        }
+        d_act_logits[dst_base + tok] = apply_softcap_bwd(g, capped);
+    }
+
+    memoryBarrierBuffer();
+    barrier();
+
+    if (tid == 0u && p.ce_mode == 0u && ce_w != 0.0) {
+        bool found = false;
+        for (uint k = 0u; k < sp_len; k++) {
+            if (sp_ids[sp_off + k] == argmax_p) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            float capped = logits[base + argmax_p];
+            float qv = exp(capped - max_v) * inv_sum;
+            float g = qv * base_coeff - ce_w;
+            d_act_logits[dst_base + argmax_p] = apply_softcap_bwd(g, capped);
+        }
+    }
+}

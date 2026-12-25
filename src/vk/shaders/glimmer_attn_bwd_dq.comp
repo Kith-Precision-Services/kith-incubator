@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// Clean-room 1-pass GQA attention backward for d_qr (using D_i = dot(d_ao, attn_out) and saved lse).
+// Writes both `d_qr[total_t, n_heads * hd]` and `di_out[total_t, n_heads]` (reused by `attn_bwd_dkv`).
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float qr[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float k_all[]; };
+layout(std430, binding = 2) readonly buffer VBuf { float v_all[]; };
+layout(std430, binding = 3) readonly buffer OutBuf { float attn_out[]; };
+layout(std430, binding = 4) readonly buffer DOutBuf { float d_ao[]; };
+layout(std430, binding = 5) readonly buffer LseBuf { float lse[]; };
+layout(std430, binding = 6) readonly buffer MetaBuf { uint meta[]; };
+layout(std430, binding = 7) writeonly buffer DQBuf { float d_qr[]; };
+layout(std430, binding = 8) writeonly buffer DiBuf { float di_out[]; };
+
+layout(push_constant) uniform Params {
+    uint n_heads;
+    uint n_kv;
+    uint head_dim;
+    uint mask_mode;
+    uint window;
+    float attn_scale;
+} p;
+
+const uint MAX_D_PER_LANE = 4u;
+
+shared float s_a[128];
+shared float s_b[128];
+
+void main() {
+    uint bi = gl_WorkGroupID.x;
+    uint qh = gl_WorkGroupID.y;
+    uint gi = gl_WorkGroupID.z;
+
+    uint p_len = meta[gi * 4u + 0u];
+    uint b_len = meta[gi * 4u + 1u];
+    if (bi >= b_len || qh >= p.n_heads) {
+        return;
+    }
+    uint q_row_off = meta[gi * 4u + 2u];
+    uint kv_row_off = meta[gi * 4u + 3u];
+    uint tid = gl_LocalInvocationID.x;
+    uint hd = p.head_dim;
+    uint qd = p.n_heads * hd;
+    uint kvd = p.n_kv * hd;
+    uint g_size = p.n_heads / p.n_kv;
+    uint kvh = qh / g_size;
+
+    uint total = p_len + b_len;
+    uint abs_i = p_len + bi;
+    uint j_hi = (p.mask_mode == 0u) ? (abs_i + 1u) : total;
+    uint j_lo = (p.window > 0u && abs_i + 1u > p.window) ? (abs_i + 1u - p.window) : 0u;
+
+    uint q_base = (q_row_off + bi) * qd + qh * hd;
+    float qv[MAX_D_PER_LANE];
+    float dov[MAX_D_PER_LANE];
+    float dqv[MAX_D_PER_LANE];
+    float di_part = 0.0;
+    for (uint s = 0u; s < MAX_D_PER_LANE; ++s) {
+        uint d = tid + s * 128u;
+        if (d < hd) {
+            qv[s] = qr[q_base + d];
+            dov[s] = d_ao[q_base + d];
+            di_part = fma(dov[s], attn_out[q_base + d], di_part);
+        } else {
+            qv[s] = 0.0;
+            dov[s] = 0.0;
+        }
+        dqv[s] = 0.0;
+    }
+    s_a[tid] = di_part;
+    barrier();
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_a[tid] += s_a[tid + stride];
+        }
+        barrier();
+    }
+    float d_i = s_a[0];
+    if (tid == 0u) {
+        di_out[(q_row_off + bi) * p.n_heads + qh] = d_i;
+    }
+    float lse_i = lse[(q_row_off + bi) * p.n_heads + qh];
+    barrier();
+
+    for (uint j = j_lo; j < j_hi; ++j) {
+        if (p.window > 0u) {
+            uint diff = (abs_i >= j) ? (abs_i - j) : (j - abs_i);
+            if (diff >= p.window) {
+                continue;
+            }
+        }
+        uint k_base = (kv_row_off + j) * kvd + kvh * hd;
+        float dot_qk = 0.0;
+        float dot_dv = 0.0;
+        float kv[MAX_D_PER_LANE];
+        for (uint s = 0u; s < MAX_D_PER_LANE; ++s) {
+            uint d = tid + s * 128u;
+            if (d < hd) {
+                float k_el = k_all[k_base + d];
+                kv[s] = k_el;
+                dot_qk = fma(qv[s], k_el, dot_qk);
+                dot_dv = fma(dov[s], v_all[k_base + d], dot_dv);
+            } else {
+                kv[s] = 0.0;
+            }
+        }
+        s_a[tid] = dot_qk;
+        s_b[tid] = dot_dv;
+        barrier();
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_a[tid] += s_a[tid + stride];
+                s_b[tid] += s_b[tid + stride];
+            }
+            barrier();
+        }
+        float prob = exp(s_a[0] * p.attn_scale - lse_i);
+        float ds = prob * (s_b[0] - d_i) * p.attn_scale;
+        for (uint s = 0u; s < MAX_D_PER_LANE; ++s) {
+            uint d = tid + s * 128u;
+            if (d < hd) {
+                dqv[s] = fma(ds, kv[s], dqv[s]);
+            }
+        }
+        barrier();
+    }
+
+    for (uint s = 0u; s < MAX_D_PER_LANE; ++s) {
+        uint d = tid + s * 128u;
+        if (d < hd) {
+            d_qr[q_base + d] = dqv[s];
+        }
+    }
+}
