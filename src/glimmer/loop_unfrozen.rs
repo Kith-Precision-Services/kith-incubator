@@ -770,23 +770,41 @@ fn messages_fwd(
     let inv_sqrt_h = 1.0 / (h as f64).sqrt();
     let mut weights = vec![0.0f64; N_CTRL * t_len * s_len];
     let mut msgs: [Vec<f64>; N_CTRL] = std::array::from_fn(|_| vec![0.0f64; t_len * h]);
-    let mut scores = vec![0.0f64; s_len];
-    for c in 0..N_CTRL {
-        let q_row = &query[c * h..(c + 1) * h];
-        for tok in 0..t_len {
-            for s in 0..s_len {
-                let st_off = (s * t_len + tok) * h;
-                scores[s] = dot_f64_f32(&states[st_off..st_off + h], q_row) * inv_sqrt_h;
-            }
-            let w_off = (c * t_len + tok) * s_len;
-            let w_row = &mut weights[w_off..w_off + s_len];
-            let _ = softmax_logsumexp_row(&scores, w_row);
-            let m_row = &mut msgs[c][tok * h..(tok + 1) * h];
-            for s in 0..s_len {
-                let st_off = (s * t_len + tok) * h;
-                axpy_f64_f64(m_row, &states[st_off..st_off + h], w_row[s]);
+    let w_ptr = weights.as_mut_ptr() as usize;
+    let m_ptrs: [usize; N_CTRL] = std::array::from_fn(|c| msgs[c].as_mut_ptr() as usize);
+    let n_workers = parallel_workers(N_CTRL * t_len * s_len * h, t_len, 131_072);
+    let run_toks = |t0: usize, t1: usize| {
+        let mut scores = vec![0.0f64; s_len];
+        for c in 0..N_CTRL {
+            let q_row = &query[c * h..(c + 1) * h];
+            for tok in t0..t1 {
+                for s in 0..s_len {
+                    let st_off = (s * t_len + tok) * h;
+                    scores[s] = dot_f64_f32(&states[st_off..st_off + h], q_row) * inv_sqrt_h;
+                }
+                let w_off = (c * t_len + tok) * s_len;
+                let w_row = unsafe {
+                    std::slice::from_raw_parts_mut((w_ptr as *mut f64).add(w_off), s_len)
+                };
+                let _ = softmax_logsumexp_row(&scores, w_row);
+                let m_row = unsafe {
+                    std::slice::from_raw_parts_mut((m_ptrs[c] as *mut f64).add(tok * h), h)
+                };
+                for s in 0..s_len {
+                    let st_off = (s * t_len + tok) * h;
+                    axpy_f64_f64(m_row, &states[st_off..st_off + h], w_row[s]);
+                }
             }
         }
+    };
+    if n_workers <= 1 {
+        run_toks(0, t_len);
+    } else {
+        let per = t_len.div_ceil(n_workers);
+        par_for(t_len.div_ceil(per), |wi| {
+            let t0 = wi * per;
+            run_toks(t0, (t0 + per).min(t_len));
+        });
     }
     (msgs, weights)
 }
@@ -804,35 +822,89 @@ fn messages_bwd(
     d_query: &mut [f64],
 ) {
     let inv_sqrt_h = 1.0 / (h as f64).sqrt();
-    let mut dw = vec![0.0f64; s_len];
-    for c in 0..N_CTRL {
-        let q_row = &query[c * h..(c + 1) * h];
-        let dq_row = &mut d_query[c * h..(c + 1) * h];
-        for tok in 0..t_len {
-            let dm_row = &d_msgs[c][tok * h..(tok + 1) * h];
-            let w_off = (c * t_len + tok) * s_len;
-            let w_row = &weights[w_off..w_off + s_len];
-            let mut dot_wdw = 0.0f64;
-            for s in 0..s_len {
-                let st_off = (s * t_len + tok) * h;
-                let st_row = &states[st_off..st_off + h];
-                let mut d_ws = 0.0f64;
-                for d in 0..h {
-                    d_ws += dm_row[d] * st_row[d];
-                }
-                dw[s] = d_ws;
-                dot_wdw += w_row[s] * d_ws;
-                axpy_f64_f64(&mut d_states[st_off..st_off + h], dm_row, w_row[s]);
-            }
-            for s in 0..s_len {
-                let d_score = w_row[s] * (dw[s] - dot_wdw) * inv_sqrt_h;
-                if d_score != 0.0 {
+    let n_workers = parallel_workers(N_CTRL * t_len * s_len * h, t_len, 131_072);
+    if n_workers <= 1 {
+        let mut dw = vec![0.0f64; s_len];
+        for c in 0..N_CTRL {
+            let q_row = &query[c * h..(c + 1) * h];
+            let dq_row = &mut d_query[c * h..(c + 1) * h];
+            for tok in 0..t_len {
+                let dm_row = &d_msgs[c][tok * h..(tok + 1) * h];
+                let w_off = (c * t_len + tok) * s_len;
+                let w_row = &weights[w_off..w_off + s_len];
+                let mut dot_wdw = 0.0f64;
+                for s in 0..s_len {
                     let st_off = (s * t_len + tok) * h;
-                    axpy_f64_f64(dq_row, &states[st_off..st_off + h], d_score);
-                    axpy_f64_f32(&mut d_states[st_off..st_off + h], q_row, d_score);
+                    let st_row = &states[st_off..st_off + h];
+                    let mut d_ws = 0.0f64;
+                    for d in 0..h {
+                        d_ws += dm_row[d] * st_row[d];
+                    }
+                    dw[s] = d_ws;
+                    dot_wdw += w_row[s] * d_ws;
+                    axpy_f64_f64(&mut d_states[st_off..st_off + h], dm_row, w_row[s]);
+                }
+                for s in 0..s_len {
+                    let d_score = w_row[s] * (dw[s] - dot_wdw) * inv_sqrt_h;
+                    if d_score != 0.0 {
+                        let st_off = (s * t_len + tok) * h;
+                        axpy_f64_f64(dq_row, &states[st_off..st_off + h], d_score);
+                        axpy_f64_f32(&mut d_states[st_off..st_off + h], q_row, d_score);
+                    }
                 }
             }
         }
+        return;
+    }
+    let per = t_len.div_ceil(n_workers);
+    let n_chunks = t_len.div_ceil(per);
+    let ds_ptr = d_states.as_mut_ptr() as usize;
+    let mut dq_parts: Vec<Vec<f64>> = (0..n_chunks).map(|_| vec![0.0f64; N_CTRL * h]).collect();
+    let dq_ptrs: Vec<usize> = dq_parts.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+    par_for(n_chunks, |wi| {
+        let t0 = wi * per;
+        let t1 = (t0 + per).min(t_len);
+        let mut dw = vec![0.0f64; s_len];
+        let dq_local =
+            unsafe { std::slice::from_raw_parts_mut(dq_ptrs[wi] as *mut f64, N_CTRL * h) };
+        for c in 0..N_CTRL {
+            let q_row = &query[c * h..(c + 1) * h];
+            let dq_row = &mut dq_local[c * h..(c + 1) * h];
+            for tok in t0..t1 {
+                let dm_row = &d_msgs[c][tok * h..(tok + 1) * h];
+                let w_off = (c * t_len + tok) * s_len;
+                let w_row = &weights[w_off..w_off + s_len];
+                let mut dot_wdw = 0.0f64;
+                for s in 0..s_len {
+                    let st_off = (s * t_len + tok) * h;
+                    let st_row = &states[st_off..st_off + h];
+                    let mut d_ws = 0.0f64;
+                    for d in 0..h {
+                        d_ws += dm_row[d] * st_row[d];
+                    }
+                    dw[s] = d_ws;
+                    dot_wdw += w_row[s] * d_ws;
+                    let dst_s = unsafe {
+                        std::slice::from_raw_parts_mut((ds_ptr as *mut f64).add(st_off), h)
+                    };
+                    axpy_f64_f64(dst_s, dm_row, w_row[s]);
+                }
+                for s in 0..s_len {
+                    let d_score = w_row[s] * (dw[s] - dot_wdw) * inv_sqrt_h;
+                    if d_score != 0.0 {
+                        let st_off = (s * t_len + tok) * h;
+                        axpy_f64_f64(dq_row, &states[st_off..st_off + h], d_score);
+                        let dst_s = unsafe {
+                            std::slice::from_raw_parts_mut((ds_ptr as *mut f64).add(st_off), h)
+                        };
+                        axpy_f64_f32(dst_s, q_row, d_score);
+                    }
+                }
+            }
+        }
+    });
+    for part in &dq_parts {
+        axpy_f64_f64(d_query, part, 1.0);
     }
 }
 
@@ -845,6 +917,7 @@ struct CtrlSiteCache {
     forget_act: Vec<f64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn control_fwd(
     x: &[f64],
     m: &[f64],
@@ -854,7 +927,8 @@ fn control_fwd(
     t_len: usize,
     h: usize,
     r: usize,
-) -> (Vec<f64>, CtrlSiteCache) {
+    backend: GlimmerBackend<'_>,
+) -> Result<(Vec<f64>, CtrlSiteCache)> {
     let nx = rms_norm_forward(x, None, CTRL_RMS_EPS, t_len, h);
     let nm = rms_norm_forward(m, None, CTRL_RMS_EPS, t_len, h);
     let mut cat = vec![0.0f64; t_len * 2 * h];
@@ -862,9 +936,15 @@ fn control_fwd(
         cat[tok * 2 * h..tok * 2 * h + h].copy_from_slice(&nx[tok * h..(tok + 1) * h]);
         cat[tok * 2 * h + h..(tok + 1) * 2 * h].copy_from_slice(&nm[tok * h..(tok + 1) * h]);
     }
-    let z = matmul_f64_f32_t(&cat, down, t_len, r, 2 * h);
-    let g_lin = matmul_f64_f32_t(&z, gain, t_len, h, r);
-    let f_lin = matmul_f64_f32_t(&z, forget, t_len, h, r);
+    let (z, g_lin, f_lin) = match backend {
+        GlimmerBackend::Vulkan(vk) => vk.loop_ctrl_fwd_mm(&cat, down, gain, forget, t_len, h, r)?,
+        _ => {
+            let z = matmul_f64_f32_t(&cat, down, t_len, r, 2 * h);
+            let g_lin = matmul_f64_f32_t(&z, gain, t_len, h, r);
+            let f_lin = matmul_f64_f32_t(&z, forget, t_len, h, r);
+            (z, g_lin, f_lin)
+        }
+    };
     let n_el = t_len * h;
     let mut gain_act = vec![0.0f64; n_el];
     let mut forget_act = vec![0.0f64; n_el];
@@ -885,7 +965,7 @@ fn control_fwd(
             *op.add(i) = kept + ga * m[i];
         }
     });
-    (
+    Ok((
         out,
         CtrlSiteCache {
             x: x.to_vec(),
@@ -895,7 +975,7 @@ fn control_fwd(
             gain_act,
             forget_act,
         },
-    )
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -911,7 +991,8 @@ fn control_bwd(
     g_down: &mut [f64],
     g_gain: &mut [f64],
     g_forget: &mut [f64],
-) -> (Vec<f64>, Vec<f64>) {
+    backend: GlimmerBackend<'_>,
+) -> Result<(Vec<f64>, Vec<f64>)> {
     let n_el = t_len * h;
     let mut d_x = vec![0.0f64; n_el];
     let mut d_m = vec![0.0f64; n_el];
@@ -937,17 +1018,37 @@ fn control_bwd(
         }
     });
 
-    accum_at_b_f64(&d_g_lin, &cache.z, t_len, h, r, g_gain);
-    accum_at_b_f64(&d_f_lin, &cache.z, t_len, h, r, g_forget);
+    let d_cat = match backend {
+        GlimmerBackend::Vulkan(vk) => vk.loop_ctrl_bwd_mm(
+            &d_g_lin,
+            &d_f_lin,
+            &cache.z,
+            &cache.cat,
+            down,
+            gain,
+            forget,
+            t_len,
+            h,
+            r,
+            g_down,
+            g_gain,
+            g_forget,
+        )?,
+        _ => {
+            accum_at_b_f64(&d_g_lin, &cache.z, t_len, h, r, g_gain);
+            accum_at_b_f64(&d_f_lin, &cache.z, t_len, h, r, g_forget);
 
-    let mut d_z = vec![0.0f64; t_len * r];
-    accum_matmul_f64_f32(&d_g_lin, gain, t_len, h, r, &mut d_z);
-    accum_matmul_f64_f32(&d_f_lin, forget, t_len, h, r, &mut d_z);
+            let mut d_z = vec![0.0f64; t_len * r];
+            accum_matmul_f64_f32(&d_g_lin, gain, t_len, h, r, &mut d_z);
+            accum_matmul_f64_f32(&d_f_lin, forget, t_len, h, r, &mut d_z);
 
-    accum_at_b_f64(&d_z, &cache.cat, t_len, r, 2 * h, g_down);
+            accum_at_b_f64(&d_z, &cache.cat, t_len, r, 2 * h, g_down);
 
-    let mut d_cat = vec![0.0f64; t_len * 2 * h];
-    accum_matmul_f64_f32(&d_z, down, t_len, r, 2 * h, &mut d_cat);
+            let mut d_cat = vec![0.0f64; t_len * 2 * h];
+            accum_matmul_f64_f32(&d_z, down, t_len, r, 2 * h, &mut d_cat);
+            d_cat
+        }
+    };
 
     let mut d_nx = vec![0.0f64; n_el];
     let mut d_nm = vec![0.0f64; n_el];
@@ -957,7 +1058,7 @@ fn control_bwd(
     }
     rms_norm_backward(&cache.x, None, CTRL_RMS_EPS, t_len, h, &d_nx, &mut d_x);
     rms_norm_backward(&cache.m, None, CTRL_RMS_EPS, t_len, h, &d_nm, &mut d_m);
-    (d_x, d_m)
+    Ok((d_x, d_m))
 }
 
 struct LoopLayerVisitCache {
@@ -1016,7 +1117,8 @@ fn forward_loop_layer_inner(
         t,
         h,
         rank,
-    );
+        backend,
+    )?;
     let (xk, c_k) = control_fwd(
         &inp_sa,
         &msgs[1],
@@ -1026,7 +1128,8 @@ fn forward_loop_layer_inner(
         t,
         h,
         rank,
-    );
+        backend,
+    )?;
     let (xv, c_v) = control_fwd(
         &inp_sa,
         &msgs[2],
@@ -1036,7 +1139,8 @@ fn forward_loop_layer_inner(
         t,
         h,
         rank,
-    );
+        backend,
+    )?;
 
     let nq = rms_norm_forward(&xq, Some(&layer.input_norm), cfg.rms_norm_eps, t, h);
     let nk = rms_norm_forward(&xk, Some(&layer.input_norm), cfg.rms_norm_eps, t, h);
@@ -1147,7 +1251,8 @@ fn forward_loop_layer_inner(
         t,
         h,
         rank,
-    );
+        backend,
+    )?;
     let fn_in = rms_norm_forward(&f_in, Some(&layer.pre_ffn_norm), cfg.rms_norm_eps, t, h);
     let (fg, fu) = match backend {
         GlimmerBackend::Vulkan(vk) => {
@@ -1361,7 +1466,8 @@ fn backward_loop_layer_visit(
             &mut g_ctrl.down[3],
             &mut g_ctrl.gain[3],
             &mut g_ctrl.forget[3],
-        );
+            backend,
+        )?;
         axpy_f64_f64(&mut d_ffn_inp, &d_ffn_from_ctrl, 1.0);
         d_msg3_opt = Some(d_m3);
     } else {
@@ -1518,7 +1624,8 @@ fn backward_loop_layer_visit(
             &mut g_ctrl.down[0],
             &mut g_ctrl.gain[0],
             &mut g_ctrl.forget[0],
-        );
+            backend,
+        )?;
         let (dx_k, d_m1) = control_bwd(
             &d_xk,
             &cv.c_k,
@@ -1531,7 +1638,8 @@ fn backward_loop_layer_visit(
             &mut g_ctrl.down[1],
             &mut g_ctrl.gain[1],
             &mut g_ctrl.forget[1],
-        );
+            backend,
+        )?;
         let (dx_v, d_m2) = control_bwd(
             &d_xv,
             &cv.c_v,
@@ -1544,7 +1652,8 @@ fn backward_loop_layer_visit(
             &mut g_ctrl.down[2],
             &mut g_ctrl.gain[2],
             &mut g_ctrl.forget[2],
-        );
+            backend,
+        )?;
         axpy_f64_f64(&mut d_x_in, &dx_q, 1.0);
         axpy_f64_f64(&mut d_x_in, &dx_k, 1.0);
         axpy_f64_f64(&mut d_x_in, &dx_v, 1.0);

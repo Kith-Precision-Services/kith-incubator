@@ -6845,6 +6845,469 @@ impl GlimmerVulkan {
         Ok(f(c_slice))
     }
 
+    /// Fused 1-submit GPU forward matmuls for a `GlimmerLoopCtrls` site:
+    ///   `z[t, r] = cat[t, 2h] @ down[r, 2h]^T`
+    ///   `g_lin[t, h] = z[t, r] @ gain[h, r]^T`
+    ///   `f_lin[t, h] = z[t, r] @ forget[h, r]^T`
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_ctrl_fwd_mm(
+        &self,
+        cat: &[f64],
+        down: &[f32],
+        gain: &[f32],
+        forget: &[f32],
+        t: usize,
+        h: usize,
+        r: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let two_h = 2 * h;
+        if t == 0 || h == 0 || r == 0 {
+            return Ok((vec![0.0; t * r], vec![0.0; t * h], vec![0.0; t * h]));
+        }
+        if cat.len() != t * two_h || down.len() != r * two_h || gain.len() != h * r || forget.len() != h * r {
+            bail!(
+                "loop_ctrl_fwd_mm shape mismatch: t={t} h={h} r={r} cat={} down={} gain={} forget={}",
+                cat.len(), down.len(), gain.len(), forget.len()
+            );
+        }
+        let a_elems = t * two_h;
+        let b_off_gain = (r * two_h).next_multiple_of(4);
+        let b_off_forget = (b_off_gain + h * r).next_multiple_of(4);
+        let b_elems = b_off_forget + h * r;
+        let c_off_gl = (t * r).next_multiple_of(4);
+        let c_off_fl = (c_off_gl + t * h).next_multiple_of(4);
+        let c_elems = c_off_fl + t * h;
+
+        let a_bytes = a_elems * 4;
+        let b_bytes = b_elems * 4;
+        let c_bytes = c_elems * 4;
+        let stage_off_b = a_bytes.next_multiple_of(16);
+
+        let discrete = self.is_discrete_vram();
+        let mut st = self.state.borrow_mut();
+        let (a_buf, b_buf, c_buf) = if discrete {
+            (
+                self.ensure_dev_buf(&mut st.train.tf_a, a_bytes)?,
+                self.ensure_dev_buf(&mut st.train.tf_b, b_bytes)?,
+                self.ensure_dev_buf(&mut st.train.tf_c, c_bytes)?,
+            )
+        } else {
+            let prefer_host = [
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ];
+            (
+                ensure_head_buf(&self.gpu, &mut st.train.tf_a, a_bytes, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_b, b_bytes, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_c, c_bytes, &prefer_host)?.buf,
+            )
+        };
+        let s_buf = if discrete {
+            let stage = Self::ensure_host_stage(&self.gpu, &mut st.host_stage, (stage_off_b + b_bytes).max(c_bytes))?;
+            copy_f64_to_f32(cat, stage.ptr as *mut f32);
+            unsafe {
+                let bp = stage.ptr.add(stage_off_b) as *mut f32;
+                std::ptr::copy_nonoverlapping(down.as_ptr(), bp, down.len());
+                std::ptr::copy_nonoverlapping(gain.as_ptr(), bp.add(b_off_gain), gain.len());
+                std::ptr::copy_nonoverlapping(forget.as_ptr(), bp.add(b_off_forget), forget.len());
+            }
+            stage.buf
+        } else {
+            copy_f64_to_f32(cat, st.train.tf_a.as_ref().unwrap().ptr as *mut f32);
+            unsafe {
+                let bp = st.train.tf_b.as_ref().unwrap().ptr as *mut f32;
+                std::ptr::copy_nonoverlapping(down.as_ptr(), bp, down.len());
+                std::ptr::copy_nonoverlapping(gain.as_ptr(), bp.add(b_off_gain), gain.len());
+                std::ptr::copy_nonoverlapping(forget.as_ptr(), bp.add(b_off_forget), forget.len());
+            }
+            vk::Buffer::null()
+        };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let dev = &self.gpu.device;
+        unsafe {
+            dev.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| anyhow::anyhow!("reset_command_buffer(ctrl_fwd): {e:?}"))?;
+            dev.begin_command_buffer(
+                self.cmd_buf,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| anyhow::anyhow!("begin_command_buffer(ctrl_fwd): {e:?}"))?;
+            if discrete {
+                self.cmd_copy_and_barrier_to_compute(&[
+                    (s_buf, 0, a_buf, 0, a_bytes as u64),
+                    (s_buf, stage_off_b as u64, b_buf, 0, b_bytes as u64),
+                ]);
+            }
+            // 1. z[t, r] = cat[t, 2h] @ down[r, 2h]^T
+            self.record_f32_mm(
+                0,
+                a_buf,
+                b_buf,
+                c_buf,
+                F32MmParams {
+                    m: t as u32,
+                    n: r as u32,
+                    k: two_h as u32,
+                    flags: F32_MM_TRANS_B,
+                    a_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    alpha: 1.0,
+                },
+            );
+            let mid_b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+            dev.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &mid_b,
+                &[],
+                &[],
+            );
+            // 2. g_lin[t, h] = z[t, r] @ gain[h, r]^T
+            self.record_f32_mm(
+                1,
+                c_buf,
+                b_buf,
+                c_buf,
+                F32MmParams {
+                    m: t as u32,
+                    n: h as u32,
+                    k: r as u32,
+                    flags: F32_MM_TRANS_B,
+                    a_off: 0,
+                    b_off: b_off_gain as u32,
+                    c_off: c_off_gl as u32,
+                    alpha: 1.0,
+                },
+            );
+            // 3. f_lin[t, h] = z[t, r] @ forget[h, r]^T
+            self.record_f32_mm(
+                2,
+                c_buf,
+                b_buf,
+                c_buf,
+                F32MmParams {
+                    m: t as u32,
+                    n: h as u32,
+                    k: r as u32,
+                    flags: F32_MM_TRANS_B,
+                    a_off: 0,
+                    b_off: b_off_forget as u32,
+                    c_off: c_off_fl as u32,
+                    alpha: 1.0,
+                },
+            );
+            if discrete {
+                self.cmd_barrier_and_copy_to_host(&[(c_buf, 0, s_buf, 0, c_bytes as u64)]);
+            } else {
+                self.cmd_barrier_and_copy_to_host(&[]);
+            }
+        }
+        self.submit_and_wait_cmd()?;
+        st.counters.dispatches += 1;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let c_ptr = if discrete {
+            st.host_stage.as_ref().unwrap().ptr as *const f32
+        } else {
+            st.train.tf_c.as_ref().unwrap().ptr as *const f32
+        };
+        let z = copy_f32_to_f64_vec(c_ptr, t * r);
+        let g_lin = copy_f32_to_f64_vec(unsafe { c_ptr.add(c_off_gl) }, t * h);
+        let f_lin = copy_f32_to_f64_vec(unsafe { c_ptr.add(c_off_fl) }, t * h);
+        Ok((z, g_lin, f_lin))
+    }
+
+    /// Fused 1-submit GPU backward matmuls for a `GlimmerLoopCtrls` site:
+    ///   `g_gain   += d_g_lin^T @ z`
+    ///   `g_forget += d_f_lin^T @ z`
+    ///   `d_z       = d_g_lin @ gain + d_f_lin @ forget`
+    ///   `g_down   += d_z^T @ cat`
+    ///   `d_cat     = d_z @ down`
+    #[allow(clippy::too_many_arguments)]
+    pub fn loop_ctrl_bwd_mm(
+        &self,
+        d_g_lin: &[f64],
+        d_f_lin: &[f64],
+        z: &[f64],
+        cat: &[f64],
+        down: &[f32],
+        gain: &[f32],
+        forget: &[f32],
+        t: usize,
+        h: usize,
+        r: usize,
+        g_down: &mut [f64],
+        g_gain: &mut [f64],
+        g_forget: &mut [f64],
+    ) -> Result<Vec<f64>> {
+        let two_h = 2 * h;
+        if t == 0 || h == 0 || r == 0 {
+            return Ok(vec![0.0; t * two_h]);
+        }
+        if d_g_lin.len() != t * h
+            || d_f_lin.len() != t * h
+            || z.len() != t * r
+            || cat.len() != t * two_h
+            || down.len() != r * two_h
+            || gain.len() != h * r
+            || forget.len() != h * r
+            || g_down.len() != r * two_h
+            || g_gain.len() != h * r
+            || g_forget.len() != h * r
+        {
+            bail!("loop_ctrl_bwd_mm shape mismatch: t={t} h={h} r={r}");
+        }
+        let a_off_df = (t * h).next_multiple_of(4);
+        let a_off_z = (a_off_df + t * h).next_multiple_of(4);
+        let a_off_cat = (a_off_z + t * r).next_multiple_of(4);
+        let a_elems = a_off_cat + t * two_h;
+
+        let b_off_gain = (r * two_h).next_multiple_of(4);
+        let b_off_forget = (b_off_gain + h * r).next_multiple_of(4);
+        let b_elems = b_off_forget + h * r;
+
+        let c_off_gf = (h * r).next_multiple_of(4);
+        let c_off_gd = (c_off_gf + h * r).next_multiple_of(4);
+        let c_off_dcat = (c_off_gd + r * two_h).next_multiple_of(4);
+        let c_dl_elems = c_off_dcat + t * two_h;
+        let c_off_dz = c_dl_elems.next_multiple_of(4);
+        let c_elems = c_off_dz + t * r;
+
+        let a_bytes = a_elems * 4;
+        let b_bytes = b_elems * 4;
+        let c_bytes = c_elems * 4;
+        let c_dl_bytes = c_dl_elems * 4;
+        let stage_off_b = a_bytes.next_multiple_of(16);
+
+        let discrete = self.is_discrete_vram();
+        let mut st = self.state.borrow_mut();
+        let (a_buf, b_buf, c_buf) = if discrete {
+            (
+                self.ensure_dev_buf(&mut st.train.tf_a, a_bytes)?,
+                self.ensure_dev_buf(&mut st.train.tf_b, b_bytes)?,
+                self.ensure_dev_buf(&mut st.train.tf_c, c_bytes)?,
+            )
+        } else {
+            let prefer_host = [
+                vk::MemoryPropertyFlags::HOST_VISIBLE
+                    | vk::MemoryPropertyFlags::HOST_COHERENT
+                    | vk::MemoryPropertyFlags::HOST_CACHED,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ];
+            (
+                ensure_head_buf(&self.gpu, &mut st.train.tf_a, a_bytes, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_b, b_bytes, &prefer_host)?.buf,
+                ensure_head_buf(&self.gpu, &mut st.train.tf_c, c_bytes, &prefer_host)?.buf,
+            )
+        };
+        let s_buf = if discrete {
+            let stage = Self::ensure_host_stage(&self.gpu, &mut st.host_stage, (stage_off_b + b_bytes).max(c_dl_bytes))?;
+            let ap = stage.ptr as *mut f32;
+            copy_f64_to_f32(d_g_lin, ap);
+            copy_f64_to_f32(d_f_lin, unsafe { ap.add(a_off_df) });
+            copy_f64_to_f32(z, unsafe { ap.add(a_off_z) });
+            copy_f64_to_f32(cat, unsafe { ap.add(a_off_cat) });
+            unsafe {
+                let bp = stage.ptr.add(stage_off_b) as *mut f32;
+                std::ptr::copy_nonoverlapping(down.as_ptr(), bp, down.len());
+                std::ptr::copy_nonoverlapping(gain.as_ptr(), bp.add(b_off_gain), gain.len());
+                std::ptr::copy_nonoverlapping(forget.as_ptr(), bp.add(b_off_forget), forget.len());
+            }
+            stage.buf
+        } else {
+            let ap = st.train.tf_a.as_ref().unwrap().ptr as *mut f32;
+            copy_f64_to_f32(d_g_lin, ap);
+            copy_f64_to_f32(d_f_lin, unsafe { ap.add(a_off_df) });
+            copy_f64_to_f32(z, unsafe { ap.add(a_off_z) });
+            copy_f64_to_f32(cat, unsafe { ap.add(a_off_cat) });
+            unsafe {
+                let bp = st.train.tf_b.as_ref().unwrap().ptr as *mut f32;
+                std::ptr::copy_nonoverlapping(down.as_ptr(), bp, down.len());
+                std::ptr::copy_nonoverlapping(gain.as_ptr(), bp.add(b_off_gain), gain.len());
+                std::ptr::copy_nonoverlapping(forget.as_ptr(), bp.add(b_off_forget), forget.len());
+            }
+            vk::Buffer::null()
+        };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let dev = &self.gpu.device;
+        unsafe {
+            dev.reset_command_buffer(self.cmd_buf, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| anyhow::anyhow!("reset_command_buffer(ctrl_bwd): {e:?}"))?;
+            dev.begin_command_buffer(
+                self.cmd_buf,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(|e| anyhow::anyhow!("begin_command_buffer(ctrl_bwd): {e:?}"))?;
+            if discrete {
+                self.cmd_copy_and_barrier_to_compute(&[
+                    (s_buf, 0, a_buf, 0, a_bytes as u64),
+                    (s_buf, stage_off_b as u64, b_buf, 0, b_bytes as u64),
+                ]);
+            }
+            // Wave 1: dg_gain, dg_forget, d_z (part 1)
+            self.record_f32_mm(
+                0,
+                a_buf,
+                a_buf,
+                c_buf,
+                F32MmParams {
+                    m: h as u32,
+                    n: r as u32,
+                    k: t as u32,
+                    flags: F32_MM_TRANS_A,
+                    a_off: 0,
+                    b_off: a_off_z as u32,
+                    c_off: 0,
+                    alpha: 1.0,
+                },
+            );
+            self.record_f32_mm(
+                1,
+                a_buf,
+                a_buf,
+                c_buf,
+                F32MmParams {
+                    m: h as u32,
+                    n: r as u32,
+                    k: t as u32,
+                    flags: F32_MM_TRANS_A,
+                    a_off: a_off_df as u32,
+                    b_off: a_off_z as u32,
+                    c_off: c_off_gf as u32,
+                    alpha: 1.0,
+                },
+            );
+            self.record_f32_mm(
+                2,
+                a_buf,
+                b_buf,
+                c_buf,
+                F32MmParams {
+                    m: t as u32,
+                    n: r as u32,
+                    k: h as u32,
+                    flags: 0,
+                    a_off: 0,
+                    b_off: b_off_gain as u32,
+                    c_off: c_off_dz as u32,
+                    alpha: 1.0,
+                },
+            );
+            let rw_b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+            dev.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &rw_b,
+                &[],
+                &[],
+            );
+            // Wave 2: d_z += d_f_lin @ forget
+            self.record_f32_mm(
+                3,
+                a_buf,
+                b_buf,
+                c_buf,
+                F32MmParams {
+                    m: t as u32,
+                    n: r as u32,
+                    k: h as u32,
+                    flags: F32_MM_ACC_OUT,
+                    a_off: a_off_df as u32,
+                    b_off: b_off_forget as u32,
+                    c_off: c_off_dz as u32,
+                    alpha: 1.0,
+                },
+            );
+            let r_b = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+            dev.cmd_pipeline_barrier(
+                self.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &r_b,
+                &[],
+                &[],
+            );
+            // Wave 3: dg_down = d_z^T @ cat, d_cat = d_z @ down
+            self.record_f32_mm(
+                4,
+                c_buf,
+                a_buf,
+                c_buf,
+                F32MmParams {
+                    m: r as u32,
+                    n: two_h as u32,
+                    k: t as u32,
+                    flags: F32_MM_TRANS_A,
+                    a_off: c_off_dz as u32,
+                    b_off: a_off_cat as u32,
+                    c_off: c_off_gd as u32,
+                    alpha: 1.0,
+                },
+            );
+            self.record_f32_mm(
+                5,
+                c_buf,
+                b_buf,
+                c_buf,
+                F32MmParams {
+                    m: t as u32,
+                    n: two_h as u32,
+                    k: r as u32,
+                    flags: 0,
+                    a_off: c_off_dz as u32,
+                    b_off: 0,
+                    c_off: c_off_dcat as u32,
+                    alpha: 1.0,
+                },
+            );
+            if discrete {
+                self.cmd_barrier_and_copy_to_host(&[(c_buf, 0, s_buf, 0, c_dl_bytes as u64)]);
+            } else {
+                self.cmd_barrier_and_copy_to_host(&[]);
+            }
+        }
+        self.submit_and_wait_cmd()?;
+        st.counters.dispatches += 1;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let c_ptr = if discrete {
+            st.host_stage.as_ref().unwrap().ptr as *const f32
+        } else {
+            st.train.tf_c.as_ref().unwrap().ptr as *const f32
+        };
+        unsafe {
+            let s_gg = std::slice::from_raw_parts(c_ptr, h * r);
+            for (d, &v) in g_gain.iter_mut().zip(s_gg) {
+                *d += v as f64;
+            }
+            let s_gf = std::slice::from_raw_parts(c_ptr.add(c_off_gf), h * r);
+            for (d, &v) in g_forget.iter_mut().zip(s_gf) {
+                *d += v as f64;
+            }
+            let s_gd = std::slice::from_raw_parts(c_ptr.add(c_off_gd), r * two_h);
+            for (d, &v) in g_down.iter_mut().zip(s_gd) {
+                *d += v as f64;
+            }
+        }
+        Ok(copy_f32_to_f64_vec(unsafe { c_ptr.add(c_off_dcat) }, t * two_h))
+    }
+
     /// Total bytes allocated across per-matrix Split-FP32 low-mantissa (`u16_lo`) GPU buffers.
     pub fn ada_w_lo_bytes(&self) -> usize {
         self.state
@@ -9410,5 +9873,86 @@ mod tests {
         assert_eq!(vk_kl2, 0.0);
 
         vk.clear_weight_cache();
+    }
+
+    #[test]
+    fn vk_loop_ctrl_fwd_bwd_mm_matches_cpu() {
+        let Some(vk) = try_open_vk() else { return };
+        let (t, h, r) = (37usize, 96usize, 16usize);
+        let two_h = 2 * h;
+        let cat: Vec<f64> = (0..t * two_h).map(|i| (((i * 19 + 3) % 101) as f64 - 50.0) * 0.015).collect();
+        let down: Vec<f32> = (0..r * two_h).map(|i| (((i * 23 + 5) % 89) as f32 - 44.0) * 0.012).collect();
+        let gain: Vec<f32> = (0..h * r).map(|i| (((i * 29 + 7) % 83) as f32 - 41.0) * 0.02).collect();
+        let forget: Vec<f32> = (0..h * r).map(|i| (((i * 31 + 11) % 79) as f32 - 39.0) * 0.02).collect();
+        let d_gl: Vec<f64> = (0..t * h).map(|i| (((i * 37 + 13) % 97) as f64 - 48.0) * 0.01).collect();
+        let d_fl: Vec<f64> = (0..t * h).map(|i| (((i * 41 + 17) % 93) as f64 - 46.0) * 0.01).collect();
+
+        // CPU reference forward
+        let mut cpu_z = vec![0.0f64; t * r];
+        for ti in 0..t {
+            for ri in 0..r {
+                let mut s = 0.0;
+                for k in 0..two_h {
+                    s += cat[ti * two_h + k] * down[ri * two_h + k] as f64;
+                }
+                cpu_z[ti * r + ri] = s;
+            }
+        }
+        let mut cpu_gl = vec![0.0f64; t * h];
+        let mut cpu_fl = vec![0.0f64; t * h];
+        for ti in 0..t {
+            for hi in 0..h {
+                let (mut sg, mut sf) = (0.0, 0.0);
+                for ri in 0..r {
+                    sg += cpu_z[ti * r + ri] * gain[hi * r + ri] as f64;
+                    sf += cpu_z[ti * r + ri] * forget[hi * r + ri] as f64;
+                }
+                cpu_gl[ti * h + hi] = sg;
+                cpu_fl[ti * h + hi] = sf;
+            }
+        }
+        let (vk_z, vk_gl, vk_fl) = vk.loop_ctrl_fwd_mm(&cat, &down, &gain, &forget, t, h, r).unwrap();
+        let ez = cpu_z.iter().zip(&vk_z).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        let egl = cpu_gl.iter().zip(&vk_gl).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        let efl = cpu_fl.iter().zip(&vk_fl).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(ez < 1e-4 && egl < 1e-4 && efl < 1e-4, "ctrl_fwd err: z={ez:.3e} gl={egl:.3e} fl={efl:.3e}");
+
+        // CPU reference backward
+        let mut cpu_gg = vec![0.0f64; h * r];
+        let mut cpu_gf = vec![0.0f64; h * r];
+        let mut cpu_dz = vec![0.0f64; t * r];
+        for ti in 0..t {
+            for hi in 0..h {
+                let dg = d_gl[ti * h + hi];
+                let df = d_fl[ti * h + hi];
+                for ri in 0..r {
+                    cpu_gg[hi * r + ri] += dg * cpu_z[ti * r + ri];
+                    cpu_gf[hi * r + ri] += df * cpu_z[ti * r + ri];
+                    cpu_dz[ti * r + ri] += dg * gain[hi * r + ri] as f64 + df * forget[hi * r + ri] as f64;
+                }
+            }
+        }
+        let mut cpu_gd = vec![0.0f64; r * two_h];
+        let mut cpu_dcat = vec![0.0f64; t * two_h];
+        for ti in 0..t {
+            for ri in 0..r {
+                let dzv = cpu_dz[ti * r + ri];
+                for k in 0..two_h {
+                    cpu_gd[ri * two_h + k] += dzv * cat[ti * two_h + k];
+                    cpu_dcat[ti * two_h + k] += dzv * down[ri * two_h + k] as f64;
+                }
+            }
+        }
+        let mut vk_gd = vec![0.0f64; r * two_h];
+        let mut vk_gg = vec![0.0f64; h * r];
+        let mut vk_gf = vec![0.0f64; h * r];
+        let vk_dcat = vk
+            .loop_ctrl_bwd_mm(&d_gl, &d_fl, &cpu_z, &cat, &down, &gain, &forget, t, h, r, &mut vk_gd, &mut vk_gg, &mut vk_gf)
+            .unwrap();
+        let egg = cpu_gg.iter().zip(&vk_gg).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        let egf = cpu_gf.iter().zip(&vk_gf).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        let egd = cpu_gd.iter().zip(&vk_gd).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        let edc = cpu_dcat.iter().zip(&vk_dcat).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+        assert!(egg < 1e-4 && egf < 1e-4 && egd < 1e-4 && edc < 1e-4, "ctrl_bwd err: gg={egg:.3e} gf={egf:.3e} gd={egd:.3e} dcat={edc:.3e}");
     }
 }
