@@ -92,6 +92,7 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
         "glimmer_head_softcap_partial", "glimmer_head_softcap_reduce",
         "glimmer_head_stats_partial", "glimmer_head_stats_reduce",
         "glimmer_head_grad_dense", "glimmer_head_grad_sparse",
+        "glimmer_head_ce_kl",
         "glimmer_head_topk",
         "glimmer_attn_fwd", "glimmer_attn_bwd_dq", "glimmer_attn_bwd_dkv",
         "glimmer_f32_mm", "glimmer_f32_mm_skinny", "glimmer_adamw", "glimmer_sum_sq",

@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use half::bf16;
@@ -41,7 +42,7 @@ use crate::glimmer::config::GlimmerConfig;
 use crate::glimmer::unfrozen::{
     cpu_attn_bwd, gpu_or_cpu_accum_dw_and_step_with_disk, DiskMasterLo, GlimmerUnfrozenAdaFactor,
 };
-use crate::glimmer::vk_mm::VkAttnItem;
+use crate::glimmer::vk_mm::{VkAttnItem, VkHeadRef};
 use crate::loop_ctrl::{LayerGateStats, CTRLS, N_CTRL};
 use crate::lora::gguf::{self, TypedTensor, Value, TYPE_F32};
 use crate::round::adamw::{clip_grad_norm, AdamW};
@@ -1954,6 +1955,32 @@ fn eval_head_ce_kl_from_coda_entry(
 
     let mut total_ce = 0.0f64;
     let mut total_kl = 0.0f64;
+    if let GlimmerBackend::Vulkan(vk) = backend {
+        let mut chunk_targets = Vec::with_capacity(HEAD_CHUNK);
+        for c0 in (0..n_sup).step_by(HEAD_CHUNK) {
+            let c1 = (c0 + HEAD_CHUNK).min(n_sup);
+            chunk_targets.clear();
+            chunk_targets.extend(sup_positions[c0..c1].iter().map(|&pos| tokens[pos + 1]));
+            let ref_arg = cached_ref_sup_in.map(|rsi| VkHeadRef::F32(&rsi[c0 * h..c1 * h]));
+            let (ce_c, kl_c) = vk.head_ce_kl_chunk(
+                &cand_sup_in[c0 * h..c1 * h],
+                ref_arg,
+                &chunk_targets,
+                &tail.lm_head.data,
+                v,
+                h,
+                cfg.output_multiplier,
+                cfg.final_logit_softcapping,
+                0.0,
+                0.0,
+                None,
+            )?;
+            total_ce += ce_c;
+            total_kl += kl_c;
+        }
+        return Ok((total_ce / n_sup as f64, total_kl / n_sup as f64));
+    }
+
     let mut p_cand = vec![0.0f64; v];
     let mut p_ref = vec![0.0f64; v];
     let mut f64_scratch = Vec::<f64>::new();
@@ -2168,104 +2195,138 @@ fn head_ce_kl_loss_and_d_pre_out(
     }
     drop(out_normed);
 
-    let mut ce_slots = vec![0.0f64; n_sup];
-    let mut kl_slots = vec![0.0f64; n_sup];
     let mut d_sup_h = vec![0.0f64; n_sup * h];
-    let chunk_cap = HEAD_CHUNK.min(n_sup);
-    let mut d_chunk_logits = vec![0.0f64; chunk_cap * v];
-    let mut p_ref_chunk = if compute_ref {
-        vec![0.0f64; chunk_cap * v]
-    } else {
-        Vec::new()
-    };
-    let mut f64_scratch = Vec::<f64>::new();
-
-    for c0 in (0..n_sup).step_by(HEAD_CHUNK) {
-        let c1 = (c0 + HEAD_CHUNK).min(n_sup);
-        let c_len = c1 - c0;
-        let sup_logits =
-            head_chunk_logits_on(cfg, &tail.lm_head, &cand_sup_in[c0 * h..c1 * h], c_len, backend)?;
-        let ref_logits_opt = if compute_ref {
-            if let Some(rsi) = cached_ref_sup_in {
-                f64_scratch.clear();
-                f64_scratch.extend(rsi[c0 * h..c1 * h].iter().map(|&x| x as f64));
-                Some(head_chunk_logits_on(cfg, &tail.lm_head, &f64_scratch, c_len, backend)?)
-            } else if let Some(rsi) = fallback_ref_sup_in {
-                Some(head_chunk_logits_on(
-                    cfg,
-                    &tail.lm_head,
-                    &rsi[c0 * h..c1 * h],
-                    c_len,
-                    backend,
-                )?)
+    let (sum_ce, sum_kl) = if let GlimmerBackend::Vulkan(vk) = backend {
+        let mut total_ce = 0.0f64;
+        let mut total_kl = 0.0f64;
+        let mut chunk_targets = Vec::with_capacity(HEAD_CHUNK);
+        for c0 in (0..n_sup).step_by(HEAD_CHUNK) {
+            let c1 = (c0 + HEAD_CHUNK).min(n_sup);
+            chunk_targets.clear();
+            chunk_targets.extend(sup_positions[c0..c1].iter().map(|&pos| tokens[pos + 1]));
+            let ref_arg = if compute_ref {
+                if let Some(rsi) = cached_ref_sup_in {
+                    Some(VkHeadRef::F32(&rsi[c0 * h..c1 * h]))
+                } else {
+                    fallback_ref_sup_in.map(|rsi| VkHeadRef::F64(&rsi[c0 * h..c1 * h]))
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        let ce_ptr = unsafe { ce_slots.as_mut_ptr().add(c0) } as usize;
-        let kl_ptr = unsafe { kl_slots.as_mut_ptr().add(c0) } as usize;
-        let d_ptr = d_chunk_logits.as_mut_ptr() as usize;
-        let pr_ptr = p_ref_chunk.as_mut_ptr() as usize;
-        par_for(c_len, |ci| {
-            let pos = sup_positions[c0 + ci];
-            let target = tokens[pos + 1] as usize;
-            let row_l = &sup_logits[ci * v..(ci + 1) * v];
-            let d_row =
-                unsafe { std::slice::from_raw_parts_mut((d_ptr as *mut f64).add(ci * v), v) };
-            let lse_c = softmax_logsumexp_row(row_l, d_row);
-            let ce_si = (lse_c - row_l[target]).max(0.0);
-            let kl_si = if let Some(ref rl) = ref_logits_opt {
-                let r_row = &rl[ci * v..(ci + 1) * v];
-                let p_ref =
-                    unsafe { std::slice::from_raw_parts_mut((pr_ptr as *mut f64).add(ci * v), v) };
-                let lse_r = softmax_logsumexp_row(r_row, p_ref);
-                let lse_diff = lse_c - lse_r;
-                let mut k = 0.0f64;
-                for j in 0..v {
-                    let pc = d_row[j];
-                    let pr = p_ref[j];
-                    if pr > 0.0 {
-                        k += pr * ((r_row[j] - row_l[j]) + lse_diff);
-                    }
-                    let one_hot = if j == target { 1.0 } else { 0.0 };
-                    let mut g = ((1.0 + kl_beta) * pc - one_hot - kl_beta * pr) * eff_scale;
-                    if cap > 0.0 {
-                        let s = row_l[j] / cap;
-                        g *= 1.0 - s * s;
-                    }
-                    d_row[j] = g * om;
-                }
-                k.max(0.0)
-            } else {
-                d_row[target] -= 1.0;
-                for j in 0..v {
-                    let mut g = d_row[j] * eff_scale;
-                    if cap > 0.0 {
-                        let s = row_l[j] / cap;
-                        g *= 1.0 - s * s;
-                    }
-                    d_row[j] = g * om;
-                }
-                0.0
             };
-            unsafe {
-                *(ce_ptr as *mut f64).add(ci) = ce_si;
-                *(kl_ptr as *mut f64).add(ci) = kl_si;
-            }
-        });
-        tail.lm_head.matmul_add_dx_on(
-            &d_chunk_logits[..c_len * v],
-            c_len,
-            &mut d_sup_h[c0 * h..c1 * h],
-            backend,
-        )?;
-    }
-    drop(d_chunk_logits);
+            let (ce_c, kl_c) = vk.head_ce_kl_chunk(
+                &cand_sup_in[c0 * h..c1 * h],
+                ref_arg,
+                &chunk_targets,
+                &tail.lm_head.data,
+                v,
+                h,
+                om,
+                cap,
+                kl_beta,
+                eff_scale,
+                Some(&mut d_sup_h[c0 * h..c1 * h]),
+            )?;
+            total_ce += ce_c;
+            total_kl += kl_c;
+        }
+        (total_ce, total_kl)
+    } else {
+        let mut ce_slots = vec![0.0f64; n_sup];
+        let mut kl_slots = vec![0.0f64; n_sup];
+        let chunk_cap = HEAD_CHUNK.min(n_sup);
+        let mut d_chunk_logits = vec![0.0f64; chunk_cap * v];
+        let mut p_ref_chunk = if compute_ref {
+            vec![0.0f64; chunk_cap * v]
+        } else {
+            Vec::new()
+        };
+        let mut f64_scratch = Vec::<f64>::new();
 
-    let sum_ce: f64 = ce_slots.iter().sum();
-    let sum_kl: f64 = kl_slots.iter().sum();
+        for c0 in (0..n_sup).step_by(HEAD_CHUNK) {
+            let c1 = (c0 + HEAD_CHUNK).min(n_sup);
+            let c_len = c1 - c0;
+            let sup_logits =
+                head_chunk_logits_on(cfg, &tail.lm_head, &cand_sup_in[c0 * h..c1 * h], c_len, backend)?;
+            let ref_logits_opt = if compute_ref {
+                if let Some(rsi) = cached_ref_sup_in {
+                    f64_scratch.clear();
+                    f64_scratch.extend(rsi[c0 * h..c1 * h].iter().map(|&x| x as f64));
+                    Some(head_chunk_logits_on(cfg, &tail.lm_head, &f64_scratch, c_len, backend)?)
+                } else if let Some(rsi) = fallback_ref_sup_in {
+                    Some(head_chunk_logits_on(
+                        cfg,
+                        &tail.lm_head,
+                        &rsi[c0 * h..c1 * h],
+                        c_len,
+                        backend,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let ce_ptr = unsafe { ce_slots.as_mut_ptr().add(c0) } as usize;
+            let kl_ptr = unsafe { kl_slots.as_mut_ptr().add(c0) } as usize;
+            let d_ptr = d_chunk_logits.as_mut_ptr() as usize;
+            let pr_ptr = p_ref_chunk.as_mut_ptr() as usize;
+            par_for(c_len, |ci| {
+                let pos = sup_positions[c0 + ci];
+                let target = tokens[pos + 1] as usize;
+                let row_l = &sup_logits[ci * v..(ci + 1) * v];
+                let d_row =
+                    unsafe { std::slice::from_raw_parts_mut((d_ptr as *mut f64).add(ci * v), v) };
+                let lse_c = softmax_logsumexp_row(row_l, d_row);
+                let ce_si = (lse_c - row_l[target]).max(0.0);
+                let kl_si = if let Some(ref rl) = ref_logits_opt {
+                    let r_row = &rl[ci * v..(ci + 1) * v];
+                    let p_ref =
+                        unsafe { std::slice::from_raw_parts_mut((pr_ptr as *mut f64).add(ci * v), v) };
+                    let lse_r = softmax_logsumexp_row(r_row, p_ref);
+                    let lse_diff = lse_c - lse_r;
+                    let mut k = 0.0f64;
+                    for j in 0..v {
+                        let pc = d_row[j];
+                        let pr = p_ref[j];
+                        if pr > 0.0 {
+                            k += pr * ((r_row[j] - row_l[j]) + lse_diff);
+                        }
+                        let one_hot = if j == target { 1.0 } else { 0.0 };
+                        let mut g = ((1.0 + kl_beta) * pc - one_hot - kl_beta * pr) * eff_scale;
+                        if cap > 0.0 {
+                            let s = row_l[j] / cap;
+                            g *= 1.0 - s * s;
+                        }
+                        d_row[j] = g * om;
+                    }
+                    k.max(0.0)
+                } else {
+                    d_row[target] -= 1.0;
+                    for j in 0..v {
+                        let mut g = d_row[j] * eff_scale;
+                        if cap > 0.0 {
+                            let s = row_l[j] / cap;
+                            g *= 1.0 - s * s;
+                        }
+                        d_row[j] = g * om;
+                    }
+                    0.0
+                };
+                unsafe {
+                    *(ce_ptr as *mut f64).add(ci) = ce_si;
+                    *(kl_ptr as *mut f64).add(ci) = kl_si;
+                }
+            });
+            tail.lm_head.matmul_add_dx_on(
+                &d_chunk_logits[..c_len * v],
+                c_len,
+                &mut d_sup_h[c0 * h..c1 * h],
+                backend,
+            )?;
+        }
+        drop(d_chunk_logits);
+        (ce_slots.iter().sum(), kl_slots.iter().sum())
+    };
     let mut d_h = vec![0.0f64; t * h];
     for (si, &pos) in sup_positions.iter().enumerate() {
         d_h[pos * h..(pos + 1) * h].copy_from_slice(&d_sup_h[si * h..(si + 1) * h]);
@@ -2419,6 +2480,8 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
     // -------------------------------------------------------------------------
     // Phase A: Forward pass (Prelude -> P-pass Loop -> Coda + Head on p=2 & p=P)
     // -------------------------------------------------------------------------
+    let t_phase_a = Instant::now();
+    let mut head_sec = 0.0f64;
     for &(row, cached_ref_sup_in, ref sup_positions) in &active_rows {
         let tokens = &row.ids;
         let t = tokens.len();
@@ -2534,6 +2597,7 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                 )?;
                 x_coda = nx;
             }
+            let t_h = Instant::now();
             let (ce2, kl2, d_pre2) = head_ce_kl_loss_and_d_pre_out(
                 tail,
                 &x_coda,
@@ -2547,6 +2611,7 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                 inv_total_sup,
                 backend,
             )?;
+            head_sec += t_h.elapsed().as_secs_f64();
             sum_ce_p2 += ce2;
             sum_kl_p2 += kl2;
             if passes == 2 {
@@ -2573,6 +2638,7 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                 )?;
                 x_coda = nx;
             }
+            let t_h = Instant::now();
             let (ce3, kl3, d_pre3) = head_ce_kl_loss_and_d_pre_out(
                 tail,
                 &x_coda,
@@ -2586,6 +2652,7 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                 inv_total_sup,
                 backend,
             )?;
+            head_sec += t_h.elapsed().as_secs_f64();
             sum_ce_p3 += ce3;
             sum_kl_p3 += kl3;
             if !use_p2_branch {
@@ -2598,6 +2665,9 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
 
         batch_t.push(t);
     }
+
+    let fwd_body_sec = (t_phase_a.elapsed().as_secs_f64() - head_sec).max(0.0);
+    let t_phase_b1 = Instant::now();
 
     // Advance body AdaFactor step counter once for this micro-batch.
     body_opt.step += 1;
@@ -2732,6 +2802,9 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
     }
     drop(p2_coda_ckpts);
     drop(plast_coda_ckpts);
+
+    let coda_bwd_sec = t_phase_b1.elapsed().as_secs_f64();
+    let t_phase_b2 = Instant::now();
 
     // -------------------------------------------------------------------------
     // Phase B2: Loop Sweep 1 (`p = passes` down to `1`, ZERO mutation on `loop_start..loop_end`)
@@ -3048,6 +3121,13 @@ pub fn run_glimmer_loop_unfrozen_batch_step_on(
                 n_body_updated += n;
             }
         }
+    }
+
+    let loop_bwd_sec = t_phase_b2.elapsed().as_secs_f64();
+    if step == 1 {
+        eprintln!(
+            "glimmer-full-sft(prof) step=1 fwd_body={fwd_body_sec:.2}s head={head_sec:.2}s coda_bwd={coda_bwd_sec:.2}s loop_bwd={loop_bwd_sec:.2}s"
+        );
     }
 
     let ce_p2 = sum_ce_p2 * inv_total_sup;

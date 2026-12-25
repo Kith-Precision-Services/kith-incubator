@@ -80,6 +80,7 @@ pub mod spv {
     pub const GLIMMER_HEAD_LOSS_GRAD: &[u8] = spv!("glimmer_head_loss_grad");
     pub const GLIMMER_HEAD_GRAD_DENSE: &[u8] = spv!("glimmer_head_grad_dense");
     pub const GLIMMER_HEAD_GRAD_SPARSE: &[u8] = spv!("glimmer_head_grad_sparse");
+    pub const GLIMMER_HEAD_CE_KL: &[u8] = spv!("glimmer_head_ce_kl");
     pub const GLIMMER_HEAD_TOPK: &[u8] = spv!("glimmer_head_topk");
     pub const GLIMMER_ATTN_FWD: &[u8] = spv!("glimmer_attn_fwd");
     pub const GLIMMER_ATTN_BWD_DQ: &[u8] = spv!("glimmer_attn_bwd_dq");
