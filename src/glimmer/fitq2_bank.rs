@@ -46,7 +46,8 @@ use rand_chacha::ChaCha8Rng;
 use crate::glimmer::metal_mm::GlimmerMetal;
 #[cfg(target_os = "macos")]
 use crate::nemochonk::fitq2_metal::{
-    make_suh_signs, quantize_matrix_fitq2_with_cached_ldlq, CachedLdlqPlanF32, MetalFitq2Encoder,
+    make_suh_signs, quantize_matrix_fitq2_with_prepped_ldlq, CachedLdlqPlanF32, MetalFitq2Encoder,
+    PreppedDenseMatrixF32,
 };
 #[cfg(target_os = "macos")]
 use crate::nemochonk::metal_ops::NemoMetalOps;
@@ -265,6 +266,7 @@ impl MuseFitq2Plan {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn read_layer_hessian_f32(hess_dir: &Path, layer: usize, key: &str, dim: usize) -> Result<Vec<f32>> {
     let path = hess_dir.join(format!("layer_{layer:02}.hessian.safetensors"));
     let f = File::open(&path).with_context(|| format!("open Hessian {}", path.display()))?;
@@ -337,6 +339,7 @@ fn permute_cols_f32(w: &[f32], rows: usize, cols: usize, perm: &[usize]) -> Vec<
     out
 }
 
+#[cfg(target_os = "macos")]
 fn permute_sym_mat_f32(h: &[f32], dim: usize, perm: &[usize]) -> Vec<f32> {
     assert_eq!(perm.len(), dim);
     let mut out = vec![0.0f32; dim * dim];
@@ -365,6 +368,60 @@ fn permute_sym_mat_f64(h: &[f64], dim: usize, perm: &[usize]) -> Vec<f64> {
         }
     });
     out
+}
+
+/// T1.6: Strided mmap diagonal reader — reads ONLY the `dim` diagonal floats (`~156 KiB`)
+/// directly from `layer_XX.hessian.safetensors` without allocating the full `dim x dim` (`3.19 GiB`) matrix!
+#[cfg(target_os = "macos")]
+fn read_layer_hessian_diag_f64(
+    hess_dir: &Path,
+    layer: usize,
+    key: &str,
+    dim: usize,
+) -> Result<Vec<f64>> {
+    let path = hess_dir.join(format!("layer_{layer:02}.hessian.safetensors"));
+    let f = File::open(&path).with_context(|| format!("open Hessian {}", path.display()))?;
+    let mmap = unsafe { Mmap::map(&f) }?;
+    let st = SafeTensors::deserialize(&mmap)?;
+    let tv = st
+        .tensor(key)
+        .with_context(|| format!("missing tensor {key} in {}", path.display()))?;
+    let data = tv.data();
+    let expect = dim * dim;
+    let mut diag = Vec::with_capacity(dim);
+    match tv.dtype() {
+        safetensors::Dtype::F32 => {
+            if data.len() != expect * 4 {
+                bail!("{}:{key} f32 len {} != {}", path.display(), data.len(), expect * 4);
+            }
+            for i in 0..dim {
+                let off = (i * dim + i) * 4;
+                let v = f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as f64;
+                diag.push(v.max(1e-12));
+            }
+        }
+        safetensors::Dtype::F64 => {
+            if data.len() != expect * 8 {
+                bail!("{}:{key} f64 len {} != {}", path.display(), data.len(), expect * 8);
+            }
+            for i in 0..dim {
+                let off = (i * dim + i) * 8;
+                let v = f64::from_le_bytes([
+                    data[off],
+                    data[off + 1],
+                    data[off + 2],
+                    data[off + 3],
+                    data[off + 4],
+                    data[off + 5],
+                    data[off + 6],
+                    data[off + 7],
+                ]);
+                diag.push(v.max(1e-12));
+            }
+        }
+        other => bail!("{}:{key} unsupported Hessian dtype {other:?}", path.display()),
+    }
+    Ok(diag)
 }
 
 fn read_layer_hessian_f64(hess_dir: &Path, layer: usize, key: &str, dim: usize) -> Result<Vec<f64>> {
@@ -434,6 +491,7 @@ fn quantize_q8_0_with_optional_hessian(
     #[cfg(target_os = "macos")]
     let used_metal = if rows * cols >= 1_000_000 {
         if let Ok(mut ops) = NemoMetalOps::new() {
+            ops.load_rhs_f32(&hp)?;
             let chunk = 4096usize;
             let mut r0 = 0usize;
             while r0 < rows {
@@ -441,8 +499,8 @@ fn quantize_q8_0_with_optional_hessian(
                 let rlen = r1 - r0;
                 let w_ch = &w_f32[r0 * cols..r1 * cols];
                 let q_ch = &q0[r0 * cols..r1 * cols];
-                let hw_ch = ops.mm_f32_t(w_ch, &hp, rlen, cols, cols)?;
-                let hq_ch = ops.mm_f32_t(q_ch, &hp, rlen, cols, cols)?;
+                let hw_ch = ops.mm_f32_t_cached_rhs(w_ch, rlen, cols, cols)?;
+                let hq_ch = ops.mm_f32_t_cached_rhs(q_ch, rlen, cols, cols)?;
                 for ri in 0..rlen {
                     let qr = &q_ch[ri * cols..(ri + 1) * cols];
                     let hwr = &hw_ch[ri * cols..(ri + 1) * cols];
@@ -701,6 +759,7 @@ pub fn compute_two_sided_rel_err(
 /// - `up_proj`: `diag(down_in)` (directly scales `silu(gate) * up` into `down_proj`)!
 /// - `mlp_gate_proj`: `0.60 * diag(down_in)` (`E[silu'(g)^2]` Jacobian damping relative to `up_proj`)!
 /// - `down_proj`: `(w_post_feedforward_layernorm)^2` (exact residual-stream write gain)!
+#[cfg(target_os = "macos")]
 fn load_analytic_h_out_diag(
     cfg: &GlimmerConfig,
     st: &mut ShardedSafetensors,
@@ -710,8 +769,7 @@ fn load_analytic_h_out_diag(
     rows: usize,
 ) -> Result<Vec<f64>> {
     let diag_of = |l: usize, key: &str, dim: usize| -> Result<Vec<f64>> {
-        let h = read_layer_hessian_f64(hess_dir, l, key, dim)?;
-        Ok((0..dim).map(|i| h[i * dim + i].max(1e-12)).collect())
+        read_layer_hessian_diag_f64(hess_dir, l, key, dim)
     };
     let pfx = format!("model.language_model.layers.{layer}");
     match proj {
@@ -737,25 +795,26 @@ fn load_analytic_h_out_diag(
     }
 }
 
-/// Zero-byte TP-safe LPT neuron stratification for Muse dense FFN `(gate, up, down)`:
-/// permutes neurons strictly within each TP shard (`inter / tp_ways`, e.g. `6656 = 52*128` for TP-3)
-/// across 128-column `had128` buckets by `||down[:, j]||_2^2 * sqrt(down_in_jj)` (`0.000000` forward diff!).
-pub fn lpt_stratify_muse_ffn(
-    gate_f32: &[f32],
-    up_f32: &[f32],
+/// Zero-clone TP-safe LPT permutation for dense FFN (`down_proj` column energy * `sqrt(down_in_jj)`):
+/// avoids loading or cloning `gate_proj`/`up_proj` when only the permutation index vector is needed!
+pub fn lpt_stratify_muse_ffn_perm_only(
     down_f32: &[f32],
     hidden: usize,
     inter: usize,
     tp_ways: usize,
     down_in_diag: Option<&[f64]>,
-) -> Result<(Vec<usize>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+) -> Result<Vec<usize>> {
     if tp_ways == 0 || !inter.is_multiple_of(tp_ways) {
-        bail!("lpt_stratify_muse_ffn: inter={inter} not divisible by tp_ways={tp_ways}");
+        bail!("lpt_stratify_muse_ffn_perm_only: inter={inter} not divisible by tp_ways={tp_ways}");
     }
     let shard = inter / tp_ways;
     if !shard.is_multiple_of(128) {
-        bail!("lpt_stratify_muse_ffn: shard={shard} not a multiple of 128");
+        bail!("lpt_stratify_muse_ffn_perm_only: shard={shard} not a multiple of 128");
     }
+    anyhow::ensure!(
+        shard <= u16::MAX as usize,
+        "lpt_stratify_muse_ffn_perm_only: shard={shard} exceeds u16::MAX"
+    );
     let mut perm = Vec::with_capacity(inter);
     for s in 0..tp_ways {
         let base = s * shard;
@@ -778,6 +837,22 @@ pub fn lpt_stratify_muse_ffn(
             perm.push(base + lj as usize);
         }
     }
+    Ok(perm)
+}
+
+/// Zero-byte TP-safe LPT neuron stratification for Muse dense FFN `(gate, up, down)`:
+/// permutes neurons strictly within each TP shard (`inter / tp_ways`, e.g. `6656 = 52*128` for TP-3)
+/// across 128-column `had128` buckets by `||down[:, j]||_2^2 * sqrt(down_in_jj)` (`0.000000` forward diff!).
+pub fn lpt_stratify_muse_ffn(
+    gate_f32: &[f32],
+    up_f32: &[f32],
+    down_f32: &[f32],
+    hidden: usize,
+    inter: usize,
+    tp_ways: usize,
+    down_in_diag: Option<&[f64]>,
+) -> Result<(Vec<usize>, Vec<f32>, Vec<f32>, Vec<f32>)> {
+    let perm = lpt_stratify_muse_ffn_perm_only(down_f32, hidden, inter, tp_ways, down_in_diag)?;
     let mut g_out = vec![0.0f32; inter * hidden];
     let mut u_out = vec![0.0f32; inter * hidden];
     let mut d_out = vec![0.0f32; hidden * inter];
@@ -1061,16 +1136,10 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                 let pfx = format!("model.language_model.layers.{l}");
                 let h = cfg.hidden_size;
                 let inter = cfg.intermediate_size;
-                let g_raw = st.read_bf16(&format!("{pfx}.mlp.gate_proj.weight"), &[inter, h])?;
-                let u_raw = st.read_bf16(&format!("{pfx}.mlp.up_proj.weight"), &[inter, h])?;
                 let d_raw = st.read_bf16(&format!("{pfx}.mlp.down_proj.weight"), &[h, inter])?;
-                let g_f32: Vec<f32> = g_raw.iter().map(|&x| bf16::from_bits(x).to_f32()).collect();
-                let u_f32: Vec<f32> = u_raw.iter().map(|&x| bf16::from_bits(x).to_f32()).collect();
                 let d_f32: Vec<f32> = d_raw.iter().map(|&x| bf16::from_bits(x).to_f32()).collect();
-                let h_down = read_layer_hessian_f32(&a.hessian_dir, l, "down_in", inter)?;
-                let d_diag: Vec<f64> = (0..inter).map(|i| (h_down[i * inter + i] as f64).max(1e-12)).collect();
-                let (perm, _, _, _) =
-                    lpt_stratify_muse_ffn(&g_f32, &u_f32, &d_f32, h, inter, lpt_tp_ways, Some(&d_diag))?;
+                let d_diag = read_layer_hessian_diag_f64(&a.hessian_dir, l, "down_in", inter)?;
+                let perm = lpt_stratify_muse_ffn_perm_only(&d_f32, h, inter, lpt_tp_ways, Some(&d_diag))?;
                 std::fs::write(&pp, serde_json::to_string(&perm)?)?;
                 Some(perm)
             }
@@ -1082,6 +1151,7 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
         // via L1-tiled f32 Hadamard + 128-blocked multi-threaded Reverse-LDLQ (~3s for 19968x19968)!
         let mut plan_cache: BTreeMap<(String, u64), CachedLdlqPlanF32> = BTreeMap::new();
         let mut suh_cache: BTreeMap<u64, (Vec<f32>, Vec<u8>)> = BTreeMap::new();
+        let mut loaded_rhs_key: Option<(String, u64)> = None;
 
         for proj in &projs {
             let (hf_suf, _gg_suf, h_key, seed_off, rows, cols) = proj_meta(proj, &cfg)?;
@@ -1119,6 +1189,11 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                 plan_cache.insert(cache_key.clone(), plan_f32);
             }
             let cached_plan = plan_cache.get(&cache_key).unwrap();
+            // T1.5: Stage H_damped into Metal's persistent RHS buffer ONCE per (h_key, seed)!
+            if loaded_rhs_key.as_ref() != Some(&cache_key) {
+                ops.load_rhs_f32(&cached_plan.h_damped_orig_f32)?;
+                loaded_rhs_key = Some(cache_key.clone());
+            }
 
             let hf_name = format!("model.language_model.layers.{l}.{hf_suf}");
             let bf16_raw = st.read_bf16(&hf_name, &[rows, cols])?;
@@ -1146,6 +1221,17 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                 None
             };
 
+            // T1.5: Hoist w_rot_orig, per-row RMS, and W_orig @ H_damped ONCE across all codes!
+            let prepped = PreppedDenseMatrixF32::build(
+                Some(&mut ops),
+                &w_f32,
+                rows,
+                cols,
+                cached_plan,
+                suh_signs,
+                true,
+            )?;
+
             for &code in &codes {
                 let bp = bank_blob_path(&a.out_dir, l, proj, code);
                 if bp.is_file() {
@@ -1159,12 +1245,11 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                     Fitq2Code::T3p5 => a.keep_t3p5,
                 };
                 let pt0 = std::time::Instant::now();
-                let (res, abs_cost_2s, rel_err_2s, snr_2s_db) = quantize_matrix_fitq2_with_cached_ldlq(
+                let (res, abs_cost_2s, rel_err_2s, snr_2s_db) = quantize_matrix_fitq2_with_prepped_ldlq(
                     &mut enc,
                     Some(&mut ops),
+                    &prepped,
                     &w_f32,
-                    rows,
-                    cols,
                     code,
                     cached_plan,
                     suh_signs,
@@ -1172,6 +1257,7 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                     keep_ov,
                     None,
                     h_out_opt.as_deref(),
+                    true,
                 )?;
                 let tmp = bp.with_extension("ftq2.tmp");
                 std::fs::write(&tmp, &res.blob)?;
@@ -1290,8 +1376,9 @@ fn fmt_rank(fmt: &str) -> u8 {
         "t2p5" => 1,
         "t3" => 2,
         "t3p5" => 3,
-        "q8_0" => 4,
-        _ => 5,
+        "q6_k" => 4,
+        "q8_0" => 5,
+        _ => 6,
     }
 }
 
@@ -1465,16 +1552,45 @@ pub fn run_glimmer_fitq2_plan_cli(a: GlimmerFitq2PlanCli) -> Result<Value> {
         layers: layers_map,
     };
 
-    // If `--target-gib` is set and current plan exceeds it, greedily step down matrices with the
-    // smallest normalized `two_sided_rel_err` increase per byte saved (`dRelErr * pw * mod / dBytes`),
-    // protecting explicitly pinned `q8_0` `o_proj` layers and projection floors!
+    // If `--target-gib` is set:
+    //   (a) If current plan exceeds `target_gib`, greedily step DOWN matrices with the smallest
+    //       normalized `two_sided_rel_err` increase per MiB saved (`dRelErr * pw * mod / saved_mb`).
+    //   (b) If current plan is BELOW `target_gib` (e.g. sweeping `3.5-4.9 bpw` / `13.0-15.8 GiB`
+    //       to hunt `<0.010` KLD!), greedily promote the highest normalized error-reduction/MiB
+    //       FFN & attention tensors along `t2 -> t2p5 -> t3 -> t3p5 -> q6_k -> q8_0`!
     if let Some(target_gib) = a.target_gib {
+        let est_rel_err = |l: usize, proj: &str, fmt: &str| -> Option<f64> {
+            if let Some(&e) = cand_rel_err.get(&(l, proj.to_string(), fmt.to_string())) {
+                return Some(e);
+            }
+            let e_t3p5 = cand_rel_err
+                .get(&(l, proj.to_string(), "t3p5".to_string()))
+                .or_else(|| cand_rel_err.get(&(l, proj.to_string(), "t3".to_string())))
+                .copied()?;
+            match fmt {
+                // Empirical rate-distortion ratios vs t3p5 (~+11 dB for Q6_K, ~+23 dB for Q8_0).
+                "q6_k" => Some(e_t3p5 * 0.08),
+                "q8_0" => Some(e_t3p5 * 0.005),
+                _ => None,
+            }
+        };
         let step_down = |s: &str| -> Option<&'static str> {
             match s {
-                "q8_0" => Some("t3p5"),
+                "q8_0" => Some("q6_k"),
+                "q6_k" => Some("t3p5"),
                 "t3p5" => Some("t3"),
                 "t3" => Some("t2p5"),
                 "t2p5" => Some("t2"),
+                _ => None,
+            }
+        };
+        let step_up = |s: &str| -> Option<&'static str> {
+            match s {
+                "t2" => Some("t2p5"),
+                "t2p5" => Some("t3"),
+                "t3" => Some("t3p5"),
+                "t3p5" => Some("q6_k"),
+                "q6_k" => Some("q8_0"),
                 _ => None,
             }
         };
@@ -1505,13 +1621,10 @@ pub fn run_glimmer_fitq2_plan_cli(a: GlimmerFitq2PlanCli) -> Result<Value> {
                     if !floor_ok {
                         continue;
                     }
-                    let Some(&e_nxt) = cand_rel_err.get(&(l, proj.to_string(), nxt.to_string())) else {
+                    let Some(e_nxt) = est_rel_err(l, proj, nxt) else {
                         continue;
                     };
-                    let e_cur = cand_rel_err
-                        .get(&(l, proj.to_string(), cur.clone()))
-                        .copied()
-                        .unwrap_or(0.0);
+                    let e_cur = est_rel_err(l, proj, &cur).unwrap_or(0.0);
                     let (_, _, _, _, r, c) = proj_meta(proj, &cfg)?;
                     let b_cur = MuseMatFormat::from_name(&cur)?.payload_bytes(r, c, true) as f64;
                     let b_nxt = MuseMatFormat::from_name(nxt)?.payload_bytes(r, c, true) as f64;
@@ -1533,6 +1646,50 @@ pub fn run_glimmer_fitq2_plan_cli(a: GlimmerFitq2PlanCli) -> Result<Value> {
                 }
             }
             let Some((_, bl, bproj, bnxt)) = best else { break };
+            plan.layers.get_mut(&bl).unwrap().insert(bproj, bnxt);
+        }
+
+        // Upward promotion pass for high-budget (`3.5-4.9 bpw`) sweeps: promote highest-error
+        // FFN & attention tensors (`t3p5 -> q6_k -> q8_0`) while remaining strictly `<= target_gib`!
+        let gib_bytes = 1024.0 * 1024.0 * 1024.0;
+        loop {
+            let (cur_bytes, cur_gib, _bpw, _cnt) = plan.projected_budget(&cfg)?;
+            if cur_gib >= target_gib {
+                break;
+            }
+            let slack_bytes = ((target_gib - cur_gib) * gib_bytes).max(0.0);
+            let mut best: Option<(f64, usize, String, String)> = None;
+            for l in 0..cfg.num_hidden_layers {
+                let smod = schedule_modulation(&a.schedule, l, cfg.num_hidden_layers, a.sturmian_eps);
+                for proj in MUSE_TRUNK_PROJS {
+                    if proj == "attn_gate_proj" && a.attn_gate_floor.is_some() {
+                        continue;
+                    }
+                    let cur = plan.layers[&l][proj].clone();
+                    let Some(nxt) = step_up(&cur) else { continue };
+                    let (_, _, _, _, r, c) = proj_meta(proj, &cfg)?;
+                    let b_cur = MuseMatFormat::from_name(&cur)?.payload_bytes(r, c, true) as f64;
+                    let b_nxt = MuseMatFormat::from_name(nxt)?.payload_bytes(r, c, true) as f64;
+                    let extra_bytes = b_nxt - b_cur;
+                    if extra_bytes <= 0.0 || extra_bytes > slack_bytes {
+                        continue;
+                    }
+                    let Some(e_cur) = est_rel_err(l, proj, &cur) else {
+                        continue;
+                    };
+                    let Some(e_nxt) = est_rel_err(l, proj, nxt) else {
+                        continue;
+                    };
+                    let gain_err = (e_cur - e_nxt).max(1e-12);
+                    let extra_mb = (extra_bytes / 1e6).max(1e-3);
+                    let score = (gain_err * proj_sensitivity_weight(proj) * smod) / extra_mb;
+                    if best.as_ref().map(|x| score > x.0).unwrap_or(true) {
+                        best = Some((score, l, proj.to_string(), nxt.to_string()));
+                    }
+                }
+            }
+            let Some((_, bl, bproj, bnxt)) = best else { break };
+            let _ = cur_bytes;
             plan.layers.get_mut(&bl).unwrap().insert(bproj, bnxt);
         }
     }
@@ -3140,7 +3297,17 @@ mod tests {
             }
         }
 
-        // Compute tight target budget between all-t2 and all-t3p5
+        // Compute tight target budget strictly BELOW all-t3p5 so step-down executes without triggering upward promotion!
+        let ref_base_plan = MuseFitq2Plan {
+            name: "ref_base".into(),
+            embed_tokens: "q6_k".into(),
+            lm_head: "q6_k".into(),
+            kv_default: "q8_0".into(),
+            kv_overrides: BTreeMap::new(),
+            default_trunk: "t3p5".into(),
+            layers: BTreeMap::new(),
+        };
+        let (_, base_t3p5_gib, _, _) = ref_base_plan.projected_budget(&cfg).unwrap();
         let out_plan = tmp.join("healed_plan.json");
         let res = run_glimmer_fitq2_plan_cli(GlimmerFitq2PlanCli {
             model_dir: mdir.clone(),
@@ -3148,7 +3315,7 @@ mod tests {
             out_plan: out_plan.clone(),
             plan_name: "healed_pin_o".into(),
             max_err_bar: 0.001,
-            target_gib: Some(0.0020), // tight budget forcing step-downs
+            target_gib: Some(base_t3p5_gib * 0.96), // genuinely tight budget forcing step-downs
             pin_o_proj_q8: 1,
             max_codes_per_layer: 0,
             embed_tokens: "q6_k".into(),
@@ -3187,6 +3354,52 @@ mod tests {
         assert_eq!(pl.kv_fmt(0).unwrap(), MuseMatFormat::Q8_0);
         assert_eq!(res["vocab_size_unpadded"].as_u64().unwrap(), 256);
         assert_eq!(res["vocab_size_padded"].as_u64().unwrap(), 256);
+
+        // Also verify high-budget (3.5-4.9 bpw) upward promotion: promote highest-error FFN/attn
+        // tensors cleanly from t3p5 -> q6_k -> q8_0 while staying strictly <= target_gib!
+        let hi_plan_path = tmp.join("high_bpw_plan.json");
+        let hi_target = 0.00285; // above all-t3p5 (~0.00215) to promote hot tensors to q6_k/q8_0
+        let hi_res = run_glimmer_fitq2_plan_cli(GlimmerFitq2PlanCli {
+            model_dir: mdir.clone(),
+            bank_dir: bdir.clone(),
+            out_plan: hi_plan_path.clone(),
+            plan_name: "high_bpw_promote".into(),
+            max_err_bar: 0.001,
+            target_gib: Some(hi_target),
+            pin_o_proj_q8: 2,
+            max_codes_per_layer: 0,
+            embed_tokens: "q6_k".into(),
+            lm_head: "q6_k".into(),
+            kv_default: "q8_0".into(),
+            schedule: "kolmo_sqrt3".into(),
+            sturmian_eps: 0.20,
+            attn_gate_floor: Some("t2".into()),
+            q_floor: "t2p5".into(),
+            ffn_floor: "t3".into(),
+        })
+        .unwrap();
+        let hi_gib = hi_res["projected_gguf_gib"].as_f64().unwrap();
+        assert!(hi_gib <= hi_target + 1e-9, "high-budget plan {hi_gib} exceeded {hi_target}");
+        let hi_pl: MuseFitq2Plan =
+            serde_json::from_str(&std::fs::read_to_string(&hi_plan_path).unwrap()).unwrap();
+        let promoted_ffn_or_q = (0..2usize)
+            .flat_map(|l| ["up_proj", "down_proj", "mlp_gate_proj", "q_proj"].into_iter().map(move |p| (l, p)))
+            .filter(|&(l, p)| matches!(hi_pl.trunk_fmt(l, p).unwrap(), MuseMatFormat::Q6K | MuseMatFormat::Q8_0))
+            .count();
+        assert!(
+            promoted_ffn_or_q >= 1,
+            "expected high-budget upward promotion of FFN/q_proj to Q6_K/Q8_0, counts={}",
+            hi_res["counts_by_format"]
+        );
+        // L01 up_proj has the highest FFN error (0.00035 vs 0.00015/0.00025), so it must be promoted!
+        assert!(
+            matches!(
+                hi_pl.trunk_fmt(1, "up_proj").unwrap(),
+                MuseMatFormat::Q6K | MuseMatFormat::Q8_0
+            ),
+            "hottest FFN tensor L01 up_proj should promote first, got {:?}",
+            hi_pl.trunk_fmt(1, "up_proj").unwrap()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

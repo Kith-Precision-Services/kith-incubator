@@ -1488,6 +1488,7 @@ pub(crate) fn tail_compute_ref_sup_in_on(
 
 /// Forward-only supervised CE + KL(`p_ref || p_cand`) evaluation for heldout scoring.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn tail_eval_ce_kl_on(
     cfg: &GlimmerConfig,
     start_layer: usize,

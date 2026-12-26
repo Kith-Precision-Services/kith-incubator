@@ -23,6 +23,7 @@ struct SplitParams {
     int L, kS_c, LG, LB, R, f_bits, is_q2, sc, delta, par0;
     float centre, unit;
     int has_cend;
+    int skip_fine;
 };
 
 
@@ -77,23 +78,41 @@ inline uint coarse_word_t(uint A, uint B) {
     return c;
 }
 
+inline threadgroup float* select_t_err_buf(threadgroup ulong* buf, threadgroup ushort* /*sbk*/) {
+    return (threadgroup float*)buf;
+}
+inline threadgroup float* select_t_err_buf(device ulong* /*buf*/, threadgroup ushort* sbk) {
+    return (threadgroup float*)sbk;
+}
+
 inline float lane_err_q(float xv, int q, float centre, float unit) {
     const float d = xv - (float(q) - centre) * unit;
     return d * d;
 }
 
-inline float step_err_exact(uint c, threadgroup const float* tab_err) {
+template <bool IS_Q2>
+inline float step_err_exact_t(uint c, threadgroup const float* tab_err) {
+    constexpr uint STRIDE = IS_Q2 ? 32u : 64u;
     const float e0 = tab_err[c & 0xFFu];
-    const float e1 = tab_err[64u + ((c >> 8) & 0xFFu)];
-    const float e2 = tab_err[128u + ((c >> 16) & 0xFFu)];
-    const float e3 = tab_err[192u + (c >> 24)];
+    const float e1 = tab_err[STRIDE + ((c >> 8) & 0xFFu)];
+    const float e2 = tab_err[2u * STRIDE + ((c >> 16) & 0xFFu)];
+    const float e3 = tab_err[3u * STRIDE + (c >> 24)];
     return ((e0 + e1) + e2) + e3;
 }
 
-inline float step_err_tail3(uint c, float e0, threadgroup const float* tab_err) {
-    const float e1 = tab_err[64u + ((c >> 8) & 0xFFu)];
-    const float e2 = tab_err[128u + ((c >> 16) & 0xFFu)];
-    const float e3 = tab_err[192u + (c >> 24)];
+template <bool IS_Q2>
+inline float step_err_tail3_t(uint c, float e0, threadgroup const float* tab_err) {
+    constexpr uint STRIDE = IS_Q2 ? 32u : 64u;
+    const float e1 = tab_err[STRIDE + ((c >> 8) & 0xFFu)];
+    const float e2 = tab_err[2u * STRIDE + ((c >> 16) & 0xFFu)];
+    const float e3 = tab_err[3u * STRIDE + (c >> 24)];
+    return ((e0 + e1) + e2) + e3;
+}
+
+inline float step_err_tail3_reg_q2(uint c, float e0, float reg_t1, float reg_t2, float reg_t3) {
+    const float e1 = simd_shuffle(reg_t1, ushort((c >> 8) & 0x1Fu));
+    const float e2 = simd_shuffle(reg_t2, ushort((c >> 16) & 0x1Fu));
+    const float e3 = simd_shuffle(reg_t3, ushort((c >> 24) & 0x1Fu));
     return ((e0 + e1) + e2) + e3;
 }
 
@@ -211,7 +230,7 @@ inline void warp_bitonic_sort64_u64(thread ulong& ka, thread ulong& kb, uint lan
     }
 }
 
-template <mem_flags BAR, typename PtrT>
+template <mem_flags BAR, uint NT_T, typename PtrT>
 inline void bitonic_fast_u32(PtrT keys, int m, int tid, uint lane) {
     if (m <= 1) return;
     if (m <= 32) {
@@ -221,7 +240,7 @@ inline void bitonic_fast_u32(PtrT keys, int m, int tid, uint lane) {
     }
     int P2 = 64;
     while (P2 < m) P2 <<= 1;
-    for (int i = tid; i < P2; i += int(NT)) {
+    for (int i = tid; i < P2; i += int(NT_T)) {
         uint v = (i < m) ? keys[i] : 0xFFFFFFFFu;
         for (ushort k2 = 2; k2 <= 16; k2 <<= 1) {
             const bool asc = (lane & k2) == 0u;
@@ -234,7 +253,7 @@ inline void bitonic_fast_u32(PtrT keys, int m, int tid, uint lane) {
     threadgroup_barrier(BAR);
     for (int k2 = 64; k2 <= P2; k2 <<= 1) {
         for (int j2 = k2 >> 1; j2 >= 32; j2 >>= 1) {
-            for (int i = tid; i < P2; i += int(NT)) {
+            for (int i = tid; i < P2; i += int(NT_T)) {
                 const int ix = i ^ j2;
                 if (ix > i) {
                     const uint A = keys[i], Bv = keys[ix];
@@ -243,7 +262,7 @@ inline void bitonic_fast_u32(PtrT keys, int m, int tid, uint lane) {
             }
             threadgroup_barrier(BAR);
         }
-        for (int i = tid; i < P2; i += int(NT)) {
+        for (int i = tid; i < P2; i += int(NT_T)) {
             uint v = keys[i];
             const bool asc = (i & k2) == 0;
             for (ushort j2 = 16; j2 > 0; j2 >>= 1) warp_bitonic_step_u32(v, lane, j2, asc);
@@ -253,7 +272,7 @@ inline void bitonic_fast_u32(PtrT keys, int m, int tid, uint lane) {
     }
 }
 
-template <mem_flags BAR, typename PtrT>
+template <mem_flags BAR, uint NT_T, typename PtrT>
 inline void bitonic_fast_u64(PtrT keys, int m, int tid, uint lane) {
     if (m <= 1) return;
     if (m <= 32) {
@@ -263,7 +282,7 @@ inline void bitonic_fast_u64(PtrT keys, int m, int tid, uint lane) {
     }
     int P2 = 64;
     while (P2 < m) P2 <<= 1;
-    for (int i = tid; i < P2; i += int(NT)) {
+    for (int i = tid; i < P2; i += int(NT_T)) {
         ulong v = (i < m) ? keys[i] : ~0ul;
         for (ushort k2 = 2; k2 <= 16; k2 <<= 1) {
             const bool asc = (lane & k2) == 0u;
@@ -276,7 +295,7 @@ inline void bitonic_fast_u64(PtrT keys, int m, int tid, uint lane) {
     threadgroup_barrier(BAR);
     for (int k2 = 64; k2 <= P2; k2 <<= 1) {
         for (int j2 = k2 >> 1; j2 >= 32; j2 >>= 1) {
-            for (int i = tid; i < P2; i += int(NT)) {
+            for (int i = tid; i < P2; i += int(NT_T)) {
                 const int ix = i ^ j2;
                 if (ix > i) {
                     const ulong A = keys[i], Bv = keys[ix];
@@ -285,7 +304,7 @@ inline void bitonic_fast_u64(PtrT keys, int m, int tid, uint lane) {
             }
             threadgroup_barrier(BAR);
         }
-        for (int i = tid; i < P2; i += int(NT)) {
+        for (int i = tid; i < P2; i += int(NT_T)) {
             ulong v = keys[i];
             const bool asc = (i & k2) == 0;
             for (ushort j2 = 16; j2 > 0; j2 >>= 1) warp_bitonic_step_u64(v, lane, j2, asc);
@@ -313,7 +332,7 @@ struct FastSmemQ3 {
 }; // Total = 28,100 B
 
 struct FastSmemQ2 {
-    float tab_err[256];       // 1024 B
+    float tab_err[128];       //  512 B (4 lanes x 32, cmax=30)
     float e0s[256];           // 1024 B
     uchar ro[256];            //  256 B
     atomic_uint hist[256];    // 1024 B
@@ -327,46 +346,82 @@ struct FastSmemQ2 {
     short j_slot[1024];       // 2048 B
     uint slotA[1024];         // 4096 B
     uint slotB[4];            //   16 B
-}; // Total = 24,020 B
+}; // Total = 23,508 B
 
 struct FastSmemQ3_512 {
-    ulong buf[2048];          // 16384 B on-chip candidate buffer!
-    float tab_err[256];       // 1024 B
-    float e0s[256];           // 1024 B
-    uchar ro[256];            //  256 B
-    atomic_uint hist[256];    // 1024 B
-    atomic_uint sci[32];      //  128 B
-    float scf[16];            //   64 B
-    uint bG[512];             // 2048 B
-    float bM[512];            // 2048 B
-    ushort sbk[512];          // 1024 B
-    ushort sst[514];          // 1028 B
-    ushort mem[512];          // 1024 B
-    short j_slot[512];        // 1024 B
-    uint slotA[512];          // 2048 B
-    uint slotB[512];          // 2048 B
-}; // Total = 15,812 B <= 16,384 B (2x M5 GPU residency!)
+    ulong buf[2048];          // 16384 B on-chip candidate buffer
+    float tab_err[256];       //  1024 B
+    float e0s[256];           //  1024 B
+    uchar ro[256];            //   256 B
+    atomic_uint hist[256];    //  1024 B
+    atomic_uint sci[32];      //   128 B
+    float scf[16];            //    64 B
+    uint bG[512];             //  2048 B
+    float bM[512];            //  2048 B
+    ushort sbk[512];          //  1024 B
+    ushort sst[514];          //  1028 B
+    ushort mem[512];          //  1024 B
+    short j_slot[512];        //  1024 B
+    uint slotA[512];          //  2048 B
+    uint slotB[512];          //  2048 B
+}; // Total = 32,196 B
 
 struct FastSmemQ2_512 {
-    ulong buf[2048];          // 16384 B on-chip candidate buffer!
-    float tab_err[256];       // 1024 B
-    float e0s[256];           // 1024 B
-    uchar ro[256];            //  256 B
-    atomic_uint hist[256];    // 1024 B
-    atomic_uint sci[32];      //  128 B
-    float scf[16];            //   64 B
-    uint bG[512];             // 2048 B
-    float bM[512];            // 2048 B
-    ushort sbk[512];          // 1024 B
-    ushort sst[514];          // 1028 B
-    ushort mem[512];          // 1024 B
-    short j_slot[512];        // 1024 B
-    uint slotA[512];          // 2048 B
-    uint slotB[4];            //   16 B
-}; // Total = 13,780 B <= 16,384 B (2x+ M5 GPU residency!)
+    ulong buf[2048];          // 16384 B on-chip candidate buffer
+    float tab_err[128];       //   512 B (4 lanes x 32, cmax=30)
+    float e0s[256];           //  1024 B
+    uchar ro[256];            //   256 B
+    atomic_uint hist[256];    //  1024 B
+    atomic_uint sci[32];      //   128 B
+    float scf[16];            //    64 B
+    uint bG[512];             //  2048 B
+    float bM[512];            //  2048 B
+    ushort sbk[512];          //  1024 B
+    ushort sst[514];          //  1028 B
+    ushort mem[512];          //  1024 B
+    short j_slot[512];        //  1024 B
+    uint slotA[512];          //  2048 B
+    uint slotB[4];            //    16 B
+}; // Total = 29,652 B (1 TG/core on 32 KiB SRAM)
+
+struct FastSmemQ2_256 {
+    ulong buf[1024];          //  8192 B on-chip candidate buffer
+    float tab_err[128];       //   512 B (4 lanes x 32, cmax=30)
+    float e0s[256];           //  1024 B
+    uchar ro[256];            //   256 B
+    atomic_uint hist[256];    //  1024 B
+    atomic_uint sci[32];      //   128 B
+    float scf[16];            //    64 B
+    uint bG[256];             //  1024 B
+    float bM[256];            //  1024 B
+    ushort sbk[256];          //   512 B
+    ushort sst[258];          //   516 B
+    ushort mem[256];          //   512 B
+    short j_slot[256];        //   512 B
+    uint slotA[256];          //  1024 B
+    uint slotB[1];            //     4 B
+}; // Total = 16,324 B <= 16,384 B (2 resident TGs/core on 32 KiB SRAM!)
+
+struct FastSmemQ2_128 {
+    ulong buf[512];           //  4096 B on-chip candidate buffer
+    float tab_err[128];       //   512 B (4 lanes x 32, cmax=30)
+    float e0s[256];           //  1024 B
+    uchar ro[256];            //   256 B
+    atomic_uint hist[256];    //  1024 B
+    atomic_uint sci[32];      //   128 B
+    float scf[16];            //    64 B
+    uint bG[256];             //  1024 B (256 slots needed by KSC==6 Step 2b symK table + Step 4 bin_off!)
+    float bM[128];            //   512 B
+    ushort sbk[128];          //   256 B
+    ushort sst[130];          //   260 B
+    ushort mem[128];          //   256 B
+    short j_slot[128];        //   256 B
+    uint slotA[128];          //   512 B
+    uint slotB[1];            //     4 B
+}; // Total = 10,184 B <= 10,922 B (3 resident TGs/core on 32 KiB SRAM!)
 
 
-template <bool IS_Q2, int KSC, bool ONCHIP_BUF, typename SmemT, typename BufU64Ptr, typename BufU32Ptr, typename BufU8Ptr>
+template <bool IS_Q2, int KSC, bool ONCHIP_BUF, uint NT_T, typename SmemT, typename BufU64Ptr, typename BufU32Ptr, typename BufU8Ptr>
 inline void pmsplit_fast_impl(
     threadgroup SmemT& sm,
     BufU64Ptr buf,
@@ -380,6 +435,7 @@ inline void pmsplit_fast_impl(
     constant SplitParams& p,
     int b, int tid, uint wid, uint lane) {
     if (b >= p.B) return;
+    constexpr uint NW_T = NT_T >> 5;
     constexpr int MAX_REG = ONCHIP_BUF ? 8 : 16;
     constexpr int R = 1 << KSC;
     constexpr uint SYM_MASK = uint(R - 1);
@@ -431,8 +487,34 @@ inline void pmsplit_fast_impl(
         const uint K0p = p.K0[ph];
         const uint K1p = IS_Q2 ? 0u : p.K1[ph];
 
-        // 1. Build tab_err[4 x 64] + per-lane min errors emin[0..3]
-        {
+        // 1. Build tab_err (4 x 32 for IS_Q2, 4 x 64 for Q3) + per-lane min errors emin[0..3]
+        if (IS_Q2) {
+            if (tid < 128) {
+                const int v = tid >> 5;
+                const int cv = tid & 31;
+                float best_e = QINF;
+                if (cv <= cmax) {
+                    const float xv = xs[4 * t + v];
+                    const int base_q = p.sc * cv;
+                    for (int f = 0; f < nf; f++) {
+                        const float e = lane_err_q(xv, base_q + p.delta * f, p.centre, p.unit);
+                        if (e < best_e) best_e = e;
+                    }
+                }
+                tab_err[tid] = best_e;
+                const float wmin = simd_min(best_e);
+                if (lane == 0) scf[v] = wmin;
+            }
+            for (int hi = tid; hi < int(NBIN); hi += int(NT_T)) {
+                atomic_store_explicit(&hist[hi], 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                float e0123 = scf[0] + scf[1]; e0123 += scf[2]; e0123 += scf[3];
+                scf[4] = e0123;
+                atomic_store_explicit(&sci[1], 0u, memory_order_relaxed);
+            }
+        } else {
             const int v = tid >> 6;
             const int cv = tid & 63;
             float best_e = QINF;
@@ -448,18 +530,17 @@ inline void pmsplit_fast_impl(
             const float wmin = simd_min(best_e);
             if (lane == 0) scf[8 + wid] = wmin;
             atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (tid == 0) {
-            const float em0 = min(scf[8], scf[9]);
-            const float em1 = min(scf[10], scf[11]);
-            const float em2 = min(scf[12], scf[13]);
-            const float em3 = min(scf[14], scf[15]);
-            scf[0] = em0; scf[1] = em1; scf[2] = em2; scf[3] = em3;
-            float e0123 = em0 + em1; e0123 += em2; e0123 += em3;
-            scf[4] = e0123;
-            atomic_store_explicit(&sci[1], 0u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0) {
+                const float em0 = min(scf[8], scf[9]);
+                const float em1 = min(scf[10], scf[11]);
+                const float em2 = min(scf[12], scf[13]);
+                const float em3 = min(scf[14], scf[15]);
+                scf[0] = em0; scf[1] = em1; scf[2] = em2; scf[3] = em3;
+                float e0123 = em0 + em1; e0123 += em2; e0123 += em3;
+                scf[4] = e0123;
+                atomic_store_explicit(&sci[1], 0u, memory_order_relaxed);
+            }
         }
 
         // 2. Group current beam via 256-bin bucket-radix sort on u32 bkeys32 = (bk << 12) | j + parallel slot build
@@ -477,23 +558,25 @@ inline void pmsplit_fast_impl(
             }
         } else {
             BufU32Ptr bkeys32 = (BufU32Ptr)buf;
-            if (Kcur <= 64) {
-                for (int j = tid; j < Kcur; j += int(NT)) {
+            if (Kcur <= 64 || NT_T == 128u) {
+                for (int j = tid; j < Kcur; j += int(NT_T)) {
                     bkeys32[j] = ((bG[j] & p.maskB) << 12) | uint(j);
                     j_slot[j] = short(-1);
                 }
                 threadgroup_barrier(BUF_TG_BAR);
-                bitonic_fast_u32<BUF_BAR>(bkeys32, Kcur, tid, lane);
+                bitonic_fast_u32<BUF_BAR, NT_T>(bkeys32, Kcur, tid, lane);
             } else {
-                // 256-bin bucket-radix sort using symK/e0s as bin_cnt/bin_off/bin_cur!
+                // 256-bin bucket-radix sort (NT_T == 256); for KSC==6, hist is unused in Step 2b!
                 threadgroup atomic_uint* bin_cnt = (threadgroup atomic_uint*)slotA;
-                threadgroup uint* bin_off = (sizeof(sm.slotA) >= 2048) ? (((threadgroup uint*)slotA) + 256) : slotB;
+                threadgroup uint* bin_off = (sizeof(sm.slotA) >= 2048)
+                    ? (((threadgroup uint*)slotA) + 256)
+                    : ((KSC == 6) ? (threadgroup uint*)hist : slotB);
                 threadgroup atomic_uint* bin_cur = (threadgroup atomic_uint*)e0s;
                 const int bk_shift = (p.LB > 8) ? (p.LB - 8) : 0;
                 atomic_store_explicit(&bin_cnt[tid], 0u, memory_order_relaxed);
-                for (int j = tid; j < Kcur; j += int(NT)) j_slot[j] = short(-1);
+                for (int j = tid; j < Kcur; j += int(NT_T)) j_slot[j] = short(-1);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (int j = tid; j < Kcur; j += int(NT)) {
+                for (int j = tid; j < Kcur; j += int(NT_T)) {
                     const uint bk = bG[j] & p.maskB;
                     atomic_fetch_add_explicit(&bin_cnt[bk >> bk_shift], 1u, memory_order_relaxed);
                 }
@@ -506,11 +589,11 @@ inline void pmsplit_fast_impl(
                     if (lane == 0) atomic_store_explicit(&sci[24 + wid], w_mx, memory_order_relaxed);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (wid == 0) {
-                        const uint ws = (lane < NW) ? atomic_load_explicit(&sci[16 + lane], memory_order_relaxed) : 0u;
-                        const uint wx = (lane < NW) ? atomic_load_explicit(&sci[24 + lane], memory_order_relaxed) : 0u;
+                        const uint ws = (lane < NW_T) ? atomic_load_explicit(&sci[16 + lane], memory_order_relaxed) : 0u;
+                        const uint wx = (lane < NW_T) ? atomic_load_explicit(&sci[24 + lane], memory_order_relaxed) : 0u;
                         const uint wex = simd_prefix_exclusive_sum(ws);
                         const uint gmx = simd_max(wx);
-                        if (lane < NW) atomic_store_explicit(&sci[16 + lane], wex, memory_order_relaxed);
+                        if (lane < NW_T) atomic_store_explicit(&sci[16 + lane], wex, memory_order_relaxed);
                         if (lane == 0) atomic_store_explicit(&sci[15], gmx, memory_order_relaxed);
                     }
                     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -519,7 +602,7 @@ inline void pmsplit_fast_impl(
                     atomic_store_explicit(&bin_cur[tid], off_v, memory_order_relaxed);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                for (int j = tid; j < Kcur; j += int(NT)) {
+                for (int j = tid; j < Kcur; j += int(NT_T)) {
                     const uint bk = bG[j] & p.maskB;
                     const uint pos = atomic_fetch_add_explicit(&bin_cur[bk >> bk_shift], 1u, memory_order_relaxed);
                     bkeys32[pos] = (bk << 12) | uint(j);
@@ -527,7 +610,6 @@ inline void pmsplit_fast_impl(
                 threadgroup_barrier(BUF_TG_BAR);
                 const uint mx = atomic_load_explicit(&sci[15], memory_order_relaxed);
                 if (mx <= 64u) {
-                    // 1-step parallel thread-per-bin for all bins with cnt_b <= 4 (most bins at K=512/1024!)
                     {
                         const int cnt_t = int(atomic_load_explicit(&bin_cnt[tid], memory_order_relaxed));
                         if (cnt_t >= 2 && cnt_t <= 8) {
@@ -535,7 +617,7 @@ inline void pmsplit_fast_impl(
                         }
                     }
                     if (mx > 8u) {
-                        for (int bi = int(wid); bi < int(NBIN); bi += int(NW)) {
+                        for (int bi = int(wid); bi < int(NBIN); bi += int(NW_T)) {
                             const int cnt_b = int(atomic_load_explicit(&bin_cnt[bi], memory_order_relaxed));
                             if (cnt_b <= 8) continue;
                             BufU32Ptr ptr = bkeys32 + bin_off[bi];
@@ -552,13 +634,13 @@ inline void pmsplit_fast_impl(
                     }
                     threadgroup_barrier(BUF_BAR);
                 } else {
-                    bitonic_fast_u32<BUF_BAR>(bkeys32, Kcur, tid, lane);
+                    bitonic_fast_u32<BUF_BAR, NT_T>(bkeys32, Kcur, tid, lane);
                 }
             }
 
-            // Parallel slot build (4 chunks of 256)
+            // Parallel slot build
             int ns_base = 0;
-            for (int base = 0; base < Kcur; base += int(NT)) {
+            for (int base = 0; base < Kcur; base += int(NT_T)) {
                 const int i = base + tid;
                 bool is_new = false;
                 uint bk = 0;
@@ -578,10 +660,10 @@ inline void pmsplit_fast_impl(
                 if (lane == 0) atomic_store_explicit(&sci[16 + wid], popcount(bm), memory_order_relaxed);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (wid == 0) {
-                    const uint v = (lane < NW) ? atomic_load_explicit(&sci[16 + lane], memory_order_relaxed) : 0u;
+                    const uint v = (lane < NW_T) ? atomic_load_explicit(&sci[16 + lane], memory_order_relaxed) : 0u;
                     const uint excl = simd_prefix_exclusive_sum(v);
-                    if (lane < NW) atomic_store_explicit(&sci[16 + lane], uint(ns_base) + excl, memory_order_relaxed);
-                    if (lane == NW - 1) atomic_store_explicit(&sci[1], uint(ns_base) + excl + v, memory_order_relaxed);
+                    if (lane < NW_T) atomic_store_explicit(&sci[16 + lane], uint(ns_base) + excl, memory_order_relaxed);
+                    if (lane == NW_T - 1u) atomic_store_explicit(&sci[1], uint(ns_base) + excl + v, memory_order_relaxed);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (is_new) {
@@ -591,7 +673,7 @@ inline void pmsplit_fast_impl(
                     j_slot[j_val] = short(s);
                 }
                 ns_base = int(atomic_load_explicit(&sci[1], memory_order_relaxed));
-                if (base + int(NT) < Kcur) threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (base + int(NT_T) < Kcur) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             if (tid == 0) sst[ns_base] = ushort(Kcur);
         }
@@ -678,7 +760,7 @@ inline void pmsplit_fast_impl(
             if (small_step) {
                 scf[7] = QINF;
             } else {
-                const float tmul_use = (KSC == 8) ? 2.3f : 2.5f;
+                const float tmul_use = (KSC == 8) ? 2.3f : ((BUF <= 1024) ? 1.85f : 2.5f);
                 const float sp = max(scf[6] * tmul_use, max(1e-4f, base_f * 1e-6f));
                 float T0 = base_f + sp;
                 if (!(T0 > base_f)) T0 = u2f(min(u_base_step + 1u, 0x7F800000u));
@@ -689,13 +771,21 @@ inline void pmsplit_fast_impl(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        const float reg_t1 = IS_Q2 ? tab_err[32u + lane] : 0.0f;
+        const float reg_t2 = IS_Q2 ? tab_err[64u + lane] : 0.0f;
+        const float reg_t3 = IS_Q2 ? tab_err[96u + lane] : 0.0f;
+
         int n_collected = 0;
         for (int pass = 0; pass < 24; pass++) {
             const float T = scf[7];
             const uint u_T0 = fkey(T);
             const bool use_l46 = (T < QINF) && (u_T0 > u_base_step + 256u);
             const int sh_l46 = use_l46 ? hist_shift(u_T0 - u_base_step) : 0;
-            if (use_l46) atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+            if (use_l46) {
+                for (int hi = tid; hi < int(NBIN); hi += int(NT_T)) {
+                    atomic_store_explicit(&hist[hi], 0u, memory_order_relaxed);
+                }
+            }
             if (tid == 0) {
                 atomic_store_explicit(&sci[2], 0u, memory_order_relaxed); // cnt
                 atomic_store_explicit(&sci[3], 0u, memory_order_relaxed); // j cursor
@@ -705,7 +795,7 @@ inline void pmsplit_fast_impl(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            const int j_chunk = (Kcur >= 256) ? 8 : 1;
+            const int j_chunk = (NT_T == 128u || BUF <= 1024) ? ((Kcur >= 64) ? 4 : 1) : ((Kcur >= 256) ? 8 : 1);
             const int cap_tot = 2 * BUF;
 
             while (true) {
@@ -765,32 +855,37 @@ inline void pmsplit_fast_impl(
                                     ca = coarse_word_t<false>(sA + ka.x, sB + ka.y);
                                     cb = coarse_word_t<false>(sA + kb.x, sB + kb.y);
                                 }
-                                const float e1a = tab_err[64u + ((ca >> 8) & 0xFFu)];
-                                const float e1b = tab_err[64u + ((cb >> 8) & 0xFFu)];
-                                const float e2a = tab_err[128u + ((ca >> 16) & 0xFFu)];
-                                const float e2b = tab_err[128u + ((cb >> 16) & 0xFFu)];
-                                const float e3a = tab_err[192u + (ca >> 24)];
-                                const float e3b = tab_err[192u + (cb >> 24)];
-                                csta = m_min + (((e0a + e1a) + e2a) + e3a);
-                                cstb = m_min + (((e0b + e1b) + e2b) + e3b);
+                                if (IS_Q2) {
+                                    csta = m_min + step_err_tail3_reg_q2(ca, e0a, reg_t1, reg_t2, reg_t3);
+                                    cstb = m_min + step_err_tail3_reg_q2(cb, e0b, reg_t1, reg_t2, reg_t3);
+                                } else {
+                                    const float e1a = tab_err[64u + ((ca >> 8) & 0xFFu)];
+                                    const float e1b = tab_err[64u + ((cb >> 8) & 0xFFu)];
+                                    const float e2a = tab_err[128u + ((ca >> 16) & 0xFFu)];
+                                    const float e2b = tab_err[128u + ((cb >> 16) & 0xFFu)];
+                                    const float e3a = tab_err[192u + (ca >> 24)];
+                                    const float e3b = tab_err[192u + (cb >> 24)];
+                                    csta = m_min + (((e0a + e1a) + e2a) + e3a);
+                                    cstb = m_min + (((e0b + e1b) + e2b) + e3b);
+                                }
                                 ha = (csta < T_work);
                                 hb = (cstb < T_work);
                             } else if (do_b) {
                                 const float e0a = e0s[ia];
                                 const uint ca = IS_Q2 ? coarse_word_t<true>(sA + bG[ia], 0u) : coarse_word_t<false>(sA + symK[ia].x, sB + symK[ia].y);
-                                csta = m_min + step_err_tail3(ca, e0a, tab_err);
+                                csta = m_min + (IS_Q2 ? step_err_tail3_reg_q2(ca, e0a, reg_t1, reg_t2, reg_t3) : step_err_tail3_t<false>(ca, e0a, tab_err));
                                 ha = (csta < T_work);
                                 const float e0b = e0s[ib];
                                 if (e0b < e0_cap) {
                                     const uint cb = IS_Q2 ? coarse_word_t<true>(sA + bG[ib], 0u) : coarse_word_t<false>(sA + symK[ib].x, sB + symK[ib].y);
-                                    cstb = m_min + step_err_tail3(cb, e0b, tab_err);
+                                    cstb = m_min + step_err_tail3_t<IS_Q2>(cb, e0b, tab_err);
                                     hb = (cstb < T_work);
                                 }
                             } else {
                                 const float e0a = e0s[ia];
                                 if (e0a < e0_cap) {
                                     const uint ca = IS_Q2 ? coarse_word_t<true>(sA + bG[ia], 0u) : coarse_word_t<false>(sA + symK[ia].x, sB + symK[ia].y);
-                                    csta = m_min + step_err_tail3(ca, e0a, tab_err);
+                                    csta = m_min + step_err_tail3_t<IS_Q2>(ca, e0a, tab_err);
                                     ha = (csta < T_work);
                                 }
                             }
@@ -891,7 +986,7 @@ inline void pmsplit_fast_impl(
                                         const float M = bM[pj];
                                         if (M + e0_em > best) break;
                                         const uint c = coarse_word_t<IS_Q2>(slotA[m] + skx, IS_Q2 ? 0u : (slotB[m] + sky));
-                                        const float cst = M + step_err_tail3(c, e0v, tab_err);
+                                        const float cst = M + step_err_tail3_t<IS_Q2>(c, e0v, tab_err);
                                         if (cst < best || (cst == best && pj < best_pj)) { best = cst; best_pj = pj; }
                                     }
                                 }
@@ -938,11 +1033,13 @@ inline void pmsplit_fast_impl(
                 bool resolved = false;
                 for (int gi = 0; gi < 6 && g_lo + 1u < g_hi; gi++) {
                     const int sh = hist_shift(g_hi - g_lo);
-                    atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                    for (int hi = tid; hi < int(NBIN); hi += int(NT_T)) {
+                        atomic_store_explicit(&hist[hi], 0u, memory_order_relaxed);
+                    }
                     if (tid == 0) atomic_store_explicit(&sci[9], 0u, memory_order_relaxed);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     uint nlt = 0;
-                    for (int i = tid; i < cnt; i += int(NT)) {
+                    for (int i = tid; i < cnt; i += int(NT_T)) {
                         const ulong kv = (i < BUF) ? buf[i] : my_spill[i - BUF];
                         const uint uc = uint(kv >> 32);
                         if (uc < g_hi) {
@@ -986,9 +1083,9 @@ inline void pmsplit_fast_impl(
                         ulong k_reg[MAX_REG];
                         uint km = 0u;
                         const int n_buf = min(cnt, BUF);
-                        const int n_reg = (n_buf + int(NT) - 1) / int(NT);
+                        const int n_reg = (n_buf + int(NT_T) - 1) / int(NT_T);
                         for (int r = 0; r < n_reg && r < MAX_REG; r++) {
-                            const int idx = r * int(NT) + tid;
+                            const int idx = r * int(NT_T) + tid;
                             if (idx < n_buf) {
                                 const ulong kv = buf[idx];
                                 k_reg[r] = kv;
@@ -1008,7 +1105,7 @@ inline void pmsplit_fast_impl(
                                 if (keep) buf[bw + popcount(bm & ((1u << lane) - 1u))] = k_reg[r];
                             }
                         }
-                        for (int i0 = BUF; i0 < cnt; i0 += int(NT)) {
+                        for (int i0 = BUF; i0 < cnt; i0 += int(NT_T)) {
                             const int idx = i0 + tid;
                             ulong kv = 0ul;
                             bool keep = false;
@@ -1062,14 +1159,16 @@ inline void pmsplit_fast_impl(
                     atomic_store_explicit(&sci[6], min(old_hi, u_Tfinal), memory_order_relaxed);
                     atomic_store_explicit(&sci[9], 0u, memory_order_relaxed);
                 }
-                atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
+                for (int hi = tid; hi < int(NBIN); hi += int(NT_T)) {
+                    atomic_store_explicit(&hist[hi], 0u, memory_order_relaxed);
+                }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 const uint u_lo_b = atomic_load_explicit(&sci[5], memory_order_relaxed);
                 const uint u_hi_b = atomic_load_explicit(&sci[6], memory_order_relaxed);
                 const float T_hi_f = u2f(u_hi_b);
                 if (u_lo_b + 1u < u_hi_b) {
                     const int sh_u = hist_shift(u_hi_b - u_lo_b);
-                    for (int sl = int(wid); sl < nslots; sl += int(NW)) {
+                    for (int sl = int(wid); sl < nslots; sl += int(NW_T)) {
                         const uint bk = uint(sbk[sl]);
                         const int m0 = int(sst[sl]), m1 = int(sst[sl + 1]);
                         const float m_min = bM[mem[m0]];
@@ -1093,7 +1192,7 @@ inline void pmsplit_fast_impl(
                                 const float M = bM[mem[m]];
                                 if (M + lbv >= best) break;
                                 const uint c = coarse_word_t<IS_Q2>(slotA[m] + skx, IS_Q2 ? 0u : (slotB[m] + sky));
-                                const float cst = M + step_err_tail3(c, e0v, tab_err);
+                                const float cst = M + step_err_tail3_t<IS_Q2>(c, e0v, tab_err);
                                 if (cst < best) best = cst;
                             }
                             if (best < T_hi_f) {
@@ -1139,7 +1238,7 @@ inline void pmsplit_fast_impl(
                 for (int sl = 0; sl < nslots; sl++) {
                     const uint bk = uint(sbk[sl]);
                     const int m0 = int(sst[sl]), m1 = int(sst[sl + 1]);
-                    for (int sym_v = tid; sym_v < R; sym_v += int(NT)) {
+                    for (int sym_v = tid; sym_v < R; sym_v += int(NT_T)) {
                         const uint u = (bk << KSC) | uint(sym_v);
                         bool ok = true;
                         if (end_exact && u != end_u) ok = false;
@@ -1152,7 +1251,7 @@ inline void pmsplit_fast_impl(
                             for (int m = m0; m < m1; m++) {
                                 const int pj = int(mem[m]);
                                 const uint c = coarse_word_t<IS_Q2>(slotA[m] + sK0, IS_Q2 ? 0u : (slotB[m] + sK1));
-                                const float cst = bM[pj] + step_err_exact(c, tab_err);
+                                const float cst = bM[pj] + step_err_exact_t<IS_Q2>(c, tab_err);
                                 if (cst < best || (cst == best && pj < best_pj)) { best = cst; best_pj = pj; }
                             }
                         }
@@ -1188,7 +1287,7 @@ inline void pmsplit_fast_impl(
                                     for (int m = m0; m < m1; m++) {
                                         const int pj = int(mem[m]);
                                         const uint c = coarse_word_t<IS_Q2>(slotA[m] + sK0, IS_Q2 ? 0u : (slotB[m] + sK1));
-                                        const float cst = bM[pj] + step_err_exact(c, tab_err);
+                                        const float cst = bM[pj] + step_err_exact_t<IS_Q2>(c, tab_err);
                                         if (cst < best || (cst == best && pj < best_pj)) { best = cst; best_pj = pj; }
                                     }
                                     hit = (fkey(best) == u_lo);
@@ -1214,17 +1313,19 @@ inline void pmsplit_fast_impl(
 
         // 4. Fast 256-bin bucket-radix top-K selection + exact ascending sort of buf[0..n_collected)!
         if (n_collected <= 64) {
-            bitonic_fast_u64<BUF_BAR>(buf, n_collected, tid, lane);
+            bitonic_fast_u64<BUF_BAR, NT_T>(buf, n_collected, tid, lane);
         } else {
             threadgroup atomic_uint* bin_cnt = hist;
-            threadgroup uint* bin_off = (threadgroup uint*)j_slot;
+            threadgroup uint* bin_off = (IS_Q2 && KSC == 6)
+                ? (threadgroup uint*)bG
+                : ((sizeof(sm.j_slot) >= 1024) ? (threadgroup uint*)j_slot : (threadgroup uint*)slotA);
             threadgroup atomic_uint* bin_cur = (threadgroup atomic_uint*)e0s;
 
             ulong k_reg[MAX_REG];
             uint l_min = 0x7F800000u, l_max = 0u;
-            const int n_reg = (n_collected + int(NT) - 1) / int(NT);
+            const int n_reg = (n_collected + int(NT_T) - 1) / int(NT_T);
             for (int r = 0; r < n_reg && r < MAX_REG; r++) {
-                const int idx = r * int(NT) + tid;
+                const int idx = r * int(NT_T) + tid;
                 if (idx < n_collected) {
                     const ulong kv = buf[idx];
                     k_reg[r] = kv;
@@ -1239,11 +1340,13 @@ inline void pmsplit_fast_impl(
                 atomic_store_explicit(&sci[16 + wid], l_min, memory_order_relaxed);
                 atomic_store_explicit(&sci[24 + wid], l_max, memory_order_relaxed);
             }
-            atomic_store_explicit(&bin_cnt[tid], 0u, memory_order_relaxed);
+            for (int hi = tid; hi < int(NBIN); hi += int(NT_T)) {
+                atomic_store_explicit(&bin_cnt[hi], 0u, memory_order_relaxed);
+            }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             if (wid == 0) {
-                uint mn = (lane < NW) ? atomic_load_explicit(&sci[16 + lane], memory_order_relaxed) : 0x7F800000u;
-                uint mx = (lane < NW) ? atomic_load_explicit(&sci[24 + lane], memory_order_relaxed) : 0u;
+                uint mn = (lane < NW_T) ? atomic_load_explicit(&sci[16 + lane], memory_order_relaxed) : 0x7F800000u;
+                uint mx = (lane < NW_T) ? atomic_load_explicit(&sci[24 + lane], memory_order_relaxed) : 0u;
                 mn = simd_min(mn); mx = simd_max(mx);
                 if (lane == 0) {
                     atomic_store_explicit(&sci[16], mn, memory_order_relaxed);
@@ -1254,17 +1357,64 @@ inline void pmsplit_fast_impl(
             const uint umin = atomic_load_explicit(&sci[16], memory_order_relaxed);
             const uint umax = atomic_load_explicit(&sci[17], memory_order_relaxed);
             if (umin == umax) {
-                bitonic_fast_u64<BUF_BAR>(buf, n_collected, tid, lane);
+                bitonic_fast_u64<BUF_BAR, NT_T>(buf, n_collected, tid, lane);
             } else {
                 const int sh = hist_shift(umax - umin);
                 for (int r = 0; r < n_reg && r < MAX_REG; r++) {
-                    if (r * int(NT) + tid < n_collected) {
+                    if (r * int(NT_T) + tid < n_collected) {
                         const uint b_i = (uint(k_reg[r] >> 32) - umin) >> sh;
                         atomic_fetch_add_explicit(&bin_cnt[min(b_i, NBIN - 1u)], 1u, memory_order_relaxed);
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                {
+                if (NT_T == 128u) {
+                    const uint c0 = atomic_load_explicit(&bin_cnt[2u * uint(tid)], memory_order_relaxed);
+                    const uint c1 = atomic_load_explicit(&bin_cnt[2u * uint(tid) + 1u], memory_order_relaxed);
+                    const uint csum = c0 + c1;
+                    const uint ex_my = simd_prefix_exclusive_sum(csum);
+                    const uint w_mx = simd_max(max(c0, c1));
+                    if (lane == 31) atomic_store_explicit(&sci[16 + wid], ex_my + csum, memory_order_relaxed);
+                    if (lane == 0) atomic_store_explicit(&sci[24 + wid], w_mx, memory_order_relaxed);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (wid == 0) {
+                        const uint ws = (lane < NW_T) ? atomic_load_explicit(&sci[16 + lane], memory_order_relaxed) : 0u;
+                        const uint wex = simd_prefix_exclusive_sum(ws);
+                        const uint winc = wex + ws;
+                        if (lane < NW_T) atomic_store_explicit(&sci[16 + lane], wex, memory_order_relaxed);
+                        const uint wb = simd_ballot_u32(lane < NW_T && int(winc) >= K);
+                        const uint ew = wb ? ctz(wb) : (NW_T - 1u);
+                        if (lane == 0) {
+                            atomic_store_explicit(&sci[7], NBIN - 1u, memory_order_relaxed);
+                            atomic_store_explicit(&sci[14], ew, memory_order_relaxed);
+                        }
+                        const uint wx = (lane < ew) ? atomic_load_explicit(&sci[24 + lane], memory_order_relaxed) : 0u;
+                        const uint pmx = simd_max(wx);
+                        if (lane == 0) atomic_store_explicit(&sci[15], pmx, memory_order_relaxed);
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    const uint wbase = atomic_load_explicit(&sci[16 + wid], memory_order_relaxed);
+                    const uint off0 = wbase + ex_my;
+                    const uint off1 = off0 + c0;
+                    bin_off[2u * uint(tid)] = off0;
+                    bin_off[2u * uint(tid) + 1u] = off1;
+                    atomic_store_explicit(&bin_cur[2u * uint(tid)], off0, memory_order_relaxed);
+                    atomic_store_explicit(&bin_cur[2u * uint(tid) + 1u], off1, memory_order_relaxed);
+                    const uint ew = atomic_load_explicit(&sci[14], memory_order_relaxed);
+                    if (wid == ew) {
+                        const uint hb = simd_ballot_u32(int(off1 + c1) >= K);
+                        const uint lh = hb ? ctz(hb) : 31u;
+                        const bool hit0 = (int(off0 + c0) >= K);
+                        const uint my_c_lim = (lane < lh) ? max(c0, c1) : ((lane == lh) ? (hit0 ? c0 : max(c0, c1)) : 0u);
+                        const uint emx = simd_max(my_c_lim);
+                        if (lane == lh) {
+                            const uint eb_v = hit0 ? (2u * uint(tid)) : (2u * uint(tid) + 1u);
+                            const uint cle_v = hit0 ? (off0 + c0) : (off1 + c1);
+                            atomic_store_explicit(&sci[7], eb_v, memory_order_relaxed);
+                            atomic_store_explicit(&sci[8], cle_v, memory_order_relaxed);
+                            atomic_fetch_max_explicit(&sci[15], emx, memory_order_relaxed);
+                        }
+                    }
+                } else {
                     const uint c_my = atomic_load_explicit(&bin_cnt[tid], memory_order_relaxed);
                     const uint ex_my = simd_prefix_exclusive_sum(c_my);
                     const uint w_mx = simd_max(c_my);
@@ -1272,17 +1422,16 @@ inline void pmsplit_fast_impl(
                     if (lane == 0) atomic_store_explicit(&sci[24 + wid], w_mx, memory_order_relaxed);
                     threadgroup_barrier(mem_flags::mem_threadgroup);
                     if (wid == 0) {
-                        const uint ws = (lane < NW) ? atomic_load_explicit(&sci[16 + lane], memory_order_relaxed) : 0u;
+                        const uint ws = (lane < NW_T) ? atomic_load_explicit(&sci[16 + lane], memory_order_relaxed) : 0u;
                         const uint wex = simd_prefix_exclusive_sum(ws);
                         const uint winc = wex + ws;
-                        if (lane < NW) atomic_store_explicit(&sci[16 + lane], wex, memory_order_relaxed);
-                        const uint wb = simd_ballot_u32(lane < NW && int(winc) >= K);
-                        const uint ew = wb ? ctz(wb) : (NW - 1u);
+                        if (lane < NW_T) atomic_store_explicit(&sci[16 + lane], wex, memory_order_relaxed);
+                        const uint wb = simd_ballot_u32(lane < NW_T && int(winc) >= K);
+                        const uint ew = wb ? ctz(wb) : (NW_T - 1u);
                         if (lane == 0) {
                             atomic_store_explicit(&sci[7], NBIN - 1u, memory_order_relaxed);
                             atomic_store_explicit(&sci[14], ew, memory_order_relaxed);
                         }
-                        // Max across warps strictly before ew
                         const uint wx = (lane < ew) ? atomic_load_explicit(&sci[24 + lane], memory_order_relaxed) : 0u;
                         const uint pmx = simd_max(wx);
                         if (lane == 0) atomic_store_explicit(&sci[15], pmx, memory_order_relaxed);
@@ -1309,7 +1458,7 @@ inline void pmsplit_fast_impl(
                 const int cnt_le = int(atomic_load_explicit(&sci[8], memory_order_relaxed));
                 const uint mx = atomic_load_explicit(&sci[15], memory_order_relaxed);
                 for (int r = 0; r < n_reg && r < MAX_REG; r++) {
-                    if (r * int(NT) + tid < n_collected) {
+                    if (r * int(NT_T) + tid < n_collected) {
                         const uint b_i = min((uint(k_reg[r] >> 32) - umin) >> sh, NBIN - 1u);
                         if (b_i <= eb) {
                             const uint pos = atomic_fetch_add_explicit(&bin_cur[b_i], 1u, memory_order_relaxed);
@@ -1319,14 +1468,14 @@ inline void pmsplit_fast_impl(
                 }
                 threadgroup_barrier(BUF_BAR);
                 if (mx <= 64u) {
-                    if (uint(tid) <= eb) {
-                        const int cnt_t = int(atomic_load_explicit(&bin_cnt[tid], memory_order_relaxed));
+                    for (uint bi = uint(tid); bi <= eb; bi += NT_T) {
+                        const int cnt_t = int(atomic_load_explicit(&bin_cnt[bi], memory_order_relaxed));
                         if (cnt_t >= 2 && cnt_t <= 8) {
-                            sort_small8<ulong>(buf + bin_off[tid], cnt_t);
+                            sort_small8<ulong>(buf + bin_off[bi], cnt_t);
                         }
                     }
                     if (mx > 8u) {
-                        for (uint bi = wid; bi <= eb; bi += NW) {
+                        for (uint bi = wid; bi <= eb; bi += NW_T) {
                             const int cnt_b = int(atomic_load_explicit(&bin_cnt[bi], memory_order_relaxed));
                             if (cnt_b <= 8) continue;
                             BufU64Ptr ptr = buf + bin_off[bi];
@@ -1343,7 +1492,7 @@ inline void pmsplit_fast_impl(
                     }
                     threadgroup_barrier(BUF_BAR);
                 } else {
-                    bitonic_fast_u64<BUF_BAR>(buf, cnt_le, tid, lane);
+                    bitonic_fast_u64<BUF_BAR, NT_T>(buf, cnt_le, tid, lane);
                 }
             }
         }
@@ -1352,7 +1501,7 @@ inline void pmsplit_fast_impl(
         const int Knew = min(n_collected, K);
         const ulong step_off = (ulong(t) * ulong(K));
         if (KSC == 6) {
-            for (int j = tid; j < Knew; j += int(NT)) {
+            for (int j = tid; j < Knew; j += int(NT_T)) {
                 const ulong kv = buf[j];
                 const uint lo32 = uint(kv & 0xFFFFFFFFul);
                 const uint best_j = lo32 & 0xFFFu;
@@ -1362,7 +1511,7 @@ inline void pmsplit_fast_impl(
                 bM[j] = u2f(uint(kv >> 32));
             }
         } else {
-            for (int j = tid; j < Knew; j += int(NT)) {
+            for (int j = tid; j < Knew; j += int(NT_T)) {
                 const ulong kv = buf[j];
                 const uint u = uint(kv & 0xFFFFFFFFul);
                 const uint bk = u >> KSC;
@@ -1380,7 +1529,7 @@ inline void pmsplit_fast_impl(
                     float best_c = QINF;
                     for (int m = m0; m < m1; m++) {
                         const uint c = coarse_word_t<IS_Q2>(slotA[m] + sK0, IS_Q2 ? 0u : (slotB[m] + sK1));
-                        const float cst = bM[mem[m]] + step_err_exact(c, tab_err);
+                        const float cst = bM[mem[m]] + step_err_exact_t<IS_Q2>(c, tab_err);
                         const int pj = int(mem[m]);
                         if (cst < best_c || (cst == best_c && pj < best_j)) { best_c = cst; best_j = pj; }
                     }
@@ -1388,7 +1537,7 @@ inline void pmsplit_fast_impl(
                 bt_tbl[step_off + ulong(j)] = (uint(best_j) << 8) | sym;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (int j = tid; j < Knew; j += int(NT)) {
+            for (int j = tid; j < Knew; j += int(NT_T)) {
                 const ulong kv = buf[j];
                 bG[j] = uint(kv & 0xFFFFFFFFul);
                 bM[j] = u2f(uint(kv >> 32));
@@ -1404,7 +1553,7 @@ inline void pmsplit_fast_impl(
     // 6. Finalize (fused 4-step tail closure or standard backtrack) + exact fine-bit reconstruction
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     BufU32Ptr us_out = (BufU32Ptr)buf;
-    BufU8Ptr syms_out = ((BufU8Ptr)buf) + 8192;
+    BufU8Ptr syms_out = ((BufU8Ptr)buf) + 512;
 
     if (fused_close) {
         const int t0 = n - 4;
@@ -1418,32 +1567,55 @@ inline void pmsplit_fast_impl(
         const uint K0_2 = p.K0[(t0 + 2 + p.par0) & 3], K1_2 = IS_Q2 ? 0u : p.K1[(t0 + 2 + p.par0) & 3];
         const uint K0_3 = p.K0[(t0 + 3 + p.par0) & 3], K1_3 = IS_Q2 ? 0u : p.K1[(t0 + 3 + p.par0) & 3];
 
-        // Reuse symK(2048 B) + e0s(1024 B) + e0lb(1024 B) = 4096 B contiguous as t_err_all[1024]
-        threadgroup float* t_err_all = (threadgroup float*)sbk;
-        for (int pass_r = 0; pass_r < 4; pass_r++) {
-            const int idx = pass_r * int(NT) + tid;
-            const int r = idx >> 8;
-            const int v = (idx >> 6) & 3;
-            const int cv = idx & 63;
-            float best_e = QINF;
-            if (cv <= cmax) {
-                const float xv = xs[4 * (t0 + r) + v];
-                const int base_q = p.sc * cv;
-                for (int f = 0; f < nf; f++) {
-                    const float e = lane_err_q(xv, base_q + p.delta * f, p.centre, p.unit);
-                    if (e < best_e) best_e = e;
+        // Place 4-step error table safely in dead `buf` (IS_Q2: 512 floats = 2048 B; Q3: 1024 floats = 4096 B)
+        // when ONCHIP_BUF is true, or in `sbk` when buf is in device memory (`sizeof(sbk..slotA) >= 4096 B`)!
+        constexpr uint STEP_STRIDE = IS_Q2 ? 128u : 256u;
+        threadgroup float* t_err_all = select_t_err_buf(buf, sbk);
+        if (IS_Q2) {
+            for (int idx = tid; idx < 512; idx += int(NT_T)) {
+                const int r = idx >> 7;
+                const int v = (idx >> 5) & 3;
+                const int cv = idx & 31;
+                float best_e = QINF;
+                if (cv <= cmax) {
+                    const float xv = xs[4 * (t0 + r) + v];
+                    const int base_q = p.sc * cv;
+                    for (int f = 0; f < nf; f++) {
+                        const float e = lane_err_q(xv, base_q + p.delta * f, p.centre, p.unit);
+                        if (e < best_e) best_e = e;
+                    }
                 }
+                t_err_all[idx] = best_e;
+                const float wmin = simd_min(best_e);
+                if (lane == 0) scf[r * 4 + v] = wmin;
             }
-            t_err_all[idx] = best_e;
-            const float wmin = simd_min(best_e);
-            if (lane == 0) atomic_store_explicit(&hist[pass_r * int(NW) + int(wid)], fkey(wmin), memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            for (int pass_r = 0; pass_r < 4; pass_r++) {
+                const int idx = pass_r * int(NT_T) + tid;
+                const int r = idx >> 8;
+                const int v = (idx >> 6) & 3;
+                const int cv = idx & 63;
+                float best_e = QINF;
+                if (cv <= cmax) {
+                    const float xv = xs[4 * (t0 + r) + v];
+                    const int base_q = p.sc * cv;
+                    for (int f = 0; f < nf; f++) {
+                        const float e = lane_err_q(xv, base_q + p.delta * f, p.centre, p.unit);
+                        if (e < best_e) best_e = e;
+                    }
+                }
+                t_err_all[idx] = best_e;
+                const float wmin = simd_min(best_e);
+                if (lane == 0) atomic_store_explicit(&hist[pass_r * int(NW_T) + int(wid)], fkey(wmin), memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid < 16) {
+                scf[tid] = min(u2f(atomic_load_explicit(&hist[2 * tid], memory_order_relaxed)),
+                               u2f(atomic_load_explicit(&hist[2 * tid + 1], memory_order_relaxed)));
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid < 16) {
-            scf[tid] = min(u2f(atomic_load_explicit(&hist[2 * tid], memory_order_relaxed)),
-                           u2f(atomic_load_explicit(&hist[2 * tid + 1], memory_order_relaxed)));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
         const float em_r0 = ((scf[0] + scf[1]) + scf[2]) + scf[3];
         const float em_r1 = ((scf[4] + scf[5]) + scf[6]) + scf[7];
         const float em_r2 = ((scf[8] + scf[9]) + scf[10]) + scf[11];
@@ -1452,7 +1624,7 @@ inline void pmsplit_fast_impl(
         float best_cost = QINF;
         uint best_pair = 0xFFFFFFFFu;
         const int total_pairs = Kcur * R;
-        for (int idx = tid; idx < total_pairs; idx += int(NT)) {
+        for (int idx = tid; idx < total_pairs; idx += int(NT_T)) {
             const int j = idx >> KSC;
             const uint sym_v = uint(idx & (R - 1));
             const float mj = bM[j];
@@ -1462,10 +1634,10 @@ inline void pmsplit_fast_impl(
             const uint s1 = ((s0 << KSC) | sym_fix0) & p.maskL;
             const uint s2 = ((s1 << KSC) | sym_fix1) & p.maskL;
             const uint s3 = ((s2 << KSC) | sym_fix2) & p.maskL;
-            float tot = mj + step_err_exact(coarse_word_t<IS_Q2>(s0 * K0_0, IS_Q2 ? 0u : (s0 * K1_0)), t_err_all);
-            tot += step_err_exact(coarse_word_t<IS_Q2>(s1 * K0_1, IS_Q2 ? 0u : (s1 * K1_1)), t_err_all + 256);
-            tot += step_err_exact(coarse_word_t<IS_Q2>(s2 * K0_2, IS_Q2 ? 0u : (s2 * K1_2)), t_err_all + 512);
-            tot += step_err_exact(coarse_word_t<IS_Q2>(s3 * K0_3, IS_Q2 ? 0u : (s3 * K1_3)), t_err_all + 768);
+            float tot = mj + step_err_exact_t<IS_Q2>(coarse_word_t<IS_Q2>(s0 * K0_0, IS_Q2 ? 0u : (s0 * K1_0)), t_err_all);
+            tot += step_err_exact_t<IS_Q2>(coarse_word_t<IS_Q2>(s1 * K0_1, IS_Q2 ? 0u : (s1 * K1_1)), t_err_all + STEP_STRIDE);
+            tot += step_err_exact_t<IS_Q2>(coarse_word_t<IS_Q2>(s2 * K0_2, IS_Q2 ? 0u : (s2 * K1_2)), t_err_all + 2u * STEP_STRIDE);
+            tot += step_err_exact_t<IS_Q2>(coarse_word_t<IS_Q2>(s3 * K0_3, IS_Q2 ? 0u : (s3 * K1_3)), t_err_all + 3u * STEP_STRIDE);
             const uint pair = (uint(j) << 8) | sym_v;
             if (tot < best_cost || (tot == best_cost && pair < best_pair)) {
                 best_cost = tot; best_pair = pair;
@@ -1477,8 +1649,8 @@ inline void pmsplit_fast_impl(
         if (lane == 0) wbuf[wid] = win;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (wid == 0) {
-            win = (lane < NW) ? wbuf[lane] : ~0ul;
-            for (ushort off = NW >> 1; off > 0; off >>= 1) win = min(win, shfl_xor_u64(win, off));
+            win = (lane < NW_T) ? wbuf[lane] : ~0ul;
+            for (ushort off = NW_T >> 1; off > 0; off >>= 1) win = min(win, shfl_xor_u64(win, off));
             if (lane == 0) {
                 const uint wp = uint(win & 0xFFFFFFFFul);
                 const int bj = int(wp >> 8);
@@ -1528,7 +1700,15 @@ inline void pmsplit_fast_impl(
     }
 
     const uint g0 = uint(st) & p.maskG;
-    for (int t = tid; t < n; t += int(NT)) {
+    if (p.skip_fine != 0) {
+        for (int t = tid; t < n; t += int(NT_T)) {
+            const uint prev_g = (t == 0) ? g0 : us_out[t - 1];
+            const uint x_t = ((prev_g << KSC) | (us_out[t] & SYM_MASK)) & p.maskL;
+            states_out[ulong(b) * ulong(n) + ulong(t)] = long(ulong(x_t));
+        }
+        return;
+    }
+    for (int t = tid; t < n; t += int(NT_T)) {
         const uint prev_g = (t == 0) ? g0 : us_out[t - 1];
         const uint x_t = ((prev_g << KSC) | (us_out[t] & SYM_MASK)) & p.maskL;
         const int ph = (t + p.par0) & 3;
@@ -1574,7 +1754,7 @@ kernel void pmsplit_fast_q3_k8(
         if (tid_u == 0) cur_b = atomic_fetch_add_explicit(work_q, 1, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (cur_b >= p.B) break;
-        pmsplit_fast_impl<false, 8, false, FastSmemQ3, device ulong*, device uint*, device uchar*>(sm, buf, buf + p.BUF, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
+        pmsplit_fast_impl<false, 8, false, 256u, FastSmemQ3, device ulong*, device uint*, device uchar*>(sm, buf, buf + p.BUF, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
 }
@@ -1603,7 +1783,7 @@ kernel void pmsplit_fast_q2_k6(
         if (tid_u == 0) cur_b = atomic_fetch_add_explicit(work_q, 1, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (cur_b >= p.B) break;
-        pmsplit_fast_impl<true, 6, false, FastSmemQ2, device ulong*, device uint*, device uchar*>(sm, buf, buf + p.BUF, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
+        pmsplit_fast_impl<true, 6, false, 256u, FastSmemQ2, device ulong*, device uint*, device uchar*>(sm, buf, buf + p.BUF, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
 }
@@ -1632,7 +1812,7 @@ kernel void pmsplit_fast_q3_k8_512(
         if (tid_u == 0) cur_b = atomic_fetch_add_explicit(work_q, 1, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (cur_b >= p.B) break;
-        pmsplit_fast_impl<false, 8, true, FastSmemQ3_512, threadgroup ulong*, threadgroup uint*, threadgroup uchar*>(sm, sm.buf, spill, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
+        pmsplit_fast_impl<false, 8, true, 256u, FastSmemQ3_512, threadgroup ulong*, threadgroup uint*, threadgroup uchar*>(sm, sm.buf, spill, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
 }
@@ -1661,7 +1841,65 @@ kernel void pmsplit_fast_q2_k6_512(
         if (tid_u == 0) cur_b = atomic_fetch_add_explicit(work_q, 1, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (cur_b >= p.B) break;
-        pmsplit_fast_impl<true, 6, true, FastSmemQ2_512, threadgroup ulong*, threadgroup uint*, threadgroup uchar*>(sm, sm.buf, spill, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
+        pmsplit_fast_impl<true, 6, true, 256u, FastSmemQ2_512, threadgroup ulong*, threadgroup uint*, threadgroup uchar*>(sm, sm.buf, spill, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void pmsplit_fast_q2_k6_256(
+    device const float* X [[buffer(0)]],
+    device const int* cstart [[buffer(1)]],
+    device const int* cend [[buffer(2)]],
+    device uint* bt_all [[buffer(3)]],
+    device ulong* scratch_all [[buffer(4)]],
+    device long* states_out [[buffer(5)]],
+    device int* status_out [[buffer(6)]],
+    constant SplitParams& p [[buffer(7)]],
+    constant ulong& scratch_u64_stride [[buffer(8)]],
+    device atomic_int* work_q [[buffer(9)]],
+    uint b_u [[threadgroup_position_in_grid]],
+    uint tid_u [[thread_position_in_threadgroup]],
+    uint wid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup FastSmemQ2_256 sm;
+    device uint* bt_my = bt_all + ulong(b_u) * ulong(p.n) * ulong(p.K);
+    device ulong* spill = scratch_all + ulong(b_u) * scratch_u64_stride + p.BUF;
+    threadgroup int cur_b;
+    for (;;) {
+        if (tid_u == 0) cur_b = atomic_fetch_add_explicit(work_q, 1, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (cur_b >= p.B) break;
+        pmsplit_fast_impl<true, 6, true, 128u, FastSmemQ2_256, threadgroup ulong*, threadgroup uint*, threadgroup uchar*>(sm, sm.buf, spill, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
+}
+
+[[max_total_threads_per_threadgroup(128)]]
+kernel void pmsplit_fast_q2_k6_128(
+    device const float* X [[buffer(0)]],
+    device const int* cstart [[buffer(1)]],
+    device const int* cend [[buffer(2)]],
+    device uint* bt_all [[buffer(3)]],
+    device ulong* scratch_all [[buffer(4)]],
+    device long* states_out [[buffer(5)]],
+    device int* status_out [[buffer(6)]],
+    constant SplitParams& p [[buffer(7)]],
+    constant ulong& scratch_u64_stride [[buffer(8)]],
+    device atomic_int* work_q [[buffer(9)]],
+    uint b_u [[threadgroup_position_in_grid]],
+    uint tid_u [[thread_position_in_threadgroup]],
+    uint wid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup FastSmemQ2_128 sm;
+    device uint* bt_my = bt_all + ulong(b_u) * ulong(p.n) * ulong(p.K);
+    device ulong* spill = scratch_all + ulong(b_u) * scratch_u64_stride + p.BUF;
+    threadgroup int cur_b;
+    for (;;) {
+        if (tid_u == 0) cur_b = atomic_fetch_add_explicit(work_q, 1, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (cur_b >= p.B) break;
+        pmsplit_fast_impl<true, 6, true, 128u, FastSmemQ2_128, threadgroup ulong*, threadgroup uint*, threadgroup uchar*>(sm, sm.buf, spill, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     }
 }

@@ -5,10 +5,14 @@
 //! - `nc_mxfp4_mm_t_mma`: `Y[M, N] = X[M, K] @ dequant(W_mxfp4[N, K/2], S[N, K/32])^T` (InterleavedLoHi MXFP4)
 //! - `nc_xtx_mma`: `H[K, K] += X[M, K]^T @ X[M, K]` (F32 Hessian accumulation)
 //! - `nc_xtx_blk128_mma`: `H_blk[K/128, 128, 128] += block-diagonal X^T X` (ultra-fast `w2` Hessian)
+//! - `nc_xty_blk128_mma`: `H_blk[K/128, 128, 128] += block-diagonal X^T Y` (cross-Gram for `w1->w2` ridge)
 
+#[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString};
+#[cfg(target_os = "macos")]
 use std::os::raw::{c_char, c_void};
 
+#[cfg(target_os = "macos")]
 use anyhow::{bail, Result};
 
 #[cfg(target_os = "macos")]
@@ -349,6 +353,68 @@ kernel void nc_xtx_blk128_mma(
         H_blk[dst] = p.accum ? (H_blk[dst] + Cs[r][c]) : Cs[r][c];
     }
 }
+
+// Block-128 cross-Gram X^T Y: H_blk[blk, 128, 128] += X[:, blk*128..(blk+1)*128]^T @ Y[:, blk*128..(blk+1)*128]
+// Grid: (4, 4, K/128), Block: 128
+kernel void nc_xty_blk128_mma(
+    device const float* X [[buffer(0)]],
+    device const float* Y [[buffer(1)]],
+    device float* H_blk [[buffer(2)]],
+    constant XtxParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 32, BN = 32, BK = 32;
+    uint blk = tgid.z;
+    uint base_k = blk * 128u;
+    uint r0 = tgid.y * BM, c0 = tgid.x * BN;
+    if (base_k + r0 >= p.K || base_k + c0 >= p.K) return;
+    uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
+
+    threadgroup float As[BM][BK];
+    threadgroup float Bs[BK][BN];
+    simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 a11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint m0 = 0; m0 < p.M; m0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK, k = idx % BK;
+            As[r][k] = (m0 + k < p.M) ? X[(m0 + k) * p.K + base_k + r0 + r] : 0.0f;
+        }
+        for (uint idx = tid; idx < BK * BN; idx += 128) {
+            uint k = idx / BN, c = idx % BN;
+            Bs[k][c] = (m0 + k < p.M) ? Y[(m0 + k) * p.K + base_k + c0 + c] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 m0m, m1m, b0m, b1m;
+            simdgroup_load(m0m, &As[sg_m + 0][kk], BK);
+            simdgroup_load(m1m, &As[sg_m + 8][kk], BK);
+            simdgroup_load(b0m, &Bs[kk][sg_n + 0], BN);
+            simdgroup_load(b1m, &Bs[kk][sg_n + 8], BN);
+            simdgroup_multiply_accumulate(a00, m0m, b0m, a00);
+            simdgroup_multiply_accumulate(a01, m0m, b1m, a01);
+            simdgroup_multiply_accumulate(a10, m1m, b0m, a10);
+            simdgroup_multiply_accumulate(a11, m1m, b1m, a11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float Cs[BM][BN];
+    simdgroup_store(a00, &Cs[sg_m + 0][sg_n + 0], BN);
+    simdgroup_store(a01, &Cs[sg_m + 0][sg_n + 8], BN);
+    simdgroup_store(a10, &Cs[sg_m + 8][sg_n + 0], BN);
+    simdgroup_store(a11, &Cs[sg_m + 8][sg_n + 8], BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    ulong blk_off = ulong(blk) * 16384ul;
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint r = idx / BN, c = idx % BN;
+        ulong dst = blk_off + ulong(r0 + r) * 128ul + ulong(c0 + c);
+        H_blk[dst] = p.accum ? (H_blk[dst] + Cs[r][c]) : Cs[r][c];
+    }
+}
 "#;
 
 #[cfg(target_os = "macos")]
@@ -372,6 +438,7 @@ struct MtlSlot {
     len: u32,
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct MmParams {
     m: u32,
@@ -379,6 +446,7 @@ struct MmParams {
     k: u32,
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct XtxParams {
     m: u32,
@@ -470,8 +538,11 @@ pub struct NemoMetalOps {
     fn_mxfp4_mm: CString,
     fn_xtx: CString,
     fn_xtx_blk128: CString,
+    fn_xty_blk128: CString,
     buf_x: GrowBuf,
     buf_w: GrowBuf,
+    buf_rhs: GrowBuf,
+    rhs_f32_len: usize,
     buf_s: GrowBuf,
     buf_y: GrowBuf,
 }
@@ -502,11 +573,70 @@ impl NemoMetalOps {
             fn_mxfp4_mm: CString::new("nc_mxfp4_mm_t_mma")?,
             fn_xtx: CString::new("nc_xtx_mma")?,
             fn_xtx_blk128: CString::new("nc_xtx_blk128_mma")?,
+            fn_xty_blk128: CString::new("nc_xty_blk128_mma")?,
             buf_x: GrowBuf::new(),
             buf_w: GrowBuf::new(),
+            buf_rhs: GrowBuf::new(),
+            rhs_f32_len: 0,
             buf_s: GrowBuf::new(),
             buf_y: GrowBuf::new(),
         })
+    }
+
+    /// Stage a persistent F32 RHS matrix `W[N, K]` into a dedicated Metal buffer once so repeated
+    /// chunked/multi-rate `mm_f32_t_cached_rhs` calls avoid re-copying multi-GB Hessian matrices.
+    pub fn load_rhs_f32(&mut self, w: &[f32]) -> Result<()> {
+        let _ = self.buf_rhs.ensure(self.ctx, w.len() * 4)?;
+        self.buf_rhs.slice_mut::<f32>(w.len()).copy_from_slice(w);
+        self.rhs_f32_len = w.len();
+        Ok(())
+    }
+
+    /// `Y[M, N] = X[M, K] @ W_cached[N, K]^T` using the RHS previously staged by `load_rhs_f32`.
+    pub fn mm_f32_t_cached_rhs(&mut self, x: &[f32], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
+        if m == 0 || n == 0 {
+            return Ok(Vec::new());
+        }
+        if self.buf_rhs.raw.is_null() || self.rhs_f32_len != n * k {
+            bail!(
+                "mm_f32_t_cached_rhs: cached RHS len {} != n*k ({})",
+                self.rhs_f32_len,
+                n * k
+            );
+        }
+        let bx = self.buf_x.ensure(self.ctx, x.len() * 4)?;
+        self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
+        let bw = self.buf_rhs.raw;
+        let by = self.buf_y.ensure(self.ctx, m * n * 4)?;
+        let p = MmParams { m: m as u32, n: n as u32, k: k as u32 };
+        let slots = [
+            MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 1, buf: bw, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 2, buf: by, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 3, buf: std::ptr::null_mut(), bytes: (&p as *const MmParams) as *const c_void, len: std::mem::size_of::<MmParams>() as u32 },
+        ];
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe {
+            mtl_dispatch_slots(
+                self.ctx,
+                self.fn_f32_mm.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u32,
+                n.div_ceil(32) as u32,
+                m.div_ceil(32) as u32,
+                1,
+                128,
+                1,
+                1,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("nc_f32_mm_t_mma (cached rhs) failed: {msg}");
+        }
+        Ok(self.buf_y.slice::<f32>(m * n).to_vec())
     }
 
     /// `Y[M, N] = X[M, K] @ W[N, K]^T` (F32).
@@ -722,6 +852,59 @@ impl NemoMetalOps {
         }
         Ok(self.buf_y.slice::<f32>(nblk * 128 * 128).to_vec())
     }
+
+    /// Compute block-128 diagonal cross-Gram `H_blk[K/128, 128, 128] = block_diag(X[M, K]^T @ Y[M, K])`.
+    pub fn xty_blk128_f32(&mut self, x: &[f32], y: &[f32], m: usize, k: usize) -> Result<Vec<f32>> {
+        if !k.is_multiple_of(128) {
+            bail!("xty_blk128_f32: k={k} not divisible by 128");
+        }
+        if x.len() != m * k || y.len() != m * k {
+            bail!(
+                "xty_blk128_f32: shape mismatch x={} y={} expected m*k={}",
+                x.len(),
+                y.len(),
+                m * k
+            );
+        }
+        let nblk = k / 128;
+        if m == 0 {
+            return Ok(vec![0.0f32; nblk * 128 * 128]);
+        }
+        let bx = self.buf_x.ensure(self.ctx, x.len() * 4)?;
+        self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
+        let by_in = self.buf_w.ensure(self.ctx, y.len() * 4)?;
+        self.buf_w.slice_mut::<f32>(y.len()).copy_from_slice(y);
+        let bh = self.buf_y.ensure(self.ctx, nblk * 128 * 128 * 4)?;
+        let p = XtxParams { m: m as u32, k: k as u32, accum: 0 };
+        let slots = [
+            MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 1, buf: by_in, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 2, buf: bh, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 3, buf: std::ptr::null_mut(), bytes: (&p as *const XtxParams) as *const c_void, len: std::mem::size_of::<XtxParams>() as u32 },
+        ];
+        let mut err = [0 as c_char; 512];
+        let rc = unsafe {
+            mtl_dispatch_slots(
+                self.ctx,
+                self.fn_xty_blk128.as_ptr(),
+                slots.as_ptr(),
+                slots.len() as u32,
+                4,
+                4,
+                nblk as u32,
+                128,
+                1,
+                1,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("nc_xty_blk128_mma failed: {msg}");
+        }
+        Ok(self.buf_y.slice::<f32>(nblk * 128 * 128).to_vec())
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -763,5 +946,89 @@ mod tests {
                 assert!((h_blk[r * 128 + c] - s).abs() < 1e-3);
             }
         }
+    }
+
+    #[test]
+    fn t1_4_xty_blk128_and_cached_rhs_match_cpu_f64_reference() {
+        let mut ops = NemoMetalOps::new().unwrap();
+        let (m, k) = (67usize, 384usize); // 3 independent 128-col blocks
+        let x: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 29 + 7) % 53) as f32 - 26.0) * 0.015)
+            .collect();
+        let y: Vec<f32> = (0..m * k)
+            .map(|i| (((i * 41 + 13) % 47) as f32 - 23.0) * 0.017)
+            .collect();
+        let gpu = ops.xty_blk128_f32(&x, &y, m, k).unwrap();
+        assert_eq!(gpu.len(), (k / 128) * 128 * 128);
+        let mut max_err = 0.0f64;
+        for blk in 0..(k / 128) {
+            let base = blk * 128;
+            for r in 0..128 {
+                for c in 0..128 {
+                    let mut ref_v = 0.0f64;
+                    for t in 0..m {
+                        ref_v += (x[t * k + base + r] as f64) * (y[t * k + base + c] as f64);
+                    }
+                    let g = gpu[blk * 16384 + r * 128 + c] as f64;
+                    max_err = max_err.max((g - ref_v).abs());
+                }
+            }
+        }
+        assert!(
+            max_err < 1e-5,
+            "nc_xty_blk128_mma max abs diff vs CPU f64 = {max_err:.3e} >= 1e-5"
+        );
+
+        // Verify persistent cached RHS matches standard mm_f32_t bit-for-bit!
+        let (n_rhs, k_rhs, m_lhs) = (64usize, 128usize, 48usize);
+        let lhs: Vec<f32> = (0..m_lhs * k_rhs).map(|i| ((i * 17 % 29) as f32 - 14.0) * 0.02).collect();
+        let rhs: Vec<f32> = (0..n_rhs * k_rhs).map(|i| ((i * 23 % 37) as f32 - 18.0) * 0.02).collect();
+        let y_direct = ops.mm_f32_t(&lhs, &rhs, m_lhs, n_rhs, k_rhs).unwrap();
+        ops.load_rhs_f32(&rhs).unwrap();
+        let y_cached = ops.mm_f32_t_cached_rhs(&lhs, m_lhs, n_rhs, k_rhs).unwrap();
+        assert_eq!(y_direct, y_cached, "mm_f32_t_cached_rhs must match mm_f32_t bit-for-bit");
+
+        // Microbenchmark nc_xty_blk128_mma vs scalar CPU f64 reference (Nano expert scale: m=400, k=2048 = 16 blocks)
+        let (bm, bk) = (400usize, 2048usize);
+        let bx: Vec<f32> = (0..bm * bk)
+            .map(|i| if (i * 13) % 5 == 0 { (((i * 19) % 31) as f32 - 15.0) * 0.02 } else { 0.0 })
+            .collect();
+        let by: Vec<f32> = (0..bm * bk)
+            .map(|i| if (i * 17) % 5 == 0 { (((i * 23) % 29) as f32 - 14.0) * 0.02 } else { 0.0 })
+            .collect();
+        let _warm = ops.xty_blk128_f32(&bx, &by, bm, bk).unwrap();
+        let t_gpu = std::time::Instant::now();
+        let _g = ops.xty_blk128_f32(&bx, &by, bm, bk).unwrap();
+        let dt_gpu = t_gpu.elapsed().as_secs_f64();
+
+        let t_cpu = std::time::Instant::now();
+        let nblk = bk / 128;
+        let mut cpu_out = vec![0.0f64; nblk * 16384];
+        for blk in 0..nblk {
+            let c0 = blk * 128;
+            let dst = &mut cpu_out[blk * 16384..(blk + 1) * 16384];
+            for i in 0..bm {
+                let rx = &bx[i * bk + c0..i * bk + c0 + 128];
+                let ry = &by[i * bk + c0..i * bk + c0 + 128];
+                for p in 0..128 {
+                    let xp = rx[p] as f64;
+                    if xp == 0.0 {
+                        continue;
+                    }
+                    let row = &mut dst[p * 128..(p + 1) * 128];
+                    for q in 0..128 {
+                        row[q] += xp * (ry[q] as f64);
+                    }
+                }
+            }
+        }
+        let dt_cpu = t_cpu.elapsed().as_secs_f64();
+        let _ = cpu_out[0];
+        eprintln!(
+            "  [BENCH nc_xty_blk128_mma] m={bm} k={bk} ({nblk} blk128): cpu_f64={:.2}ms vs metal_mma={:.2}ms -> {:.1}x speedup (max_err={max_err:.2e})",
+            dt_cpu * 1e3,
+            dt_gpu * 1e3,
+            dt_cpu / dt_gpu.max(1e-9)
+        );
     }
 }

@@ -7,30 +7,42 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader};
+#[cfg(target_os = "macos")]
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::Args;
+#[cfg(target_os = "macos")]
 use half::bf16;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use serde_json::{json, Value};
 
 use crate::nemochonk::par_for;
+#[cfg(target_os = "macos")]
 use crate::glimmer::fitq2::{dequantize_matrix_fitq2, Fitq2Code};
+#[cfg(target_os = "macos")]
 use crate::nemochonk::config::{BlockMap, NemoChonkParams};
+#[cfg(target_os = "macos")]
 use crate::nemochonk::fitq2_metal::{
-    make_suh_signs, quantize_experts_batch_fitq2_metal_ex, HessianKind, MetalFitq2Encoder,
+    make_suh_signs, prep_experts_batch_fitq2, quantize_prepped_experts_fitq2_metal, HessianKind,
+    MetalFitq2Encoder, PreppedExpert,
 };
-use crate::nemochonk::load::{Mxfp4Order, NemoChonkSafetensors};
+#[cfg(target_os = "macos")]
+use crate::nemochonk::load::{dequant_mxfp4_matrix, Mxfp4Order, NemoChonkSafetensors};
+#[cfg(target_os = "macos")]
 use crate::nemochonk::metal_ops::NemoMetalOps;
+#[cfg(target_os = "macos")]
 use crate::nemochonk::prune::{
-    lpt_stratify_live_indices, pack_fm2e_layer_blob, parse_fm2e_layer_blob, prune_expert_w2_zero,
-    prune_expert_w2_zero_with_lpt, scan_w2_zero_raw_mxfp4,
+    pack_fm2e_layer_blob, parse_fm2e_layer_blob, prune_expert_w2_zero,
+    prune_expert_w2_zero_with_lpt,
 };
 
 /// Solve `X * A = B` for `A` symmetric positive-definite `[n, n]` (`n = 128`) via Cholesky (`L L^T = A`),
 /// returning `X = B A^{-1}` (`[rows, n]`). Used for `phi_e`-shrunk block-128 ridge error compensation.
+#[cfg(target_os = "macos")]
 pub(crate) fn solve_spd_right_blk(a_spd: &[f64], b_rhs: &[f64], rows: usize, n: usize) -> Option<Vec<f64>> {
     let mut l = vec![0.0f64; n * n];
     for i in 0..n {
@@ -116,11 +128,13 @@ pub fn load_token_rows(
     Ok((flat, offsets))
 }
 
+#[cfg(target_os = "macos")]
 #[inline]
 fn sigmoid_f32(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+#[cfg(target_os = "macos")]
 #[inline]
 fn silu_f32(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
@@ -136,6 +150,7 @@ pub fn clamped_relu2_f32(x: f32, clamp_scale: f32) -> f32 {
 }
 
 /// Read a BF16 tensor directly as raw `Vec<u8>` (`[rows, cols]` row-major u16 LE) for Metal GEMM.
+#[cfg(target_os = "macos")]
 fn read_bf16_raw(st: &mut NemoChonkSafetensors, name: &str) -> Result<(Vec<usize>, Vec<u8>)> {
     st.with_tensor(name, |dt, shape, data| {
         if dt != safetensors::Dtype::BF16 {
@@ -207,6 +222,7 @@ pub fn permute_weight_head_to_update_f32(
     dst
 }
 
+#[cfg(target_os = "macos")]
 fn wide_read_rms_bf16_streams(
     streams_bf16: &[u16],
     t_total: usize,
@@ -240,6 +256,7 @@ fn wide_read_rms_bf16_streams(
     out
 }
 
+#[cfg(target_os = "macos")]
 fn wide_write_bf16_streams(
     streams_bf16: &mut [u16],
     upd: &[f32],
@@ -270,6 +287,7 @@ fn wide_write_bf16_streams(
     });
 }
 
+#[cfg(target_os = "macos")]
 fn rms_norm_rows_f32(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f32) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * dim];
     let out_ptr = out.as_mut_ptr() as usize;
@@ -292,6 +310,7 @@ fn rms_norm_rows_f32(x: &[f32], w: &[f32], rows: usize, dim: usize, eps: f32) ->
 
 /// Run exact 3-Householder GDP recurrence across all packed sequences in parallel (matching `nemochonk_aql_engine.hpp`).
 #[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "macos")]
 fn run_gdp_recurrence_sequences(
     q: &[f32],
     k_upd: &[f32],
@@ -447,6 +466,7 @@ fn run_gdp_recurrence_sequences(
 }
 
 /// Exact causal MQA-256 NoPE attention for sequences `len <= dsa_topk (2048)`.
+#[cfg(target_os = "macos")]
 fn run_dsa_mqa_sequences(
     q: &[f32],
     k: &[f32],
@@ -509,13 +529,16 @@ fn run_dsa_mqa_sequences(
     aout
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WeightSimQuant {
     None,
     Q8_0,
     Q6K,
+    Q4_0,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug)]
 struct TrunkQuantSpec {
     emb_out: WeightSimQuant,
@@ -524,6 +547,7 @@ struct TrunkQuantSpec {
     dsa_lat: WeightSimQuant,
 }
 
+#[cfg(target_os = "macos")]
 impl TrunkQuantSpec {
     fn from_name(s: &str) -> Result<Self> {
         use WeightSimQuant::*;
@@ -533,15 +557,19 @@ impl TrunkQuantSpec {
             "emb_out_q6k" => Self { emb_out: Q6K, gdp: None, sh_dense: None, dsa_lat: None },
             "gdp_q8" => Self { emb_out: None, gdp: Q8_0, sh_dense: None, dsa_lat: None },
             "gdp_q6k" => Self { emb_out: None, gdp: Q6K, sh_dense: None, dsa_lat: None },
+            "gdp_q4_0" => Self { emb_out: None, gdp: Q4_0, sh_dense: None, dsa_lat: None },
             "sh_dense_q6k" => Self { emb_out: None, gdp: None, sh_dense: Q6K, dsa_lat: None },
             "tight_q8_all" => Self { emb_out: Q8_0, gdp: Q8_0, sh_dense: Q8_0, dsa_lat: Q8_0 },
+            "tight_q8_gdp_q4_0" => Self { emb_out: Q8_0, gdp: Q4_0, sh_dense: Q8_0, dsa_lat: Q8_0 },
             "tight_q6k_combo" => Self { emb_out: Q6K, gdp: Q8_0, sh_dense: Q6K, dsa_lat: Q8_0 },
             "tight_q6k_full" => Self { emb_out: Q6K, gdp: Q6K, sh_dense: Q6K, dsa_lat: Q6K },
+            "all_trunk_q4_0" => Self { emb_out: Q8_0, gdp: Q4_0, sh_dense: Q4_0, dsa_lat: Q4_0 },
             other => bail!("unknown --trunk-quant {other:?}"),
         })
     }
 }
 
+#[cfg(target_os = "macos")]
 fn fake_quant_bf16_inplace(raw: &mut [u8], q: WeightSimQuant) {
     match q {
         WeightSimQuant::None => return,
@@ -562,6 +590,29 @@ fn fake_quant_bf16_inplace(raw: &mut [u8], q: WeightSimQuant) {
                 let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
                 for i in 0..32 {
                     let qi = (vals[i] * inv).round().clamp(-127.0, 127.0);
+                    let b2 = half::bf16::from_f32(qi * d).to_le_bytes();
+                    sl[2 * i] = b2[0];
+                    sl[2 * i + 1] = b2[1];
+                }
+            });
+        }
+        WeightSimQuant::Q4_0 => {
+            let n = raw.len() / 2;
+            let nblk = n / 32;
+            let ptr = raw.as_mut_ptr() as usize;
+            par_for(nblk, |b| {
+                let sl = unsafe { std::slice::from_raw_parts_mut((ptr as *mut u8).add(b * 64), 64) };
+                let mut vals = [0.0f32; 32];
+                let mut amax = 0.0f32;
+                for i in 0..32 {
+                    let v = half::bf16::from_le_bytes([sl[2 * i], sl[2 * i + 1]]).to_f32();
+                    vals[i] = v;
+                    amax = amax.max(v.abs());
+                }
+                let d = half::f16::from_f32(amax / 7.5).to_f32();
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                for i in 0..32 {
+                    let qi = (vals[i] * inv).round().clamp(-8.0, 7.0);
                     let b2 = half::bf16::from_f32(qi * d).to_le_bytes();
                     sl[2 * i] = b2[0];
                     sl[2 * i + 1] = b2[1];
@@ -704,6 +755,7 @@ fn run_block_attention(
 }
 
 /// Compute top-k routing buckets `buckets[e] = Vec<(tok_idx, weight)>` for a MoE block.
+#[cfg(target_os = "macos")]
 fn route_moe_tokens(
     rlog: &[f32],
     router_biases: &[f32],
@@ -819,6 +871,7 @@ pub struct NemoChonkHessianCutCli {
     pub audit_only: bool,
 }
 
+#[cfg(target_os = "macos")]
 fn parse_cut_blocks(spec: &Option<String>) -> Result<Option<(std::collections::HashSet<usize>, usize)>> {
     let Some(s) = spec.as_deref() else {
         return Ok(None);
@@ -1201,6 +1254,16 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
             } else {
                 Vec::new()
             };
+            let mut pruned_w1: Vec<(usize, usize, Vec<f32>)> = if do_cut {
+                Vec::with_capacity(n_exp)
+            } else {
+                Vec::new()
+            };
+            let mut pruned_w2: Vec<(usize, usize, Vec<f32>)> = if do_cut {
+                Vec::with_capacity(n_exp)
+            } else {
+                Vec::new()
+            };
             let mut h_w1_layer_mean = vec![0.0f64; latent * latent];
             let mut w1_mean_den = 0.0f64;
 
@@ -1212,31 +1275,35 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
                 let (_, _, w1_raw, s1_raw) = st.read_expert_mxfp4_raw(&w1_n, &s1_n)?;
                 let (_, _, w2_raw, s2_raw) = st.read_expert_mxfp4_raw(&w2_n, &s2_n)?;
 
+                // T1.6: Single physical SSD read per expert! Dequant + LPT-prune directly from
+                // the already-loaded raw MXFP4 bytes instead of re-reading via F_NOCACHE 3x!
                 let live = if do_cut {
-                    let mut lv = scan_w2_zero_raw_mxfp4(
+                    let w1_f32 = dequant_mxfp4_matrix(
+                        &w1_raw,
+                        &s1_raw,
+                        orig_inter,
+                        latent,
+                        Mxfp4Order::InterleavedLoHi,
+                    )?;
+                    let w2_f32 = dequant_mxfp4_matrix(
                         &w2_raw,
+                        &s2_raw,
                         latent,
                         orig_inter,
                         Mxfp4Order::InterleavedLoHi,
                     )?;
-                    if a.lpt_stratify && lv.len() > 128 {
-                        let (_, _, w2_f32_tmp) = st.read_expert_mxfp4_f32(
-                            &w2_n,
-                            &s2_n,
-                            Mxfp4Order::InterleavedLoHi,
-                        )?;
-                        let mut energies = vec![0.0f64; lv.len()];
-                        for r in 0..latent {
-                            let row = &w2_f32_tmp[r * orig_inter..(r + 1) * orig_inter];
-                            for (idx_i, &oj) in lv.iter().enumerate() {
-                                let v = row[oj as usize] as f64;
-                                energies[idx_i] += v * v;
-                            }
-                        }
-                        lv = lpt_stratify_live_indices(&lv, &energies);
-                    }
-                    let pi = lv.len().max(1).div_ceil(128) * 128;
-                    prune_masks.push((lv, pi));
+                    let (mask, w1_p, w2_p) = prune_expert_w2_zero_with_lpt(
+                        &w1_f32,
+                        &w2_f32,
+                        orig_inter,
+                        latent,
+                        a.lpt_stratify,
+                        None,
+                    )?;
+                    let pi = mask.padded_inter;
+                    pruned_w1.push((mask.live_count, pi, w1_p));
+                    pruned_w2.push((mask.live_count, pi, w2_p));
+                    prune_masks.push((mask.live_indices, pi));
                     Some(&prune_masks[e])
                 } else {
                     None
@@ -1446,31 +1513,58 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
                 let (suh_w2_full_signs, suh_w2_full_bits) =
                     make_suh_signs(orig_inter, 0x5EED_0002_u64 + (blk.gguf_block as u64) * 17);
 
-                // Dequantize & prune all 512 experts of this layer ONCE using the EXACT same
-                // (optionally LPT-stratified) `live_idx` order used to build `h_w2_blk_all`!
-                let mut pruned_w1: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(n_exp);
-                let mut pruned_w2: Vec<(usize, usize, Vec<f32>)> = Vec::with_capacity(n_exp);
-                for e in 0..n_exp {
-                    let (_, _, w1_f32) = st.read_expert_mxfp4_f32(
-                        &format!("{pfx}.experts.{e}.w1.weight"),
-                        &format!("{pfx}.experts.{e}.w1.weight_scale"),
-                        Mxfp4Order::InterleavedLoHi,
-                    )?;
-                    let (_, _, w2_f32) = st.read_expert_mxfp4_f32(
-                        &format!("{pfx}.experts.{e}.w2.weight"),
-                        &format!("{pfx}.experts.{e}.w2.weight_scale"),
-                        Mxfp4Order::InterleavedLoHi,
-                    )?;
-                    let (mask, w1_p, w2_p) = prune_expert_w2_zero_with_lpt(
-                        &w1_f32,
-                        &w2_f32,
-                        orig_inter,
-                        latent,
-                        a.lpt_stratify,
-                        None,
-                    )?;
-                    pruned_w1.push((mask.live_count, mask.padded_inter, w1_p));
-                    pruned_w2.push((mask.live_count, mask.padded_inter, w2_p));
+                // T1.5: Hoist rate-invariant Hadamard + Cholesky LDLQ prep ONCE outside `for &code`!
+                let need_any_w1 = cut_w1
+                    && codes.iter().any(|c| {
+                        !a.out_dir
+                            .join(format!("blk_{:02}.w1.{}.fm2e", blk.gguf_block, c.as_str()))
+                            .is_file()
+                    });
+                let prepped_w1_all: Vec<PreppedExpert> = if need_any_w1 {
+                    let all_in: Vec<(&[f32], usize, HessianKind<'_>)> = (0..n_exp)
+                        .map(|e| {
+                            (
+                                pruned_w1[e].2.as_slice(),
+                                pruned_w1[e].1,
+                                HessianKind::Full(h_w1_all[e].as_slice()),
+                            )
+                        })
+                        .collect();
+                    prep_experts_batch_fitq2(&all_in, latent, &suh_w1_signs, a.damp)?
+                } else {
+                    Vec::new()
+                };
+
+                let need_any_w2_uncomp = cut_w2
+                    && !a.w1_w2_compensate
+                    && codes.iter().any(|c| {
+                        !a.out_dir
+                            .join(format!("blk_{:02}.w2.{}.fm2e", blk.gguf_block, c.as_str()))
+                            .is_file()
+                    });
+                let mut prepped_w2_by_cols: BTreeMap<usize, (Vec<usize>, Vec<PreppedExpert>)> =
+                    BTreeMap::new();
+                if need_any_w2_uncomp {
+                    let mut by_cols: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                    for (e, (_, pi, _)) in pruned_w2.iter().enumerate() {
+                        by_cols.entry(*pi).or_default().push(e);
+                    }
+                    for (pi, eids) in by_cols {
+                        let suh_s = &suh_w2_full_signs[..pi];
+                        let batch_in: Vec<(&[f32], usize, HessianKind<'_>)> = eids
+                            .iter()
+                            .map(|&e| {
+                                let hk = if c_tot[e] > 0 {
+                                    HessianKind::Block128(h_w2_blk_all[e].as_slice())
+                                } else {
+                                    HessianKind::Identity
+                                };
+                                (pruned_w2[e].2.as_slice(), latent, hk)
+                            })
+                            .collect();
+                        let prep = prep_experts_batch_fitq2(&batch_in, pi, suh_s, a.damp)?;
+                        prepped_w2_by_cols.insert(pi, (eids, prep));
+                    }
                 }
 
                 let enc = fitq_enc.as_mut().unwrap();
@@ -1498,7 +1592,10 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
                         Fitq2Code::T2p5 => a.keep_t2p5,
                         Fitq2Code::T2 => a.keep_t2,
                     };
-                    // Cut w1 in batches of `expert_batch` (all share cols=768!)
+                    // Cut w1 in batches of `expert_batch` (reusing hoisted PreppedExpert!).
+                    // T1.4: When w2 compensation will run on this code, keep w1_hat in RAM directly!
+                    let want_w1_hat_ram = cut_w2 && a.w1_w2_compensate && !w2_path.is_file();
+                    let mut w1_hat_ram: Vec<Option<Vec<f32>>> = Vec::new();
                     let mut w1_snr_sum = 0.0f64;
                     let w1_bytes_len = if !cut_w1 {
                         0usize
@@ -1508,33 +1605,31 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
                     } else {
                         let w1_t0 = std::time::Instant::now();
                         let mut w1_blobs: Vec<(u32, Vec<u8>)> = Vec::with_capacity(n_exp);
+                        if want_w1_hat_ram {
+                            w1_hat_ram = vec![None; n_exp];
+                        }
                         let mut e0 = 0usize;
                         while e0 < n_exp {
                             let e1 = (e0 + a.expert_batch).min(n_exp);
-                            let batch_in: Vec<(&[f32], usize, HessianKind<'_>)> = (e0..e1)
-                                .map(|e| {
-                                    (
-                                        pruned_w1[e].2.as_slice(),
-                                        pruned_w1[e].1,
-                                        HessianKind::Full(h_w1_all[e].as_slice()),
-                                    )
-                                })
-                                .collect();
-                            let res = quantize_experts_batch_fitq2_metal_ex(
+                            let refs: Vec<&PreppedExpert> = (e0..e1).map(|e| &prepped_w1_all[e]).collect();
+                            let res = quantize_prepped_experts_fitq2_metal(
                                 enc,
                                 Some(&mut ops),
-                                &batch_in,
+                                &refs,
                                 latent,
                                 code,
                                 &suh_w1_signs,
                                 &suh_w1_bits,
-                                a.damp,
                                 keep_ov,
                                 a.syav_prescale,
+                                want_w1_hat_ram,
                             )?;
-                            for (i, r) in res.into_iter().enumerate() {
+                            for (i, (r, dq_opt)) in res.into_iter().enumerate() {
                                 w1_snr_sum += r.snr_fitq2_db;
                                 w1_blobs.push((pruned_w1[e0 + i].0 as u32, r.blob));
+                                if want_w1_hat_ram {
+                                    w1_hat_ram[e0 + i] = dq_opt;
+                                }
                             }
                             e0 = e1;
                         }
@@ -1551,132 +1646,138 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
                         fm2e_w1.len()
                     };
 
-                    // Optional `phi_e`-shrunk `W1 -> W2` block-128 ridge error compensation:
-                    // cancels `clamped_relu2`'s strictly positive `+(δz)^2` DC bias from quantized `W1_hat`!
-                    // Batched in 64-expert chunks with Metal GEMM + 32-core par_for + active-index sparsity!
-                    let w2_comp_storage: Vec<Vec<f32>> = if cut_w2 && a.w1_w2_compensate && w1_path.is_file() {
+                    // T1.4: Metal-accelerated `phi_e`-shrunk `W1 -> W2` block-128 ridge compensation:
+                    // uses in-RAM `w1_hat_ram` (fallback to disk only on resume) + Metal `xtx_blk128_f32`
+                    // and `xty_blk128_f32` instead of scalar CPU f64 loops!
+                    let w2_comp_storage: Vec<Vec<f32>> = if cut_w2 && a.w1_w2_compensate && !w2_path.is_file() && (w1_hat_ram.len() == n_exp || w1_path.is_file()) {
                         let t_comp0 = std::time::Instant::now();
-                        let raw_fm2e_w1 = std::fs::read(&w1_path)?;
-                        let ents_w1 = parse_fm2e_layer_blob(&raw_fm2e_w1)?;
+                        let disk_fallback = if w1_hat_ram.len() == n_exp {
+                            None
+                        } else {
+                            let raw_fm2e_w1 = std::fs::read(&w1_path)?;
+                            let ents_w1 = parse_fm2e_layer_blob(&raw_fm2e_w1)?;
+                            Some((raw_fm2e_w1, ents_w1))
+                        };
                         let mut comp_all: Vec<Vec<f32>> = (0..n_exp).map(|_| Vec::new()).collect();
                         let chunk_sz = 64usize;
                         let mut c0_exp = 0usize;
                         while c0_exp < n_exp {
                             let c1_exp = (c0_exp + chunk_sz).min(n_exp);
                             let clen = c1_exp - c0_exp;
-                            // 1) Parallel dequant of w1_hat + x_e pack across CPU cores.
-                            let mut w1_hats: Vec<Option<Result<(Vec<f32>, Vec<f32>)>>> = (0..clen).map(|_| None).collect();
-                            let wh_ptr = w1_hats.as_mut_ptr() as usize;
+                            // 1) Parallel x_e pack (+ disk dequant only on resume fallback).
+                            let mut x_and_w1: Vec<Option<Result<(Vec<f32>, Option<Vec<f32>>)>>> =
+                                (0..clen).map(|_| None).collect();
+                            let xw_ptr = x_and_w1.as_mut_ptr() as usize;
                             crate::nemochonk::par_for(clen, |ci| {
                                 let e = c0_exp + ci;
                                 let bkt = &buckets[e];
                                 let m_e = bkt.len();
-                                if m_e == 0 || e >= ents_w1.len() {
+                                if m_e == 0 {
                                     return;
                                 }
-                                let ent = ents_w1[e];
-                                let off = ent.byte_offset as usize;
-                                let len = ent.byte_len as usize;
-                                let res = dequantize_matrix_fitq2(&raw_fm2e_w1[off..off + len]).map(|(_, _, w1_hat)| {
-                                    let mut x_e = vec![0.0f32; m_e * latent];
-                                    for (i, &(tok_m, _)) in bkt.iter().enumerate() {
-                                        x_e[i * latent..(i + 1) * latent]
-                                            .copy_from_slice(&lin[tok_m * latent..(tok_m + 1) * latent]);
+                                let mut x_e = vec![0.0f32; m_e * latent];
+                                for (i, &(tok_m, _)) in bkt.iter().enumerate() {
+                                    x_e[i * latent..(i + 1) * latent]
+                                        .copy_from_slice(&lin[tok_m * latent..(tok_m + 1) * latent]);
+                                }
+                                let res = if let Some((ref raw_fm2e_w1, ref ents_w1)) = disk_fallback {
+                                    if e >= ents_w1.len() {
+                                        return;
                                     }
-                                    (w1_hat, x_e)
-                                });
+                                    let ent = ents_w1[e];
+                                    let off = ent.byte_offset as usize;
+                                    let len = ent.byte_len as usize;
+                                    dequantize_matrix_fitq2(&raw_fm2e_w1[off..off + len])
+                                        .map(|(_, _, w1_hat)| (x_e, Some(w1_hat)))
+                                } else {
+                                    Ok((x_e, None))
+                                };
                                 unsafe {
-                                    *(wh_ptr as *mut Option<Result<(Vec<f32>, Vec<f32>)>>).add(ci) = Some(res);
+                                    *(xw_ptr as *mut Option<Result<(Vec<f32>, Option<Vec<f32>>)>>).add(ci) = Some(res);
                                 }
                             });
-                            // 2) Fast Metal GEMM for a_t & a_q across active experts in chunk.
-                            let mut acts_chunk: Vec<Option<(Vec<f32>, Vec<f32>)>> = Vec::with_capacity(clen);
-                            for (ci, opt) in w1_hats.into_iter().enumerate() {
+
+                            // 2) Fast Metal GEMM for a_t & a_q, then parallel activation + diff, then Metal xtx + xty!
+                            let mut raw_acts: Vec<Option<(Vec<f32>, Vec<f32>)>> = Vec::with_capacity(clen);
+                            for (ci, opt) in x_and_w1.into_iter().enumerate() {
                                 let e = c0_exp + ci;
                                 let pi = pruned_w2[e].1;
                                 let m_e = buckets[e].len();
                                 if let Some(res) = opt {
-                                    let (w1_hat, x_e) = res?;
+                                    let (x_e, w1_disk_opt) = res?;
+                                    let w1_hat_slice: &[f32] = match w1_disk_opt.as_deref() {
+                                        Some(s) => s,
+                                        None => w1_hat_ram[e].as_deref().unwrap(),
+                                    };
                                     let a_t = ops.mm_f32_t(&x_e, &pruned_w1[e].2, m_e, pi, latent)?;
-                                    let a_q = ops.mm_f32_t(&x_e, &w1_hat, m_e, pi, latent)?;
-                                    acts_chunk.push(Some((a_t, a_q)));
+                                    let a_q = ops.mm_f32_t(&x_e, w1_hat_slice, m_e, pi, latent)?;
+                                    raw_acts.push(Some((a_t, a_q)));
                                 } else {
-                                    acts_chunk.push(None);
+                                    raw_acts.push(None);
                                 }
                             }
-                            // 3) Parallel sparse block-128 ridge solve & W2* update across all CPU cores!
-                            let comp_ptr = comp_all.as_mut_ptr() as usize;
+                            // 2b) Parallel clamped_relu2 * wk -> in-place (diff = a_t - a_q, a_q)
+                            let ra_ptr = raw_acts.as_mut_ptr() as usize;
                             crate::nemochonk::par_for(clen, |ci| {
                                 let e = c0_exp + ci;
-                                let (live_cnt, pi, ref w2_orig_p) = pruned_w2[e];
-                                let mut w2_star = w2_orig_p.clone();
-                                if let Some((ref a_t_raw, ref a_q_raw)) = acts_chunk[ci] {
+                                let slot = unsafe {
+                                    &mut *(ra_ptr as *mut Option<(Vec<f32>, Vec<f32>)>).add(ci)
+                                };
+                                if let Some((ref mut a_t, ref mut a_q)) = slot {
+                                    let (live_cnt, pi, _) = pruned_w2[e];
                                     let bkt = &buckets[e];
-                                    let m_e = bkt.len();
-                                    let mut a_t = a_t_raw.clone();
-                                    let mut a_q = a_q_raw.clone();
                                     for (i, &(_, wk)) in bkt.iter().enumerate() {
                                         let rt = &mut a_t[i * pi..(i + 1) * pi];
                                         let rq = &mut a_q[i * pi..(i + 1) * pi];
                                         for j in 0..live_cnt {
-                                            rt[j] = clamped_relu2_f32(rt[j], cs) * wk;
-                                            rq[j] = clamped_relu2_f32(rq[j], cs) * wk;
+                                            let tv = clamped_relu2_f32(rt[j], cs) * wk;
+                                            let qv = clamped_relu2_f32(rq[j], cs) * wk;
+                                            rt[j] = tv - qv; // diff = a_t - a_q
+                                            rq[j] = qv;
                                         }
                                         for j in live_cnt..pi {
                                             rt[j] = 0.0;
                                             rq[j] = 0.0;
                                         }
                                     }
+                                }
+                            });
+                            // 2c) Metal block-128 Gram matrices: H_hat = A_q^T A_q, D_cross = Diff^T A_q
+                            let mut grams_chunk: Vec<Option<(Vec<f32>, Vec<f32>)>> = Vec::with_capacity(clen);
+                            for (ci, act_opt) in raw_acts.into_iter().enumerate() {
+                                let e = c0_exp + ci;
+                                let pi = pruned_w2[e].1;
+                                let m_e = buckets[e].len();
+                                if let Some((diff, a_q)) = act_opt {
+                                    let h_hat_f32 = ops.xtx_blk128_f32(&a_q, m_e, pi)?;
+                                    let d_cross_f32 = ops.xty_blk128_f32(&diff, &a_q, m_e, pi)?;
+                                    grams_chunk.push(Some((h_hat_f32, d_cross_f32)));
+                                } else {
+                                    grams_chunk.push(None);
+                                }
+                            }
+                            // 3) Parallel 128x128 ridge solve & W2* update across all CPU cores!
+                            let comp_ptr = comp_all.as_mut_ptr() as usize;
+                            crate::nemochonk::par_for(clen, |ci| {
+                                let e = c0_exp + ci;
+                                let (_live_cnt, pi, ref w2_orig_p) = pruned_w2[e];
+                                let mut w2_star = w2_orig_p.clone();
+                                if let Some((ref h_hat_all, ref d_cross_all)) = grams_chunk[ci] {
+                                    let m_e = buckets[e].len();
                                     let nblk = pi / 128;
                                     let shrink = (m_e as f64) / ((m_e as f64) + a.phi_k);
-                                    let mut nz_q = [0usize; 128];
-                                    let mut nz_qv = [0.0f64; 128];
-                                    let mut nz_p = [0usize; 128];
-                                    let mut nz_dv = [0.0f64; 128];
+                                    let mut h_hat = vec![0.0f64; 128 * 128];
+                                    let mut d_cross = vec![0.0f64; 128 * 128];
                                     for b in 0..nblk {
                                         let c0 = b * 128;
-                                        let mut h_hat = vec![0.0f64; 128 * 128];
-                                        let mut d_cross = vec![0.0f64; 128 * 128];
-                                        for i in 0..m_e {
-                                            let rt = &a_t[i * pi + c0..i * pi + c0 + 128];
-                                            let rq = &a_q[i * pi + c0..i * pi + c0 + 128];
-                                            let mut nq = 0usize;
-                                            let mut np = 0usize;
-                                            for k in 0..128 {
-                                                let qk = rq[k] as f64;
-                                                if qk != 0.0 {
-                                                    nz_q[nq] = k;
-                                                    nz_qv[nq] = qk;
-                                                    nq += 1;
-                                                }
-                                                let dk = (rt[k] - rq[k]) as f64;
-                                                if dk != 0.0 {
-                                                    nz_p[np] = k;
-                                                    nz_dv[np] = dk;
-                                                    np += 1;
-                                                }
-                                            }
-                                            if nq == 0 {
-                                                continue;
-                                            }
-                                            for a_idx in 0..nq {
-                                                let p = nz_q[a_idx];
-                                                let qp = nz_qv[a_idx];
-                                                let hrow = &mut h_hat[p * 128..(p + 1) * 128];
-                                                for b_idx in 0..nq {
-                                                    hrow[nz_q[b_idx]] += qp * nz_qv[b_idx];
-                                                }
-                                            }
-                                            for a_idx in 0..np {
-                                                let p = nz_p[a_idx];
-                                                let dp = nz_dv[a_idx];
-                                                let drow = &mut d_cross[p * 128..(p + 1) * 128];
-                                                for b_idx in 0..nq {
-                                                    drow[nz_q[b_idx]] += dp * nz_qv[b_idx];
-                                                }
-                                            }
+                                        let hb_src = &h_hat_all[b * 16384..(b + 1) * 16384];
+                                        let db_src = &d_cross_all[b * 16384..(b + 1) * 16384];
+                                        for i in 0..16384 {
+                                            h_hat[i] = hb_src[i] as f64;
+                                            d_cross[i] = db_src[i] as f64;
                                         }
-                                        let mdiag: f64 = (0..128).map(|i| h_hat[i * 128 + i]).sum::<f64>() / 128.0;
+                                        let mdiag: f64 =
+                                            (0..128).map(|i| h_hat[i * 128 + i]).sum::<f64>() / 128.0;
                                         if mdiag <= 1e-12 {
                                             continue;
                                         }
@@ -1685,7 +1786,8 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
                                             h_hat[i * 128 + i] += lam;
                                         }
                                         if let Some(s_mat) = solve_spd_right_blk(&h_hat, &d_cross, 128, 128) {
-                                            let s_f32: Vec<f32> = s_mat.iter().map(|&v| (shrink * v) as f32).collect();
+                                            let s_f32: Vec<f32> =
+                                                s_mat.iter().map(|&v| (shrink * v) as f32).collect();
                                             for r in 0..latent {
                                                 let w_row = &w2_orig_p[r * pi + c0..r * pi + c0 + 128];
                                                 let d_row = &mut w2_star[r * pi + c0..r * pi + c0 + 128];
@@ -1719,7 +1821,7 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
                         Vec::new()
                     };
 
-                    // Cut w2 grouped by padded_inter (so every batch shares exact cols!)
+                    // Cut w2 grouped by padded_inter (reusing hoisted PreppedExpert when uncompensated!)
                     let mut w2_snr_sum = 0.0f64;
                     let w2_bytes_len = if !cut_w2 {
                         0usize
@@ -1728,51 +1830,84 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
                         std::fs::metadata(&w2_path)?.len() as usize
                     } else {
                         let w2_t0 = std::time::Instant::now();
-                        let mut by_cols: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-                        for (e, (_, pi, _)) in pruned_w2.iter().enumerate() {
-                            by_cols.entry(*pi).or_default().push(e);
-                        }
                         let mut w2_blobs: Vec<Option<(u32, Vec<u8>)>> = vec![None; n_exp];
-                        for (pi, eids) in by_cols {
-                            let suh_s = &suh_w2_full_signs[..pi];
-                            let suh_b = &suh_w2_full_bits[..pi / 8];
-                            let mut i0 = 0usize;
-                            while i0 < eids.len() {
-                                let i1 = (i0 + a.expert_batch).min(eids.len());
-                                let batch_in: Vec<(&[f32], usize, HessianKind<'_>)> = (i0..i1)
-                                    .map(|k| {
-                                        let e = eids[k];
-                                        let hk = if c_tot[e] > 0 {
-                                            HessianKind::Block128(h_w2_blk_all[e].as_slice())
-                                        } else {
-                                            HessianKind::Identity
-                                        };
-                                        let w2_slice = if !w2_comp_storage.is_empty() {
-                                            w2_comp_storage[e].as_slice()
-                                        } else {
-                                            pruned_w2[e].2.as_slice()
-                                        };
-                                        (w2_slice, latent, hk)
-                                    })
-                                    .collect();
-                                let res = quantize_experts_batch_fitq2_metal_ex(
-                                    enc,
-                                    Some(&mut ops),
-                                    &batch_in,
-                                    pi,
-                                    code,
-                                    suh_s,
-                                    suh_b,
-                                    a.damp,
-                                    keep_ov,
-                                    a.syav_prescale,
-                                )?;
-                                for (k, r) in res.into_iter().enumerate() {
-                                    let e = eids[i0 + k];
-                                    w2_snr_sum += r.snr_fitq2_db;
-                                    w2_blobs[e] = Some((pruned_w2[e].0 as u32, r.blob));
+                        if !prepped_w2_by_cols.is_empty() && w2_comp_storage.is_empty() {
+                            for (&pi, (eids, prepped_vec)) in &prepped_w2_by_cols {
+                                let suh_s = &suh_w2_full_signs[..pi];
+                                let suh_b = &suh_w2_full_bits[..pi / 8];
+                                let mut i0 = 0usize;
+                                while i0 < eids.len() {
+                                    let i1 = (i0 + a.expert_batch).min(eids.len());
+                                    let refs: Vec<&PreppedExpert> =
+                                        (i0..i1).map(|k| &prepped_vec[k]).collect();
+                                    let res = quantize_prepped_experts_fitq2_metal(
+                                        enc,
+                                        Some(&mut ops),
+                                        &refs,
+                                        pi,
+                                        code,
+                                        suh_s,
+                                        suh_b,
+                                        keep_ov,
+                                        a.syav_prescale,
+                                        false,
+                                    )?;
+                                    for (k, (r, _)) in res.into_iter().enumerate() {
+                                        let e = eids[i0 + k];
+                                        w2_snr_sum += r.snr_fitq2_db;
+                                        w2_blobs[e] = Some((pruned_w2[e].0 as u32, r.blob));
+                                    }
+                                    i0 = i1;
                                 }
-                                i0 = i1;
+                            }
+                        } else {
+                            let mut by_cols: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+                            for (e, (_, pi, _)) in pruned_w2.iter().enumerate() {
+                                by_cols.entry(*pi).or_default().push(e);
+                            }
+                            for (pi, eids) in by_cols {
+                                let suh_s = &suh_w2_full_signs[..pi];
+                                let suh_b = &suh_w2_full_bits[..pi / 8];
+                                let mut i0 = 0usize;
+                                while i0 < eids.len() {
+                                    let i1 = (i0 + a.expert_batch).min(eids.len());
+                                    let batch_in: Vec<(&[f32], usize, HessianKind<'_>)> = (i0..i1)
+                                        .map(|k| {
+                                            let e = eids[k];
+                                            let hk = if c_tot[e] > 0 {
+                                                HessianKind::Block128(h_w2_blk_all[e].as_slice())
+                                            } else {
+                                                HessianKind::Identity
+                                            };
+                                            let w2_slice = if !w2_comp_storage.is_empty() {
+                                                w2_comp_storage[e].as_slice()
+                                            } else {
+                                                pruned_w2[e].2.as_slice()
+                                            };
+                                            (w2_slice, latent, hk)
+                                        })
+                                        .collect();
+                                    let prep = prep_experts_batch_fitq2(&batch_in, pi, suh_s, a.damp)?;
+                                    let refs: Vec<&PreppedExpert> = prep.iter().collect();
+                                    let res = quantize_prepped_experts_fitq2_metal(
+                                        enc,
+                                        Some(&mut ops),
+                                        &refs,
+                                        pi,
+                                        code,
+                                        suh_s,
+                                        suh_b,
+                                        keep_ov,
+                                        a.syav_prescale,
+                                        false,
+                                    )?;
+                                    for (k, (r, _)) in res.into_iter().enumerate() {
+                                        let e = eids[i0 + k];
+                                        w2_snr_sum += r.snr_fitq2_db;
+                                        w2_blobs[e] = Some((pruned_w2[e].0 as u32, r.blob));
+                                    }
+                                    i0 = i1;
+                                }
                             }
                         }
                         let w2_final: Vec<(u32, Vec<u8>)> =

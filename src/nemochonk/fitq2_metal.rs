@@ -3,7 +3,9 @@
 //! 1-sided `had128` rotation, Reverse-Cholesky Block-LDLQ (`16`-col), and closed-form FP32 Hessian-refit
 //! per-row scales. Zero PyTorch dependencies; composes directly with `crate::glimmer::fitq2`.
 
+#[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString};
+#[cfg(target_os = "macos")]
 use std::os::raw::{c_char, c_void};
 
 use anyhow::{bail, Result};
@@ -12,9 +14,11 @@ use rand_chacha::ChaCha8Rng;
 
 use crate::nemochonk::par_for;
 use crate::glimmer::exl3::fwht_in_place_f32;
+use crate::glimmer::fitq2::Fitq2Code;
+#[cfg(target_os = "macos")]
 use crate::glimmer::fitq2::{
     fitq2_syav_decode_u8x4, fitq2_t3p5_decode_u8x4, pack_fine_words_f2_tile, pack_fitq2_matrix,
-    symbols_to_msb_ring_words_tile, Fitq2Code, FITQ2_K0_T3P5, FITQ2_K_T2,
+    symbols_to_msb_ring_words_tile, FITQ2_K0_T3P5, FITQ2_K_T2,
 };
 
 #[cfg(target_os = "macos")]
@@ -74,6 +78,7 @@ extern "C" {
     ) -> i32;
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Fast32Params {
@@ -102,6 +107,7 @@ struct Fast32Params {
     spill_stride_u64: u32,
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SplitParams {
@@ -127,6 +133,7 @@ struct SplitParams {
     centre: f32,
     unit: f32,
     has_cend: i32,
+    skip_fine: i32,
 }
 
 #[cfg(target_os = "macos")]
@@ -275,20 +282,47 @@ impl MetalFitq2Encoder {
         cend: Option<&[i32]>,
         keep: usize,
     ) -> Result<Vec<i64>> {
+        self.run_fast32_pass_ex(code, x_in, n_tiles, n_steps, cstart, cend, keep, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_fast32_pass_ex(
+        &mut self,
+        code: Fitq2Code,
+        x_in: &[f32],
+        n_tiles: usize,
+        n_steps: usize,
+        cstart: Option<&[i32]>,
+        cend: Option<&[i32]>,
+        keep: usize,
+        force_kernel: Option<&str>,
+    ) -> Result<Vec<i64>> {
         let k_s = code.k_s() as i32;
         let l = 32i32;
         let lg = l - k_s;
         let lb = lg - k_s;
-        let use_k128 = keep <= 128 && lb <= 16;
-        let grid = n_tiles.min(if use_k128 { 1920 } else { 480 }) as u32;
+        let fn_name = match force_kernel {
+            Some(k) => k,
+            None => {
+                if keep <= 128 && lb <= 16 {
+                    "pm32_m6_k128"
+                } else if keep <= 256 && lb <= 16 && code != Fitq2Code::T3 {
+                    // On-chip SRAM pm32_m6_k256 wins 1.18-1.23x on T2/T2p5; T3 (R=4096) prefers
+                    // pm32_m6_k512's 2-TG/core occupancy + 4096-entry SLC-resident buffer!
+                    "pm32_m6_k256"
+                } else {
+                    "pm32_m6_k512"
+                }
+            }
+        };
+        let (tx, grid, buf_stride_u64, spill_stride_u64, needs_buf_priv) = match fn_name {
+            "pm32_m6_k128" => (128u32, n_tiles.min(1920) as u32, 0u32, 8192u32 + 1024u32, false),
+            "pm32_m6_k256" => (256u32, n_tiles.min(1280) as u32, 0u32, 16384u32 + 2048u32, false),
+            "pm32_m6_k512" => (256u32, n_tiles.min(480) as u32, 4096u32, 16384u32 + 4096u32, true),
+            other => bail!("unknown fast32 kernel {other:?}"),
+        };
         let n = n_steps as i32;
         let bt_stride_u32 = (n as u32) * (keep as u32);
-        let buf_stride_u64 = if use_k128 { 0u32 } else { 4096u32 };
-        let spill_stride_u64 = if use_k128 {
-            8192u32 + 1024u32
-        } else {
-            16384u32 + 4096u32
-        };
 
         let ctx = self.ctx_fast32;
         let xb = self.x_buf.ensure(ctx, x_in.len() * 4, false)?;
@@ -372,17 +406,15 @@ impl MetalFitq2Encoder {
             len: std::mem::size_of::<Fast32Params>() as u32,
         });
         slots.push(MtlSlot { index: 10, buf: spb, bytes: std::ptr::null(), len: 0 });
-        let (fn_name, tx) = if use_k128 {
-            slots.push(MtlSlot { index: 11, buf: wqb, bytes: std::ptr::null(), len: 0 });
-            ("pm32_m6_k128", 128u32)
-        } else {
+        if needs_buf_priv {
             let bufb = self
                 .buf_priv
                 .ensure(ctx, (grid as usize) * (buf_stride_u64 as usize) * 8, true)?;
             slots.push(MtlSlot { index: 11, buf: bufb, bytes: std::ptr::null(), len: 0 });
             slots.push(MtlSlot { index: 12, buf: wqb, bytes: std::ptr::null(), len: 0 });
-            ("pm32_m6_k512", 256u32)
-        };
+        } else {
+            slots.push(MtlSlot { index: 11, buf: wqb, bytes: std::ptr::null(), len: 0 });
+        }
         let cname = CString::new(fn_name)?;
         let mut err_buf = [0 as c_char; 1024];
         let rc = unsafe {
@@ -414,24 +446,47 @@ impl MetalFitq2Encoder {
         Ok(self.states_buf.as_slice::<i64>(n_tiles * n_steps).to_vec())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_split_t3p5_pass(
         &mut self,
         x_in: &[f32],
         n_tiles: usize,
+        n_steps: usize,
         cstart: &[i32],
         cend: Option<&[i32]>,
         keep: usize,
+        skip_fine: bool,
+        force_kernel: Option<&str>,
     ) -> Result<Vec<i64>> {
         let ctx = self.ctx_split;
         let keep = keep.min(1024);
-        let n = 64i32;
+        let n = n_steps as i32;
         let l = 24i32;
         let k_s_c = 6i32;
         let lg = l - k_s_c; // 18
         let lb = lg - k_s_c; // 12
         let r = 1i32 << k_s_c; // 64
-        let buf = if keep <= 512 { 2048i32 } else { 4096i32 };
-        let grid = n_tiles.min(640) as u32;
+        let fn_name = match force_kernel {
+            Some(k) => k,
+            None => {
+                if keep <= 128 {
+                    "pmsplit_fast_q2_k6_128"
+                } else if keep <= 256 {
+                    "pmsplit_fast_q2_k6_256"
+                } else if keep <= 512 {
+                    "pmsplit_fast_q2_k6_512"
+                } else {
+                    "pmsplit_fast_q2_k6"
+                }
+            }
+        };
+        let (buf, tx, grid) = match fn_name {
+            "pmsplit_fast_q2_k6_128" => (512i32, 128u32, n_tiles.min(1920) as u32),
+            "pmsplit_fast_q2_k6_256" => (1024i32, 128u32, n_tiles.min(1280) as u32),
+            "pmsplit_fast_q2_k6_512" => (2048i32, 256u32, n_tiles.min(640) as u32),
+            "pmsplit_fast_q2_k6" => (4096i32, 256u32, n_tiles.min(640) as u32),
+            other => bail!("unknown split kernel {other:?}"),
+        };
         let stride_u64 = (2 * buf + 16) as u64;
 
         let xb = self.x_buf.ensure(ctx, x_in.len() * 4, false)?;
@@ -450,7 +505,7 @@ impl MetalFitq2Encoder {
             self.ce_buf.as_slice_mut::<i32>(1)[0] = 0;
         }
 
-        let stb = self.states_buf.ensure(ctx, n_tiles * 64 * 8, false)?;
+        let stb = self.states_buf.ensure(ctx, n_tiles * n_steps * 8, false)?;
         let statb = self.status_buf.ensure(ctx, n_tiles * 4, false)?;
         self.status_buf.as_slice_mut::<i32>(n_tiles).fill(0);
 
@@ -459,7 +514,7 @@ impl MetalFitq2Encoder {
 
         let btb = self
             .bt_priv
-            .ensure(ctx, (grid as usize) * (n as usize) * keep * 4, true)?;
+            .ensure(ctx, (grid as usize) * n_steps * keep * 4, true)?;
         let scb = self
             .sc_priv
             .ensure(ctx, (grid as usize) * (stride_u64 as usize) * 8, true)?;
@@ -487,6 +542,7 @@ impl MetalFitq2Encoder {
             centre: Fitq2Code::T3p5.centre_f32(),
             unit: Fitq2Code::T3p5.unit_f32(),
             has_cend: if cend.is_some() { 1 } else { 0 },
+            skip_fine: if skip_fine { 1 } else { 0 },
         };
 
         let slots = [
@@ -511,11 +567,6 @@ impl MetalFitq2Encoder {
             },
             MtlSlot { index: 9, buf: wqb, bytes: std::ptr::null(), len: 0 },
         ];
-        let fn_name = if keep <= 512 {
-            "pmsplit_fast_q2_k6_512"
-        } else {
-            "pmsplit_fast_q2_k6"
-        };
         let cname = CString::new(fn_name)?;
         let mut err_buf = [0 as c_char; 1024];
         let rc = unsafe {
@@ -527,7 +578,7 @@ impl MetalFitq2Encoder {
                 grid,
                 1,
                 1,
-                256,
+                tx,
                 1,
                 1,
                 err_buf.as_mut_ptr(),
@@ -544,7 +595,7 @@ impl MetalFitq2Encoder {
                 bail!("{fn_name}: tile {i}/{n_tiles} returned non-zero status={st}");
             }
         }
-        Ok(self.states_buf.as_slice::<i64>(n_tiles * 64).to_vec())
+        Ok(self.states_buf.as_slice::<i64>(n_tiles * n_steps).to_vec())
     }
 
     /// Run 2-pass circular tail-biting FITQ2 Metal encoding on `n_tiles` normalized `16x16` tiles
@@ -606,6 +657,10 @@ impl MetalFitq2Encoder {
                 (res2, dt_roll, dt_p1, dt_p2)
             }
             Fitq2Code::T3p5 => {
+                // Full-64 Pass 1 with `skip_fine = true` preserves bit-exact tail-biting seam `ov`
+                // (empirical check: short-horizon N_P1=20 drops -0.063 dB at keep=128 because the
+                // 262,144-state coarse beam needs full lookahead, whereas skipping Pass-1 fine-bit
+                // search is 100% bit-exact!).
                 let mut x_roll = vec![0.0f32; x_tiles.len()];
                 for b in 0..n_tiles {
                     let src = &x_tiles[b * 256..(b + 1) * 256];
@@ -618,13 +673,13 @@ impl MetalFitq2Encoder {
                 let zeros = vec![0i32; n_tiles];
                 let mask_g = (1u32 << 18) - 1;
                 let tp1 = std::time::Instant::now();
-                let st1 = self.run_split_t3p5_pass(&x_roll, n_tiles, &zeros, None, keep)?;
+                let st1 = self.run_split_t3p5_pass(&x_roll, n_tiles, 64, &zeros, None, keep, true, None)?;
                 let dt_p1 = tp1.elapsed().as_secs_f64();
                 let ov: Vec<i32> = (0..n_tiles)
                     .map(|b| (((st1[b * 64 + 32] as u64 as u32) >> 6) & mask_g) as i32)
                     .collect();
                 let tp2 = std::time::Instant::now();
-                let res2 = self.run_split_t3p5_pass(x_tiles, n_tiles, &ov, Some(&ov), keep)?;
+                let res2 = self.run_split_t3p5_pass(x_tiles, n_tiles, 64, &ov, Some(&ov), keep, false, None)?;
                 let dt_p2 = tp2.elapsed().as_secs_f64();
                 (res2, dt_roll, dt_p1, dt_p2)
             }
@@ -983,17 +1038,91 @@ impl CachedLdlqPlanF32 {
     }
 }
 
-/// Ultra-fast Muse/Dense FITQ2 Block-LDLQ quantizer using a pre-factored `CachedLdlqPlanF32` + Metal GPU
-/// `mm_f32_t` closed-form Hessian row-scale refit + zero-extra-FLOP two-sided `H_in x H_out` error!
-/// Returns `(Fitq2QuantResult, two_sided_abs_cost, two_sided_rel_err, two_sided_snr_db)`.
+/// Rate-invariant pre-computed data for a dense projection (`w_rot_orig`, per-row `rms`,
+/// and `wh_all_orig = W_orig @ H_damped`), hoisted ONCE outside `for &code in &codes`!
+#[cfg(target_os = "macos")]
+pub struct PreppedDenseMatrixF32 {
+    pub rows: usize,
+    pub cols: usize,
+    pub w_rot_orig: Vec<f32>,
+    pub rms: Vec<f32>,
+    pub wh_all_orig: Vec<f32>,
+}
+
+#[cfg(target_os = "macos")]
+impl PreppedDenseMatrixF32 {
+    pub fn build(
+        mut ops: Option<&mut crate::nemochonk::metal_ops::NemoMetalOps>,
+        w_orig: &[f32],
+        rows: usize,
+        cols: usize,
+        cached: &CachedLdlqPlanF32,
+        suh_signs: &[f32],
+        rhs_already_loaded: bool,
+    ) -> Result<Self> {
+        if !rows.is_multiple_of(16) || !cols.is_multiple_of(128) {
+            bail!("FITQ2 requires rows % 16 == 0 and cols % 128 == 0, got [{rows}, {cols}]");
+        }
+        assert_eq!(cached.cols, cols);
+        let w_rot_orig = had128_fwd_rows(w_orig, rows, cols, suh_signs);
+        let mut rms = vec![1.0f32; rows];
+        for r in 0..rows {
+            let row = &w_rot_orig[r * cols..(r + 1) * cols];
+            let ss: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            let v = (ss / (cols as f64)).sqrt() as f32;
+            rms[r] = if v > 1e-12 && v.is_finite() { v } else { 1.0 };
+        }
+        let mut wh_all_orig = vec![0.0f32; rows * cols];
+        let chunk_rows = 2048usize;
+        if let Some(mops) = ops.as_deref_mut() {
+            if !rhs_already_loaded {
+                mops.load_rhs_f32(&cached.h_damped_orig_f32)?;
+            }
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let r1 = (r0 + chunk_rows).min(rows);
+                let rlen = r1 - r0;
+                let w_chunk = &w_orig[r0 * cols..r1 * cols];
+                let wh = mops.mm_f32_t_cached_rhs(w_chunk, rlen, cols, cols)?;
+                wh_all_orig[r0 * cols..r1 * cols].copy_from_slice(&wh);
+                r0 = r1;
+            }
+        } else {
+            let wh_p = wh_all_orig.as_mut_ptr() as usize;
+            par_for(rows, |r| {
+                let wr = &w_orig[r * cols..(r + 1) * cols];
+                let whr = unsafe {
+                    std::slice::from_raw_parts_mut((wh_p as *mut f32).add(r * cols), cols)
+                };
+                for j in 0..cols {
+                    let wj = wr[j];
+                    let hrow = &cached.h_damped_orig_f32[j * cols..(j + 1) * cols];
+                    for k in 0..cols {
+                        whr[k] += wj * hrow[k];
+                    }
+                }
+            });
+        }
+        Ok(Self {
+            rows,
+            cols,
+            w_rot_orig,
+            rms,
+            wh_all_orig,
+        })
+    }
+}
+
+/// Ultra-fast Muse/Dense FITQ2 Block-LDLQ quantizer using pre-hoisted `PreppedDenseMatrixF32` +
+/// persistent GPU `H_damped` RHS buffer (zero re-copy of `H_damped`, zero re-rotation, zero
+/// re-computation of `W @ H_damped` across rates!).
 #[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
-pub fn quantize_matrix_fitq2_with_cached_ldlq(
+pub fn quantize_matrix_fitq2_with_prepped_ldlq(
     enc: &mut MetalFitq2Encoder,
     mut ops: Option<&mut crate::nemochonk::metal_ops::NemoMetalOps>,
+    prepped: &PreppedDenseMatrixF32,
     w_orig: &[f32],
-    rows: usize,
-    cols: usize,
     code: Fitq2Code,
     cached: &CachedLdlqPlanF32,
     suh_signs: &[f32],
@@ -1001,20 +1130,14 @@ pub fn quantize_matrix_fitq2_with_cached_ldlq(
     keep_override: Option<usize>,
     syav_prescale_override: Option<f32>,
     h_out_diag: Option<&[f64]>,
+    rhs_already_loaded: bool,
 ) -> Result<(Fitq2QuantResult, f64, f64, f64)> {
-    if !rows.is_multiple_of(16) || !cols.is_multiple_of(128) {
-        bail!("FITQ2 requires rows % 16 == 0 and cols % 128 == 0, got [{rows}, {cols}]");
-    }
+    let rows = prepped.rows;
+    let cols = prepped.cols;
     assert_eq!(cached.cols, cols);
-    let w_rot_orig = had128_fwd_rows(w_orig, rows, cols, suh_signs);
+    let w_rot_orig = &prepped.w_rot_orig;
     let gamma = syav_prescale_for_code(code, syav_prescale_override);
-    let mut s_row_init = vec![1.0f32; rows];
-    for r in 0..rows {
-        let row = &w_rot_orig[r * cols..(r + 1) * cols];
-        let ss: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
-        let rms = (ss / (cols as f64)).sqrt() as f32;
-        s_row_init[r] = if rms > 1e-12 && rms.is_finite() { rms * gamma } else { 1.0 };
-    }
+    let s_row_init: Vec<f32> = prepped.rms.iter().map(|&r| r * gamma).collect();
 
     let tr = rows / 16;
     let tc = cols / 16;
@@ -1101,8 +1224,13 @@ pub fn quantize_matrix_fitq2_with_cached_ldlq(
     }
 
     // Closed-form FP32 Hessian-weighted per-row scale refit + zero-extra-FLOP two-sided H_in x H_out error!
-    // Unrotated space preserves exact inner products: W_rot H_rot Q_rot^T == W_orig H_orig Q_orig^T.
+    // Reuses precomputed `prepped.wh_all_orig` AND persistent GPU `H_damped` RHS!
     let q_orig = had128_inv_rows(&q_rot, rows, cols, suh_signs);
+    if !rhs_already_loaded {
+        if let Some(mops) = ops.as_deref_mut() {
+            mops.load_rhs_f32(&cached.h_damped_orig_f32)?;
+        }
+    }
     let mut s_final = vec![1.0f32; rows];
     let mut whw = 0.0f64;
     let mut e1 = 0.0f64;
@@ -1117,35 +1245,26 @@ pub fn quantize_matrix_fitq2_with_cached_ldlq(
         let rlen = r1 - r0;
         let w_chunk = &w_orig[r0 * cols..r1 * cols];
         let q_chunk = &q_orig[r0 * cols..r1 * cols];
-        let (wh_all, qh_all) = if let Some(mops) = ops.as_deref_mut() {
-            let wh = mops.mm_f32_t(w_chunk, &cached.h_damped_orig_f32, rlen, cols, cols)?;
-            let qh = mops.mm_f32_t(q_chunk, &cached.h_damped_orig_f32, rlen, cols, cols)?;
-            (wh, qh)
+        let wh_all = &prepped.wh_all_orig[r0 * cols..r1 * cols];
+        let qh_all = if let Some(mops) = ops.as_deref_mut() {
+            mops.mm_f32_t_cached_rhs(q_chunk, rlen, cols, cols)?
         } else {
-            let mut wh = vec![0.0f32; rlen * cols];
             let mut qh = vec![0.0f32; rlen * cols];
-            let wh_p = wh.as_mut_ptr() as usize;
             let qh_p = qh.as_mut_ptr() as usize;
             par_for(rlen, |ri| {
-                let wr = &w_chunk[ri * cols..(ri + 1) * cols];
                 let qr = &q_chunk[ri * cols..(ri + 1) * cols];
-                let whr = unsafe {
-                    std::slice::from_raw_parts_mut((wh_p as *mut f32).add(ri * cols), cols)
-                };
                 let qhr = unsafe {
                     std::slice::from_raw_parts_mut((qh_p as *mut f32).add(ri * cols), cols)
                 };
                 for j in 0..cols {
-                    let wj = wr[j];
                     let qj = qr[j];
                     let hrow = &cached.h_damped_orig_f32[j * cols..(j + 1) * cols];
                     for k in 0..cols {
-                        whr[k] += wj * hrow[k];
                         qhr[k] += qj * hrow[k];
                     }
                 }
             });
-            (wh, qh)
+            qh
         };
 
         for ri in 0..rlen {
@@ -1204,8 +1323,53 @@ pub fn quantize_matrix_fitq2_with_cached_ldlq(
     ))
 }
 
+/// Ultra-fast Muse/Dense FITQ2 Block-LDLQ quantizer using a pre-factored `CachedLdlqPlanF32` + Metal GPU
+/// `mm_f32_t` closed-form Hessian row-scale refit + zero-extra-FLOP two-sided `H_in x H_out` error!
+/// Returns `(Fitq2QuantResult, two_sided_abs_cost, two_sided_rel_err, two_sided_snr_db)`.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_matrix_fitq2_with_cached_ldlq(
+    enc: &mut MetalFitq2Encoder,
+    mut ops: Option<&mut crate::nemochonk::metal_ops::NemoMetalOps>,
+    w_orig: &[f32],
+    rows: usize,
+    cols: usize,
+    code: Fitq2Code,
+    cached: &CachedLdlqPlanF32,
+    suh_signs: &[f32],
+    suh_bits: &[u8],
+    keep_override: Option<usize>,
+    syav_prescale_override: Option<f32>,
+    h_out_diag: Option<&[f64]>,
+) -> Result<(Fitq2QuantResult, f64, f64, f64)> {
+    let prepped = PreppedDenseMatrixF32::build(
+        ops.as_deref_mut(),
+        w_orig,
+        rows,
+        cols,
+        cached,
+        suh_signs,
+        false,
+    )?;
+    quantize_matrix_fitq2_with_prepped_ldlq(
+        enc,
+        ops,
+        &prepped,
+        w_orig,
+        code,
+        cached,
+        suh_signs,
+        suh_bits,
+        keep_override,
+        syav_prescale_override,
+        h_out_diag,
+        true,
+    )
+}
+
 /// Parallelized closed-form FITQ 2.0 FP32 Hessian-weighted per-row scale refit supporting both
 /// full `[cols, cols]` and block-128 `[cols/128, 128, 128]` Hessians.
+#[cfg(target_os = "macos")]
 fn refit_row_scales_parallel(
     w_rot_orig: &[f32],
     q_rot: &[f32],
@@ -1426,50 +1590,37 @@ pub fn quantize_experts_batch_fitq2_metal(
     )
 }
 
-#[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
-pub fn quantize_experts_batch_fitq2_metal_ex(
-    enc: &mut MetalFitq2Encoder,
-    mut ops: Option<&mut crate::nemochonk::metal_ops::NemoMetalOps>,
-    matrices: &[(&[f32], usize, HessianKind<'_>)], // (w_orig, rows, hessian)
+/// Rate-invariant precomputed Hadamard rotation, RMS scales, and Block-LDLQ Cholesky plan
+/// for a single MoE expert matrix, hoisted ONCE outside `for &code in &codes`!
+pub struct PreppedExpert {
+    pub rows: usize,
+    pub cols: usize,
+    pub tr: usize,
+    pub w_rot_orig: Vec<f32>,
+    pub rms: Vec<f32>,
+    pub plan: BlockLdlqPlan,
+}
+
+/// Prepare `matrices` (Hadamard rotation + Cholesky LDLQ plan + per-row RMS) in parallel ONCE
+/// so multi-rate cuts (`t2`, `t2p5`, `t3`, `t3p5`) never repeat Cholesky or FWHT prep!
+pub fn prep_experts_batch_fitq2(
+    matrices: &[(&[f32], usize, HessianKind<'_>)],
     cols: usize,
-    code: Fitq2Code,
     suh_signs: &[f32],
-    suh_bits: &[u8],
     damp: f64,
-    keep_override: Option<usize>,
-    syav_prescale_override: Option<f32>,
-) -> Result<Vec<Fitq2QuantResult>> {
+) -> Result<Vec<PreppedExpert>> {
     if matrices.is_empty() {
         return Ok(Vec::new());
     }
     if !cols.is_multiple_of(128) {
         bail!("FITQ2 requires cols % 128 == 0, got {cols}");
     }
-    let tc = cols / 16;
-    let tw = code.tile_words() as usize;
-
-    struct ExpState {
-        rows: usize,
-        tr: usize,
-        w_rot_orig: Vec<f32>,
-        w_cur: Vec<f32>,
-        q_rot: Vec<f32>,
-        s_row_init: Vec<f32>,
-        plan: BlockLdlqPlan,
-        tile_words: Vec<u32>,
-    }
-
-    let prof = std::env::var("FITQ2_PROFILE").is_ok();
-    let t_prep0 = std::time::Instant::now();
-    // Parallelize Hadamard rotation + Cholesky LDLQ plan across experts using glimmer pool
-    // (sets IN_GLIMMER_POOL on worker threads so inner had128_fwd_rows runs lock-free!).
     let n_mat = matrices.len();
-    let mut states_opt: Vec<Option<Result<ExpState>>> = (0..n_mat).map(|_| None).collect();
-    let out_ptr = states_opt.as_mut_ptr() as usize;
+    let mut out_opt: Vec<Option<Result<PreppedExpert>>> = (0..n_mat).map(|_| None).collect();
+    let out_ptr = out_opt.as_mut_ptr() as usize;
     par_for(n_mat, |idx| {
         let (w_orig, rows, ref hkind) = matrices[idx];
-        let res = (|| -> Result<ExpState> {
+        let res = (|| -> Result<PreppedExpert> {
             if !rows.is_multiple_of(16) {
                 bail!("FITQ2 requires rows % 16 == 0, got {rows}");
             }
@@ -1494,36 +1645,85 @@ pub fn quantize_experts_batch_fitq2_metal_ex(
                     build_block_ldlq_plan_blk128(&h_rot, cols, damp)?
                 }
             };
-            let gamma = syav_prescale_for_code(code, syav_prescale_override);
-            let mut s_row_init = vec![1.0f32; rows];
+            let mut rms = vec![1.0f32; rows];
             for r in 0..rows {
                 let row = &w_rot_orig[r * cols..(r + 1) * cols];
                 let ss: f64 = row.iter().map(|&v| (v as f64) * (v as f64)).sum();
-                let rms = (ss / (cols as f64)).sqrt() as f32;
-                s_row_init[r] = if rms > 1e-12 && rms.is_finite() { rms * gamma } else { 1.0 };
+                let v = (ss / (cols as f64)).sqrt() as f32;
+                rms[r] = if v > 1e-12 && v.is_finite() { v } else { 1.0 };
             }
-            let tr = rows / 16;
-            let w_cur = w_rot_orig.clone();
-            Ok(ExpState {
+            Ok(PreppedExpert {
                 rows,
-                tr,
+                cols,
+                tr: rows / 16,
                 w_rot_orig,
-                w_cur,
-                q_rot: vec![0.0f32; rows * cols],
-                s_row_init,
+                rms,
                 plan,
-                tile_words: vec![0u32; tr * tc * tw],
             })
         })();
         unsafe {
-            *(out_ptr as *mut Option<Result<ExpState>>).add(idx) = Some(res);
+            *(out_ptr as *mut Option<Result<PreppedExpert>>).add(idx) = Some(res);
         }
     });
-    let mut states: Vec<ExpState> = Vec::with_capacity(n_mat);
-    for opt in states_opt {
-        states.push(opt.unwrap()?);
+    let mut out = Vec::with_capacity(n_mat);
+    for opt in out_opt {
+        out.push(opt.unwrap()?);
+    }
+    Ok(out)
+}
+
+/// Quantize a batch of pre-hoisted `PreppedExpert`s for one `Fitq2Code`, optionally returning
+/// exact unrotated FP32 dequantized weights in RAM (`return_dequant = true`) so downstream
+/// `w1 -> w2` ridge compensation avoids re-reading & CPU-dequanting `.fm2e` from disk!
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_prepped_experts_fitq2_metal(
+    enc: &mut MetalFitq2Encoder,
+    mut ops: Option<&mut crate::nemochonk::metal_ops::NemoMetalOps>,
+    prepped: &[&PreppedExpert],
+    cols: usize,
+    code: Fitq2Code,
+    suh_signs: &[f32],
+    suh_bits: &[u8],
+    keep_override: Option<usize>,
+    syav_prescale_override: Option<f32>,
+    return_dequant: bool,
+) -> Result<Vec<(Fitq2QuantResult, Option<Vec<f32>>)>> {
+    if prepped.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !cols.is_multiple_of(128) {
+        bail!("FITQ2 requires cols % 128 == 0, got {cols}");
+    }
+    let tc = cols / 16;
+    let tw = code.tile_words() as usize;
+    let gamma = syav_prescale_for_code(code, syav_prescale_override);
+
+    struct RunState {
+        rows: usize,
+        tr: usize,
+        w_cur: Vec<f32>,
+        q_rot: Vec<f32>,
+        s_row_init: Vec<f32>,
+        tile_words: Vec<u32>,
     }
 
+    let prof = std::env::var("FITQ2_PROFILE").is_ok();
+    let t_prep0 = std::time::Instant::now();
+    let mut states: Vec<RunState> = prepped
+        .iter()
+        .map(|p| {
+            assert_eq!(p.cols, cols);
+            RunState {
+                rows: p.rows,
+                tr: p.tr,
+                w_cur: p.w_rot_orig.clone(),
+                q_rot: vec![0.0f32; p.rows * cols],
+                s_row_init: p.rms.iter().map(|&r| r * gamma).collect(),
+                tile_words: vec![0u32; p.tr * tc * tw],
+            }
+        })
+        .collect();
     let dt_prep = t_prep0.elapsed().as_secs_f64();
     let mut dt_pack = 0.0f64;
     let mut dt_enc = 0.0f64;
@@ -1536,10 +1736,8 @@ pub fn quantize_experts_batch_fitq2_metal_ex(
         total_tr += st.tr;
     }
 
-    let all_blk128 = states.iter().all(|st| st.plan.is_blk128);
+    let all_blk128 = prepped.iter().all(|p| p.plan.is_blk128);
     if all_blk128 && cols > 128 {
-        // Block128 parallel batching: ALL n_blk128 = cols/128 independent 128-col blocks execute
-        // simultaneously in ONLY 8 sequential Metal dispatches (sub_c in 0..8) instead of 8*n_blk128!
         let n_blk128 = cols / 128;
         let total_tiles = total_tr * n_blk128;
         let mut x_blk = vec![0.0f32; total_tiles * 256];
@@ -1581,7 +1779,8 @@ pub fn quantize_experts_batch_fitq2_metal_ex(
             let t_ob = std::time::Instant::now();
             let st_ptr = states.as_mut_ptr() as usize;
             par_for(states.len(), |si| {
-                let st = unsafe { &mut *(st_ptr as *mut ExpState).add(si) };
+                let st = unsafe { &mut *(st_ptr as *mut RunState).add(si) };
+                let plan = &prepped[si].plan;
                 let base_tile = tile_offs[si] * n_blk128;
                 let mut err_blk = vec![0.0f32; st.rows * 16];
                 for blk_idx in 0..n_blk128 {
@@ -1604,7 +1803,7 @@ pub fn quantize_experts_batch_fitq2_metal_ex(
                             }
                         }
                     }
-                    let m_mat = &st.plan.update_mats[c_tile];
+                    let m_mat = &plan.update_mats[c_tile];
                     if !m_mat.is_empty() {
                         let c1 = c0 + 16;
                         let rest = (blk_idx + 1) * 128 - c1;
@@ -1626,7 +1825,6 @@ pub fn quantize_experts_batch_fitq2_metal_ex(
         }
     } else {
         let mut x_blk = vec![0.0f32; total_tr * 256];
-
         for c_tile in 0..tc {
             let t_pk = std::time::Instant::now();
             let c0 = c_tile * 16;
@@ -1660,10 +1858,10 @@ pub fn quantize_experts_batch_fitq2_metal_ex(
             dt_enc += t_en.elapsed().as_secs_f64();
 
             let t_ob = std::time::Instant::now();
-            // Scatter & apply Block-LDLQ OBS update across all experts in parallel (1 coarse dispatch per c_tile!).
             let st_ptr = states.as_mut_ptr() as usize;
             par_for(states.len(), |si| {
-                let st = unsafe { &mut *(st_ptr as *mut ExpState).add(si) };
+                let st = unsafe { &mut *(st_ptr as *mut RunState).add(si) };
+                let plan = &prepped[si].plan;
                 let t_off = tile_offs[si];
                 let mut err_blk = vec![0.0f32; st.rows * 16];
                 for r_tile in 0..st.tr {
@@ -1682,11 +1880,10 @@ pub fn quantize_experts_batch_fitq2_metal_ex(
                         }
                     }
                 }
-
-                let m_mat = &st.plan.update_mats[c_tile];
+                let m_mat = &plan.update_mats[c_tile];
                 if !m_mat.is_empty() {
                     let c1 = c0 + 16;
-                    let rest = if st.plan.is_blk128 {
+                    let rest = if plan.is_blk128 {
                         let blk_end = ((c_tile / 8) + 1) * 128;
                         blk_end - c1
                     } else {
@@ -1711,12 +1908,13 @@ pub fn quantize_experts_batch_fitq2_metal_ex(
 
     let t_ref0 = std::time::Instant::now();
     let mut results = Vec::with_capacity(states.len());
-    for st in states {
+    for (si, mut st) in states.into_iter().enumerate() {
+        let p = prepped[si];
         let (s_final, snr1, snr2, rel2) = refit_row_scales_fast(
-            &st.w_rot_orig,
+            &p.w_rot_orig,
             &st.q_rot,
             &st.s_row_init,
-            &st.plan,
+            &p.plan,
             st.rows,
             cols,
             ops.as_deref_mut(),
@@ -1729,21 +1927,69 @@ pub fn quantize_experts_batch_fitq2_metal_ex(
             &s_final,
             Some(suh_bits),
         )?;
-        results.push(Fitq2QuantResult {
-            blob,
-            snr_fitq1_db: snr1,
-            snr_fitq2_db: snr2,
-            rel_err_fitq2: rel2,
-        });
+        let dq_opt = if return_dequant {
+            for r in 0..st.rows {
+                let ratio = s_final[r] / st.s_row_init[r];
+                if (ratio - 1.0).abs() > 1e-7 {
+                    let row = &mut st.q_rot[r * cols..(r + 1) * cols];
+                    for v in row.iter_mut() {
+                        *v *= ratio;
+                    }
+                }
+            }
+            Some(had128_inv_rows(&st.q_rot, st.rows, cols, suh_signs))
+        } else {
+            None
+        };
+        results.push((
+            Fitq2QuantResult {
+                blob,
+                snr_fitq1_db: snr1,
+                snr_fitq2_db: snr2,
+                rel_err_fitq2: rel2,
+            },
+            dq_opt,
+        ));
     }
     if prof {
         let dt_refit = t_ref0.elapsed().as_secs_f64();
         eprintln!(
-            "    [prof-batch {}] n_mat={n_mat} cols={cols} tc={tc} total_tr={total_tr} | prep={:.2}s pack={:.2}s gpu_enc={:.2}s cpu_obs={:.2}s refit={:.2}s",
-            code.as_str(), dt_prep, dt_pack, dt_enc, dt_obs, dt_refit
+            "    [prof-batch {}] n_mat={} cols={cols} tc={tc} total_tr={total_tr} | prep={:.2}s pack={:.2}s gpu_enc={:.2}s cpu_obs={:.2}s refit={:.2}s",
+            code.as_str(), prepped.len(), dt_prep, dt_pack, dt_enc, dt_obs, dt_refit
         );
     }
     Ok(results)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_experts_batch_fitq2_metal_ex(
+    enc: &mut MetalFitq2Encoder,
+    ops: Option<&mut crate::nemochonk::metal_ops::NemoMetalOps>,
+    matrices: &[(&[f32], usize, HessianKind<'_>)], // (w_orig, rows, hessian)
+    cols: usize,
+    code: Fitq2Code,
+    suh_signs: &[f32],
+    suh_bits: &[u8],
+    damp: f64,
+    keep_override: Option<usize>,
+    syav_prescale_override: Option<f32>,
+) -> Result<Vec<Fitq2QuantResult>> {
+    let prepped = prep_experts_batch_fitq2(matrices, cols, suh_signs, damp)?;
+    let refs: Vec<&PreppedExpert> = prepped.iter().collect();
+    let res = quantize_prepped_experts_fitq2_metal(
+        enc,
+        ops,
+        &refs,
+        cols,
+        code,
+        suh_signs,
+        suh_bits,
+        keep_override,
+        syav_prescale_override,
+        false,
+    )?;
+    Ok(res.into_iter().map(|(r, _)| r).collect())
 }
 
 /// Quantize a single `[rows, cols]` FP32 weight matrix (`rows % 16 == 0`, `cols % 128 == 0`)
@@ -2123,6 +2369,197 @@ mod tests {
                     code, keep, res[0].snr_fitq2_db, dt
                 );
             }
+        }
+    }
+
+    fn make_synthetic_tiles(n_tiles: usize, seed: u64) -> Vec<f32> {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut x = vec![0.0f32; n_tiles * 256];
+        for ch in x.chunks_exact_mut(2) {
+            let u1 = ((rng.next_u32() as f64 + 1.0) / (u32::MAX as f64 + 2.0)).clamp(1e-12, 1.0);
+            let u2 = (rng.next_u32() as f64) / (u32::MAX as f64 + 1.0);
+            let r = (-2.0 * u1.ln()).sqrt();
+            let th = std::f64::consts::TAU * u2;
+            ch[0] = (r * th.cos()) as f32;
+            ch[1] = (r * th.sin()) as f32;
+        }
+        x
+    }
+
+    #[test]
+    fn t1_1_pmsplit_k128_and_k256_match_k512_bit_exact() {
+        let mut enc = MetalFitq2Encoder::new().expect("MetalFitq2Encoder::new");
+        let n_tiles = 256usize;
+        let x = make_synthetic_tiles(n_tiles, 0x7110_2026);
+        let zeros = vec![0i32; n_tiles];
+        let mask_g = (1u32 << 18) - 1;
+
+        for (keep, fast_k) in [
+            (128usize, "pmsplit_fast_q2_k6_128"),
+            (256usize, "pmsplit_fast_q2_k6_256"),
+        ] {
+            // Pass 1 (open-end, skip_fine=false): bit-for-bit identical states!
+            let ref_p1 = enc
+                .run_split_t3p5_pass(&x, n_tiles, 64, &zeros, None, keep, false, Some("pmsplit_fast_q2_k6_512"))
+                .unwrap();
+            let fast_p1 = enc
+                .run_split_t3p5_pass(&x, n_tiles, 64, &zeros, None, keep, false, Some(fast_k))
+                .unwrap();
+            assert_eq!(
+                ref_p1, fast_p1,
+                "{fast_k} Pass 1 (keep={keep}) diverged from pmsplit_fast_q2_k6_512"
+            );
+
+            // Pass 2 (closed-end circular tail-biting): bit-for-bit identical states!
+            let ov: Vec<i32> = (0..n_tiles)
+                .map(|b| (((ref_p1[b * 64 + 32] as u64 as u32) >> 6) & mask_g) as i32)
+                .collect();
+            let ref_p2 = enc
+                .run_split_t3p5_pass(&x, n_tiles, 64, &ov, Some(&ov), keep, false, Some("pmsplit_fast_q2_k6_512"))
+                .unwrap();
+            let fast_p2 = enc
+                .run_split_t3p5_pass(&x, n_tiles, 64, &ov, Some(&ov), keep, false, Some(fast_k))
+                .unwrap();
+            assert_eq!(
+                ref_p2, fast_p2,
+                "{fast_k} Pass 2 (keep={keep}) diverged from pmsplit_fast_q2_k6_512"
+            );
+        }
+    }
+
+    #[test]
+    fn t1_2_pm32_k256_matches_k512_bit_exact() {
+        let mut enc = MetalFitq2Encoder::new().expect("MetalFitq2Encoder::new");
+        let n_tiles = 256usize;
+        let x = make_synthetic_tiles(n_tiles, 0x7120_2026);
+        let zeros = vec![0i32; n_tiles];
+
+        for code in [Fitq2Code::T3, Fitq2Code::T2p5, Fitq2Code::T2] {
+            let keep = 256usize;
+            let k_s = code.k_s() as u32;
+            let mask_g = (1u32 << (32 - k_s)) - 1;
+            let ref_p1 = enc
+                .run_fast32_pass_ex(code, &x, n_tiles, 64, Some(&zeros), None, keep, Some("pm32_m6_k512"))
+                .unwrap();
+            let fast_p1 = enc
+                .run_fast32_pass_ex(code, &x, n_tiles, 64, Some(&zeros), None, keep, Some("pm32_m6_k256"))
+                .unwrap();
+            assert_eq!(
+                ref_p1, fast_p1,
+                "pm32_m6_k256 Pass 1 ({:?}, keep=256) diverged from pm32_m6_k512",
+                code
+            );
+
+            let ov: Vec<i32> = (0..n_tiles)
+                .map(|b| (((ref_p1[b * 64 + 32] as u64 as u32) >> k_s) & mask_g) as i32)
+                .collect();
+            let ref_p2 = enc
+                .run_fast32_pass_ex(code, &x, n_tiles, 64, Some(&ov), Some(&ov), keep, Some("pm32_m6_k512"))
+                .unwrap();
+            let fast_p2 = enc
+                .run_fast32_pass_ex(code, &x, n_tiles, 64, Some(&ov), Some(&ov), keep, Some("pm32_m6_k256"))
+                .unwrap();
+            assert_eq!(
+                ref_p2, fast_p2,
+                "pm32_m6_k256 Pass 2 ({:?}, keep=256) diverged from pm32_m6_k512",
+                code
+            );
+        }
+    }
+
+    #[test]
+    fn t1_3_t3p5_pass1_skip_fine_bit_exact_and_m5_microbench() {
+        let mut enc = MetalFitq2Encoder::new().expect("MetalFitq2Encoder::new");
+        let n_tiles = 1024usize;
+        let x = make_synthetic_tiles(n_tiles, 0x7130_2026);
+        let zeros = vec![0i32; n_tiles];
+        let mask_g = (1u32 << 18) - 1;
+        let mut x_roll64 = vec![0.0f32; x.len()];
+        for b in 0..n_tiles {
+            let src = &x[b * 256..(b + 1) * 256];
+            let dst = &mut x_roll64[b * 256..(b + 1) * 256];
+            dst[0..128].copy_from_slice(&src[128..256]);
+            dst[128..256].copy_from_slice(&src[0..128]);
+        }
+
+        for keep in [128usize, 256usize] {
+            // Warm up BOTH old & new pipelines before timing!
+            let _ = enc.run_split_t3p5_pass(&x_roll64[..64 * 256], 64, 64, &zeros[..64], None, keep, false, Some("pmsplit_fast_q2_k6_512")).unwrap();
+            let _ = enc.run_split_t3p5_pass(&x_roll64[..64 * 256], 64, 64, &zeros[..64], None, keep, true, None).unwrap();
+
+            // Reference: old full-64 Pass 1 (skip_fine=false) + Pass 2 on pmsplit_fast_q2_k6_512
+            let t_old = std::time::Instant::now();
+            let st1_ref = enc
+                .run_split_t3p5_pass(&x_roll64, n_tiles, 64, &zeros, None, keep, false, Some("pmsplit_fast_q2_k6_512"))
+                .unwrap();
+            let ov_ref: Vec<i32> = (0..n_tiles)
+                .map(|b| (((st1_ref[b * 64 + 32] as u64 as u32) >> 6) & mask_g) as i32)
+                .collect();
+            let st2_ref = enc
+                .run_split_t3p5_pass(&x, n_tiles, 64, &ov_ref, Some(&ov_ref), keep, false, Some("pmsplit_fast_q2_k6_512"))
+                .unwrap();
+            let dt_old = t_old.elapsed().as_secs_f64();
+
+            // New lossless path: specialized _128/_256 kernel + skip_fine=true Pass 1!
+            let t_new = std::time::Instant::now();
+            let st1_new = enc
+                .run_split_t3p5_pass(&x_roll64, n_tiles, 64, &zeros, None, keep, true, None)
+                .unwrap();
+            let ov_new: Vec<i32> = (0..n_tiles)
+                .map(|b| (((st1_new[b * 64 + 32] as u64 as u32) >> 6) & mask_g) as i32)
+                .collect();
+            let st2_new = enc
+                .run_split_t3p5_pass(&x, n_tiles, 64, &ov_new, Some(&ov_new), keep, false, None)
+                .unwrap();
+            let dt_new = t_new.elapsed().as_secs_f64();
+
+            assert_eq!(ov_ref, ov_new, "skip_fine=true Pass 1 ov diverged at keep={keep}");
+            assert_eq!(st2_ref, st2_new, "T3p5 Pass 2 states diverged at keep={keep}");
+            eprintln!(
+                "  [BENCH T3p5 keep={keep:3}] n_tiles={n_tiles}: old_k512={:.1}ms vs new_fast={:.1}ms -> {:.2}x speedup (100% bit-exact)",
+                dt_old * 1e3,
+                dt_new * 1e3,
+                dt_old / dt_new.max(1e-9)
+            );
+        }
+
+        // Microbenchmark T3 & T2p5 keep=256: old pm32_m6_k512 vs new on-chip SRAM pm32_m6_k256!
+        for code in [Fitq2Code::T3, Fitq2Code::T2p5] {
+            let _ = enc.run_fast32_pass_ex(code, &x[..64 * 256], 64, 64, Some(&zeros[..64]), None, 256, Some("pm32_m6_k512")).unwrap();
+            let _ = enc.run_fast32_pass_ex(code, &x[..64 * 256], 64, 64, Some(&zeros[..64]), None, 256, Some("pm32_m6_k256")).unwrap();
+            let k_s = code.k_s() as u32;
+            let mask_g3 = (1u32 << (32 - k_s)) - 1;
+            let t_old3 = std::time::Instant::now();
+            let s1_o = enc
+                .run_fast32_pass_ex(code, &x, n_tiles, 64, Some(&zeros), None, 256, Some("pm32_m6_k512"))
+                .unwrap();
+            let ov3_o: Vec<i32> = (0..n_tiles)
+                .map(|b| (((s1_o[b * 64 + 32] as u64 as u32) >> k_s) & mask_g3) as i32)
+                .collect();
+            let s2_o = enc
+                .run_fast32_pass_ex(code, &x, n_tiles, 64, Some(&ov3_o), Some(&ov3_o), 256, Some("pm32_m6_k512"))
+                .unwrap();
+            let dt_old3 = t_old3.elapsed().as_secs_f64();
+
+            let t_new3 = std::time::Instant::now();
+            let s1_n = enc
+                .run_fast32_pass_ex(code, &x, n_tiles, 64, Some(&zeros), None, 256, Some("pm32_m6_k256"))
+                .unwrap();
+            let ov3_n: Vec<i32> = (0..n_tiles)
+                .map(|b| (((s1_n[b * 64 + 32] as u64 as u32) >> k_s) & mask_g3) as i32)
+                .collect();
+            let s2_n = enc
+                .run_fast32_pass_ex(code, &x, n_tiles, 64, Some(&ov3_n), Some(&ov3_n), 256, Some("pm32_m6_k256"))
+                .unwrap();
+            let dt_new3 = t_new3.elapsed().as_secs_f64();
+            assert_eq!(s2_o, s2_n);
+            eprintln!(
+                "  [BENCH {:4} keep=256] n_tiles={n_tiles}: old_k512={:.1}ms vs new_k256={:.1}ms -> {:.2}x speedup (100% bit-exact)",
+                code.as_str(),
+                dt_old3 * 1e3,
+                dt_new3 * 1e3,
+                dt_old3 / dt_new3.max(1e-9)
+            );
         }
     }
 }

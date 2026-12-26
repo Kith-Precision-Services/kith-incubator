@@ -265,14 +265,24 @@ pub fn dequant_mxfp4_matrix(
         bail!("dequant_mxfp4_matrix: byte length mismatch");
     }
     let mut out = vec![0.0f32; rows * cols];
-    for r in 0..rows {
+    let err_flag = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let out_ptr = out.as_mut_ptr() as usize;
+    let decode_row = |r: usize| {
         let wr = &w_bytes[r * half_cols..(r + 1) * half_cols];
         let sr = &s_bytes[r * nblk..(r + 1) * nblk];
-        let dr = &mut out[r * cols..(r + 1) * cols];
+        let dr = unsafe {
+            std::slice::from_raw_parts_mut((out_ptr as *mut f32).add(r * cols), cols)
+        };
         for b in 0..nblk {
             let e = sr[b];
             if e == 0xFF {
-                bail!("dequant_mxfp4_matrix: NaN UE8M0 scale 0xFF at row {r} blk {b}");
+                let _ = err_flag.compare_exchange(
+                    usize::MAX,
+                    r * nblk + b,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                return;
             }
             let d = e8m0_half(e);
             let wb = &wr[b * 16..(b + 1) * 16];
@@ -298,6 +308,21 @@ pub fn dequant_mxfp4_matrix(
                 }
             }
         }
+    };
+    if rows >= 32 {
+        crate::nemochonk::par_for(rows, decode_row);
+    } else {
+        for r in 0..rows {
+            decode_row(r);
+        }
+    }
+    let bad = err_flag.load(std::sync::atomic::Ordering::Relaxed);
+    if bad != usize::MAX {
+        bail!(
+            "dequant_mxfp4_matrix: NaN UE8M0 scale 0xFF at row {} blk {}",
+            bad / nblk,
+            bad % nblk
+        );
     }
     Ok(out)
 }
