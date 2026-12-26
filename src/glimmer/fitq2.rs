@@ -10,9 +10,9 @@
 //!   - `kps.pad.block = 256`, `kps.vocab_size_unpadded = 202048`
 //! - Trellis trunk tensors (`TYPE_I8 = 24`, 1D raw byte payload):
 //!   1. `32`-byte little-endian `Fitq2Header`:
-//!      `magic[4] = "FTQ2"`, `code_id: u8 (0=t2, 1=t2p5, 2=t3, 3=t3p5)`, `k_s: u8 (8/10/12/14)`,
-//!      `l_bits: u8 (32/32/32/24)`, `flags: u8 (bit0 = has_suh_had128)`,
-//!      `rows: u32`, `cols: u32`, `tile_words: u32 (16/20/24/28)`, `reserved: u32 (0)`,
+//!      `magic[4] = "FTQ2"`, `code_id: u8 (0=t2, 1=t2p5, 2=t3, 3=t3p5, 4=t1p5)`,
+//!      `k_s: u8 (6/8/10/12/14)`, `l_bits: u8 (24/32/32/32/24)`, `flags: u8 (bit0 = has_suh_had128)`,
+//!      `rows: u32`, `cols: u32`, `tile_words: u32 (12/16/20/24/28)`, `reserved: u32 (0)`,
 //!      `unit_f32: f32`, `centre_f32: f32`.
 //!   2. Packed tile words `u32[tr * tc * tile_words]` (row-major `(tr = rows/16, tc = cols/16)`):
 //!      - `t2/t2p5/t3` (SyAv): `W = 16 / 20 / 24` MSB-first tail-biting ring `u32` words/tile.
@@ -58,7 +58,9 @@ pub const FITQ2_K0_T3P5: [u32; 4] = [0xA4B0_A0D3, 0x56A3_8BFB, 0x67BC_822D, 0xED
 
 pub const FITQ2_CENTRE_SYAV: f32 = 32347.0 / 256.0; // 126.35546875f32
 pub const FITQ2_CENTRE_T3P5: f32 = 21.0;
+pub const FITQ2_CENTRE_T1P5: f32 = 15.0;
 
+pub const FITQ2_UNIT_T1P5: f32 = 0.147_f32; // empirical N(0,1) optimum: ~8.32 dB, alpha ≈ 1.005
 pub const FITQ2_UNIT_T2: f32 = 1.12 / 55.503_070_624_598_85_f64 as f32;
 pub const FITQ2_UNIT_T2P5: f32 = f32::from_bits(0x3CA8_4241); // 0.020539404824376106
 pub const FITQ2_UNIT_T3: f32 = f32::from_bits(0x3CAB_35F1); // 0.02089974470436573
@@ -71,6 +73,7 @@ pub enum Fitq2Code {
     T2p5 = 1,
     T3 = 2,
     T3p5 = 3,
+    T1p5 = 4,
 }
 
 impl Fitq2Code {
@@ -80,12 +83,14 @@ impl Fitq2Code {
             1 => Ok(Self::T2p5),
             2 => Ok(Self::T3),
             3 => Ok(Self::T3p5),
+            4 => Ok(Self::T1p5),
             _ => bail!("unsupported FITQ2 code_id={id}"),
         }
     }
 
     pub fn from_name(name: &str) -> Result<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "t1p5" => Ok(Self::T1p5),
             "t2" => Ok(Self::T2),
             "t2p5" => Ok(Self::T2p5),
             "t3" => Ok(Self::T3),
@@ -96,6 +101,7 @@ impl Fitq2Code {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::T1p5 => "t1p5",
             Self::T2 => "t2",
             Self::T2p5 => "t2p5",
             Self::T3 => "t3",
@@ -105,6 +111,7 @@ impl Fitq2Code {
 
     pub const fn k_s(self) -> u8 {
         match self {
+            Self::T1p5 => 6,
             Self::T2 => 8,
             Self::T2p5 => 10,
             Self::T3 => 12,
@@ -115,12 +122,13 @@ impl Fitq2Code {
     pub const fn l_bits(self) -> u8 {
         match self {
             Self::T2 | Self::T2p5 | Self::T3 => 32,
-            Self::T3p5 => 24,
+            Self::T1p5 | Self::T3p5 => 24,
         }
     }
 
     pub const fn tile_words(self) -> u32 {
         match self {
+            Self::T1p5 => 12, // 12 coarse MSB-ring u32 words (1.50 bpw, zero fine words!)
             Self::T2 => 16,
             Self::T2p5 => 20,
             Self::T3 => 24,
@@ -130,6 +138,7 @@ impl Fitq2Code {
 
     pub const fn unit_f32(self) -> f32 {
         match self {
+            Self::T1p5 => FITQ2_UNIT_T1P5,
             Self::T2 => FITQ2_UNIT_T2,
             Self::T2p5 => FITQ2_UNIT_T2P5,
             Self::T3 => FITQ2_UNIT_T3,
@@ -139,6 +148,7 @@ impl Fitq2Code {
 
     pub const fn centre_f32(self) -> f32 {
         match self {
+            Self::T1p5 => FITQ2_CENTRE_T1P5,
             Self::T2 | Self::T2p5 | Self::T3 => FITQ2_CENTRE_SYAV,
             Self::T3p5 => FITQ2_CENTRE_T3P5,
         }
@@ -344,6 +354,13 @@ pub fn fitq2_syav_decode_u8x4(state: u32, t: usize) -> u32 {
     (r1 & 0x8787_8787).wrapping_mul(0x11).wrapping_add(r1)
 }
 
+/// Exact Zero-LDS `t1p5` Q2 coarse-only SWAR decode: returns 4 unsigned bytes `[0..=30]`.
+#[inline]
+pub fn fitq2_t1p5_decode_u8x4(state_c: u32, t: usize) -> u32 {
+    let a = state_c.wrapping_mul(FITQ2_K0_T3P5[t & 3]);
+    (a & 0x0F0F_0F0F).wrapping_add((a >> 4) & 0x0F0F_0F0F)
+}
+
 /// Exact Zero-LDS `t3p5` split-trellis SWAR decode: returns 4 unsigned bytes `[0..=42]`.
 #[inline]
 pub fn fitq2_t3p5_decode_u8x4(state_c: u32, wf_word: u32, t: usize) -> u32 {
@@ -479,6 +496,27 @@ pub fn dequantize_matrix_fitq2(bytes: &[u8]) -> Result<(usize, usize, Vec<f32>)>
                     for t in 0..64usize {
                         let st = extract_msb_ring_state(ring, t, k_s, l_bits);
                         let packed = fitq2_syav_decode_u8x4(st, t);
+                        let lr = t >> 2;
+                        let lc0 = (t & 3) * 4;
+                        let row = r0 + lr;
+                        let se = s_eff[row];
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (w_ptr as *mut f32).add(row * cols + c0 + lc0),
+                                4,
+                            )
+                        };
+                        for v in 0..4usize {
+                            let q = ((packed >> (8 * v)) & 0xFF) as f32;
+                            dst[v] = (q - centre) * se;
+                        }
+                    }
+                }
+                Fitq2Code::T1p5 => {
+                    let wc = &tile_w[0..12];
+                    for t in 0..64usize {
+                        let st_c = extract_msb_ring_state(wc, t, 6, 24);
+                        let packed = fitq2_t1p5_decode_u8x4(st_c, t);
                         let lr = t >> 2;
                         let lc0 = (t & 3) * 4;
                         let row = r0 + lr;

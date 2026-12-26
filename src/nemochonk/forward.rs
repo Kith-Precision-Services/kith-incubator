@@ -1591,6 +1591,7 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
                         Fitq2Code::T3p5 => a.keep_t3p5,
                         Fitq2Code::T2p5 => a.keep_t2p5,
                         Fitq2Code::T2 => a.keep_t2,
+                        Fitq2Code::T1p5 => a.keep_t2,
                     };
                     // Cut w1 in batches of `expert_batch` (reusing hoisted PreppedExpert!).
                     // T1.4: When w2 compensation will run on this code, keep w1_hat in RAM directly!

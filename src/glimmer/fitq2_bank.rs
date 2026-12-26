@@ -36,8 +36,8 @@ use crate::glimmer::fitq2::{
 use crate::glimmer::load::ShardedSafetensors;
 use crate::glimmer::sit::GlimmerSitRow;
 use crate::lora::gguf::{
-    self, dequant_q8_0, quant_q8_0, RawTensor, Value as GgufVal, ALIGNMENT, TYPE_F32, TYPE_I8,
-    TYPE_Q6_K, TYPE_Q8_0,
+    self, dequant_q8_0, quant_q4_0, quant_q8_0, RawTensor, Value as GgufVal, ALIGNMENT, TYPE_F32,
+    TYPE_I8, TYPE_Q4_0, TYPE_Q6_K, TYPE_Q8_0,
 };
 use rand_chacha::rand_core::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -134,12 +134,13 @@ impl MuseMatFormat {
             "q8_0" | "q8" => Ok(Self::Q8_0),
             "q6_k" | "q6k" => Ok(Self::Q6K),
             "q4_0" | "q4" => Ok(Self::Q4_0),
+            "t1p5" => Ok(Self::Fitq2(Fitq2Code::T1p5)),
             "t2" => Ok(Self::Fitq2(Fitq2Code::T2)),
             "t2p5" => Ok(Self::Fitq2(Fitq2Code::T2p5)),
             "t3" => Ok(Self::Fitq2(Fitq2Code::T3)),
             "t3p5" => Ok(Self::Fitq2(Fitq2Code::T3p5)),
             other => bail!(
-                "unsupported Muse matrix format {other:?} (supported: bf16, q8_0, q6_k, q4_0, t2, t2p5, t3, t3p5)"
+                "unsupported Muse matrix format {other:?} (supported: bf16, q8_0, q6_k, q4_0, t1p5, t2, t2p5, t3, t3p5)"
             ),
         }
     }
@@ -150,6 +151,7 @@ impl MuseMatFormat {
             Self::Q8_0 => "Q8_0",
             Self::Q6K => "Q6_K",
             Self::Q4_0 => "Q4_0",
+            Self::Fitq2(Fitq2Code::T1p5) => "FITQ2_T1P5",
             Self::Fitq2(Fitq2Code::T2) => "FITQ2_T2",
             Self::Fitq2(Fitq2Code::T2p5) => "FITQ2_T2P5",
             Self::Fitq2(Fitq2Code::T3) => "FITQ2_T3",
@@ -1046,6 +1048,8 @@ pub struct GlimmerFitq2BankCli {
     pub damp: f64,
     /// Optional beam keep overrides per code
     #[arg(long)]
+    pub keep_t1p5: Option<usize>,
+    #[arg(long)]
     pub keep_t2: Option<usize>,
     #[arg(long)]
     pub keep_t2p5: Option<usize>,
@@ -1239,6 +1243,7 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                     continue;
                 }
                 let keep_ov = match code {
+                    Fitq2Code::T1p5 => a.keep_t1p5,
                     Fitq2Code::T2 => a.keep_t2,
                     Fitq2Code::T2p5 => a.keep_t2p5,
                     Fitq2Code::T3 => a.keep_t3,
@@ -1372,13 +1377,14 @@ pub struct GlimmerFitq2PlanCli {
 
 fn fmt_rank(fmt: &str) -> u8 {
     match fmt {
-        "t2" => 0,
-        "t2p5" => 1,
-        "t3" => 2,
-        "t3p5" => 3,
-        "q6_k" => 4,
-        "q8_0" => 5,
-        _ => 6,
+        "t1p5" => 0,
+        "t2" => 1,
+        "t2p5" => 2,
+        "t3" => 3,
+        "t3p5" => 4,
+        "q6_k" => 5,
+        "q8_0" => 6,
+        _ => 7,
     }
 }
 
@@ -1414,7 +1420,13 @@ pub fn run_glimmer_fitq2_plan_cli(a: GlimmerFitq2PlanCli) -> Result<Value> {
     let cfg = GlimmerConfig::from_json_file(&a.model_dir.join("config.json"))?;
     cfg.validate()?;
 
-    let ladder = [Fitq2Code::T2, Fitq2Code::T2p5, Fitq2Code::T3, Fitq2Code::T3p5];
+    let ladder = [
+        Fitq2Code::T1p5,
+        Fitq2Code::T2,
+        Fitq2Code::T2p5,
+        Fitq2Code::T3,
+        Fitq2Code::T3p5,
+    ];
     let mut layers_map: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
     let mut auto_pinned_q8: Vec<String> = Vec::new();
     let mut cand_rel_err: BTreeMap<(usize, String, String), f64> = BTreeMap::new();
@@ -1514,7 +1526,7 @@ pub fn run_glimmer_fitq2_plan_cli(a: GlimmerFitq2PlanCli) -> Result<Value> {
         if a.max_codes_per_layer > 0 {
             let mut code_counts: BTreeMap<String, usize> = BTreeMap::new();
             for v in lmap.values() {
-                if matches!(v.as_str(), "t2" | "t2p5" | "t3" | "t3p5") {
+                if matches!(v.as_str(), "t1p5" | "t2" | "t2p5" | "t3" | "t3p5") {
                     *code_counts.entry(v.clone()).or_insert(0) += 1;
                 }
             }
@@ -1528,8 +1540,8 @@ pub fn run_glimmer_fitq2_plan_cli(a: GlimmerFitq2PlanCli) -> Result<Value> {
                     .map(|(_, k)| k)
                     .collect();
                 for (_proj, fmt) in lmap.iter_mut() {
-                    if matches!(fmt.as_str(), "t2" | "t2p5" | "t3" | "t3p5") && !keep_set.contains(fmt) {
-                        for &cand in &["t2p5", "t3", "t3p5"] {
+                    if matches!(fmt.as_str(), "t1p5" | "t2" | "t2p5" | "t3" | "t3p5") && !keep_set.contains(fmt) {
+                        for &cand in &["t2", "t2p5", "t3", "t3p5", "t1p5"] {
                             if keep_set.contains(cand) {
                                 *fmt = cand.to_string();
                                 break;
@@ -1581,11 +1593,13 @@ pub fn run_glimmer_fitq2_plan_cli(a: GlimmerFitq2PlanCli) -> Result<Value> {
                 "t3p5" => Some("t3"),
                 "t3" => Some("t2p5"),
                 "t2p5" => Some("t2"),
+                "t2" => Some("t1p5"),
                 _ => None,
             }
         };
         let step_up = |s: &str| -> Option<&'static str> {
             match s {
+                "t1p5" => Some("t2"),
                 "t2" => Some("t2p5"),
                 "t2p5" => Some("t3"),
                 "t3" => Some("t3p5"),
@@ -1902,7 +1916,7 @@ fn load_matrix_as_bf16mat(
             if dr < rows || dc < cols {
                 bail!("{}: decoded [{dr},{dc}] smaller than [{rows},{cols}]", bp.display());
             }
-            if qjl_bottom && matches!(code, Fitq2Code::T2 | Fitq2Code::T2p5) && dr == rows && dc == cols {
+            if qjl_bottom && matches!(code, Fitq2Code::T1p5 | Fitq2Code::T2 | Fitq2Code::T2p5) && dr == rows && dc == cols {
                 let raw_bf = st.read_bf16(hf_name, &[rows, cols])?;
                 let w_f32 = apply_perm_w(raw_bf.iter().map(|&u| bf16::from_bits(u).to_f32()).collect());
                 let seed = 0x0000_514A_4C31_u64 ^ ((l as u64) << 16) ^ (p.len() as u64);
@@ -2508,9 +2522,7 @@ pub fn run_glimmer_fitq2_pack_plan_cli(a: GlimmerFitq2PackPlanCli) -> Result<Val
                 Ok((TYPE_Q8_0, b))
             }
             MuseMatFormat::Q6K => Ok((TYPE_Q6_K, quant_q6_k(vals)?)),
-            MuseMatFormat::Q4_0 => bail!(
-                "{label_name}: Q4_0 is witness-only until Annul adds Q4_0/Q4_K Mix-A mouth support (use Q8_0 or Q6_K for packing)"
-            ),
+            MuseMatFormat::Q4_0 => Ok((TYPE_Q4_0, quant_q4_0(vals)?)),
             MuseMatFormat::Bf16 => bail!(
                 "{label_name}: Mix-A/FTQ2 GGUF (`load_mixa_gguf_aql`) supports Q8_0, Q6_K, and FTQ2 (use q8_0 for near-lossless 45+ dB blended pin)"
             ),
@@ -2936,6 +2948,7 @@ mod tests {
             projs: MUSE_TRUNK_PROJS.join(","),
             layers: "0-1".into(),
             damp: 0.01,
+            keep_t1p5: None,
             keep_t2: Some(32),
             keep_t2p5: Some(32),
             keep_t3: Some(32),

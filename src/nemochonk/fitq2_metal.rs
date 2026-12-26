@@ -17,8 +17,9 @@ use crate::glimmer::exl3::fwht_in_place_f32;
 use crate::glimmer::fitq2::Fitq2Code;
 #[cfg(target_os = "macos")]
 use crate::glimmer::fitq2::{
-    fitq2_syav_decode_u8x4, fitq2_t3p5_decode_u8x4, pack_fine_words_f2_tile, pack_fitq2_matrix,
-    symbols_to_msb_ring_words_tile, FITQ2_K0_T3P5, FITQ2_K_T2,
+    fitq2_syav_decode_u8x4, fitq2_t1p5_decode_u8x4, fitq2_t3p5_decode_u8x4,
+    pack_fine_words_f2_tile, pack_fitq2_matrix, symbols_to_msb_ring_words_tile, FITQ2_K0_T3P5,
+    FITQ2_K_T2,
 };
 
 #[cfg(target_os = "macos")]
@@ -447,7 +448,7 @@ impl MetalFitq2Encoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_split_t3p5_pass(
+    fn run_split_q2_pass(
         &mut self,
         x_in: &[f32],
         n_tiles: usize,
@@ -455,6 +456,10 @@ impl MetalFitq2Encoder {
         cstart: &[i32],
         cend: Option<&[i32]>,
         keep: usize,
+        f_bits: i32,
+        delta: i32,
+        centre: f32,
+        unit: f32,
         skip_fine: bool,
         force_kernel: Option<&str>,
     ) -> Result<Vec<i64>> {
@@ -534,13 +539,13 @@ impl MetalFitq2Encoder {
             lg,
             lb,
             r,
-            f_bits: 2,
+            f_bits,
             is_q2: 1,
             sc: 1,
-            delta: 4,
+            delta,
             par0: 0,
-            centre: Fitq2Code::T3p5.centre_f32(),
-            unit: Fitq2Code::T3p5.unit_f32(),
+            centre,
+            unit,
             has_cend: if cend.is_some() { 1 } else { 0 },
             skip_fine: if skip_fine { 1 } else { 0 },
         };
@@ -598,6 +603,34 @@ impl MetalFitq2Encoder {
         Ok(self.states_buf.as_slice::<i64>(n_tiles * n_steps).to_vec())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn run_split_t3p5_pass(
+        &mut self,
+        x_in: &[f32],
+        n_tiles: usize,
+        n_steps: usize,
+        cstart: &[i32],
+        cend: Option<&[i32]>,
+        keep: usize,
+        skip_fine: bool,
+        force_kernel: Option<&str>,
+    ) -> Result<Vec<i64>> {
+        self.run_split_q2_pass(
+            x_in,
+            n_tiles,
+            n_steps,
+            cstart,
+            cend,
+            keep,
+            2,
+            4,
+            Fitq2Code::T3p5.centre_f32(),
+            Fitq2Code::T3p5.unit_f32(),
+            skip_fine,
+            force_kernel,
+        )
+    }
+
     /// Run 2-pass circular tail-biting FITQ2 Metal encoding on `n_tiles` normalized `16x16` tiles
     /// (`x_tiles.len() == n_tiles * 256`, row-major per tile), returning:
     /// - packed canonical `"FTQ2"` `u32` words (`n_tiles * code.tile_words()`),
@@ -653,6 +686,56 @@ impl MetalFitq2Encoder {
                     .collect();
                 let tp2 = std::time::Instant::now();
                 let res2 = self.run_fast32_pass(code, x_tiles, n_tiles, 64, Some(&ov), Some(&ov), keep)?;
+                let dt_p2 = tp2.elapsed().as_secs_f64();
+                (res2, dt_roll, dt_p1, dt_p2)
+            }
+            Fitq2Code::T1p5 => {
+                // Q2 coarse-only L=24, kS=6, f_bits=0, R=64 on fast 10.2 KiB pmsplit_fast_q2_k6_128!
+                let mut x_roll = vec![0.0f32; x_tiles.len()];
+                for b in 0..n_tiles {
+                    let src = &x_tiles[b * 256..(b + 1) * 256];
+                    let dst = &mut x_roll[b * 256..(b + 1) * 256];
+                    dst[0..128].copy_from_slice(&src[128..256]);
+                    dst[128..256].copy_from_slice(&src[0..128]);
+                }
+                let dt_roll = tp0.elapsed().as_secs_f64();
+                let keep = keep_override.unwrap_or(128);
+                let zeros = vec![0i32; n_tiles];
+                let mask_g = (1u32 << 18) - 1;
+                let tp1 = std::time::Instant::now();
+                let st1 = self.run_split_q2_pass(
+                    &x_roll,
+                    n_tiles,
+                    64,
+                    &zeros,
+                    None,
+                    keep,
+                    0,
+                    0,
+                    Fitq2Code::T1p5.centre_f32(),
+                    Fitq2Code::T1p5.unit_f32(),
+                    true,
+                    None,
+                )?;
+                let dt_p1 = tp1.elapsed().as_secs_f64();
+                let ov: Vec<i32> = (0..n_tiles)
+                    .map(|b| (((st1[b * 64 + 32] as u64 as u32) >> 6) & mask_g) as i32)
+                    .collect();
+                let tp2 = std::time::Instant::now();
+                let res2 = self.run_split_q2_pass(
+                    x_tiles,
+                    n_tiles,
+                    64,
+                    &ov,
+                    Some(&ov),
+                    keep,
+                    0,
+                    0,
+                    Fitq2Code::T1p5.centre_f32(),
+                    Fitq2Code::T1p5.unit_f32(),
+                    true,
+                    None,
+                )?;
                 let dt_p2 = tp2.elapsed().as_secs_f64();
                 (res2, dt_roll, dt_p1, dt_p2)
             }
@@ -717,6 +800,19 @@ impl MetalFitq2Encoder {
                         }
                     }
                     symbols_to_msb_ring_words_tile(&syms, k_s, dst_w);
+                }
+                Fitq2Code::T1p5 => {
+                    let mut syms_c = [0u32; 64];
+                    for t in 0..64usize {
+                        let x_c = (st_tile[t] as u64 & 0x00FF_FFFF) as u32;
+                        syms_c[t] = x_c & 0x3F;
+                        let packed = fitq2_t1p5_decode_u8x4(x_c, t);
+                        for v in 0..4usize {
+                            let q = ((packed >> (8 * v)) & 0xFF) as f32;
+                            dst_d[t * 4 + v] = (q - centre) * unit;
+                        }
+                    }
+                    symbols_to_msb_ring_words_tile(&syms_c, 6, &mut dst_w[0..12]);
                 }
                 Fitq2Code::T3p5 => {
                     let mut syms_c = [0u32; 64];
@@ -1556,7 +1652,7 @@ pub fn syav_prescale_for_code(code: Fitq2Code, override_gamma: Option<f32>) -> f
     }
     match code {
         Fitq2Code::T2 | Fitq2Code::T2p5 => 1.08f32,
-        Fitq2Code::T3 | Fitq2Code::T3p5 => 1.0f32,
+        Fitq2Code::T1p5 | Fitq2Code::T3 | Fitq2Code::T3p5 => 1.0f32,
     }
 }
 
@@ -2157,6 +2253,7 @@ mod tests {
         let (suh_signs, suh_bits) = make_suh_signs(cols, 42);
         let mut prev_snr = 0.0f64;
         for (code, min_db) in [
+            (Fitq2Code::T1p5, 8.0),
             (Fitq2Code::T2, 9.5),
             (Fitq2Code::T2p5, 13.0),
             (Fitq2Code::T3, 16.0),
@@ -2561,5 +2658,80 @@ mod tests {
                 dt_old3 / dt_new3.max(1e-9)
             );
         }
+    }
+
+    #[test]
+    fn t1p5_unit_sweep_and_exact_swar_roundtrip() {
+        let mut enc = MetalFitq2Encoder::new().expect("MetalFitq2Encoder::new");
+        let n_tiles = 512usize;
+        let x = make_synthetic_tiles(n_tiles, 0x1500_2026);
+        let zeros = vec![0i32; n_tiles];
+        let mask_g = (1u32 << 18) - 1;
+        let mut x_roll = vec![0.0f32; x.len()];
+        for b in 0..n_tiles {
+            let src = &x[b * 256..(b + 1) * 256];
+            let dst = &mut x_roll[b * 256..(b + 1) * 256];
+            dst[0..128].copy_from_slice(&src[128..256]);
+            dst[128..256].copy_from_slice(&src[0..128]);
+        }
+        let centre = Fitq2Code::T1p5.centre_f32();
+        for unit in [0.105f32, 0.115, 0.125, 0.130, 0.135, 0.140, 0.145, 0.150] {
+            let st1 = enc
+                .run_split_q2_pass(&x_roll, n_tiles, 64, &zeros, None, 128, 0, 0, centre, unit, true, None)
+                .unwrap();
+            let ov: Vec<i32> = (0..n_tiles)
+                .map(|b| (((st1[b * 64 + 32] as u64 as u32) >> 6) & mask_g) as i32)
+                .collect();
+            let st2 = enc
+                .run_split_q2_pass(&x, n_tiles, 64, &ov, Some(&ov), 128, 0, 0, centre, unit, true, None)
+                .unwrap();
+            let mut sig = 0.0f64;
+            let mut err = 0.0f64;
+            let mut dot = 0.0f64;
+            let mut q2 = 0.0f64;
+            for b in 0..n_tiles {
+                for t in 0..64 {
+                    let x_c = (st2[b * 64 + t] as u64 & 0x00FF_FFFF) as u32;
+                    let packed = fitq2_t1p5_decode_u8x4(x_c, t);
+                    for v in 0..4 {
+                        let q = ((packed >> (8 * v)) & 0xFF) as f32;
+                        let qv = (q - centre) * unit;
+                        let xv = x[b * 256 + t * 4 + v];
+                        let d = (xv - qv) as f64;
+                        sig += (xv as f64) * (xv as f64);
+                        err += d * d;
+                        dot += (xv as f64) * (qv as f64);
+                        q2 += (qv as f64) * (qv as f64);
+                    }
+                }
+            }
+            let snr_raw = 10.0 * (sig / err.max(1e-30)).log10();
+            let alpha = dot / q2.max(1e-30);
+            let err_refit = (sig - 2.0 * alpha * dot + alpha * alpha * q2).max(1e-30);
+            let snr_refit = 10.0 * (sig / err_refit).log10();
+            eprintln!("  [T1p5 unit={unit:.3}] raw_snr={snr_raw:.3} dB | refit_snr={snr_refit:.3} dB | alpha={alpha:.4}");
+        }
+
+        // Verify bit-exact pack <-> SWAR dequant round-trip (max_err == 0.0)!
+        let (rows, cols) = (128usize, 256usize);
+        let (words, dec_tiles) = enc.encode_tiles_tailbite(Fitq2Code::T1p5, &x[..128 * 256], 128, Some(128)).unwrap();
+        let ones = vec![1.0f32; rows];
+        let blob = pack_fitq2_matrix(Fitq2Code::T1p5, rows, cols, &words, &ones, None).unwrap();
+        let (dr, dc, dq) = dequantize_matrix_fitq2(&blob).unwrap();
+        assert_eq!((dr, dc), (rows, cols));
+        let mut max_diff = 0.0f32;
+        for rt in 0..(rows / 16) {
+            for ct in 0..(cols / 16) {
+                let ti = rt * (cols / 16) + ct;
+                for lr in 0..16 {
+                    for lc in 0..16 {
+                        let a = dec_tiles[ti * 256 + lr * 16 + lc];
+                        let b = dq[(rt * 16 + lr) * cols + ct * 16 + lc];
+                        max_diff = max_diff.max((a - b).abs());
+                    }
+                }
+            }
+        }
+        assert_eq!(max_diff, 0.0, "T1p5 pack<->SWAR dequant mismatch: {max_diff}");
     }
 }

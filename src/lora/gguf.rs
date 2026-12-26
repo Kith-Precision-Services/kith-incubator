@@ -550,6 +550,7 @@ impl Info {
             TYPE_F16 => Ok(raw.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect()),
             TYPE_BF16 => Ok(raw.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()),
             TYPE_Q8_0 => dequant_q8_0(raw, n),
+            TYPE_Q4_0 => dequant_q4_0(raw, n),
             TYPE_IQ2_XXS => crate::inkling2::iq2::dequant_iq2_xxs(raw, n).map_err(LinkError::Gguf),
             TYPE_IQ2_S => crate::inkling2::iq2::dequant_iq2_s(raw, n).map_err(LinkError::Gguf),
             TYPE_MXFP4 => crate::inkling2::dequant::mxfp4(raw, n).map_err(|e| LinkError::Gguf(e.to_string())),
@@ -604,6 +605,74 @@ pub fn quant_q8_0(vals: &[f32]) -> Result<Vec<u8>> {
             for &x in blk {
                 let q = (x * inv_d).round().clamp(-127.0, 127.0) as i8;
                 out.push(q as u8);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Standard Q4_0 dequantization (18 bytes per 32 values: 2-byte f16 scale + 16 packed bytes).
+/// Low nibble of byte `j` holds element `j` (`0..16`), high nibble holds element `j + 16` (`16..32`),
+/// each biased by `+8` so signed values span `[-8, +7]`.
+pub fn dequant_q4_0(raw: &[u8], n: usize) -> Result<Vec<f32>> {
+    if !n.is_multiple_of(32) || raw.len() != (n / 32) * 18 {
+        return Err(LinkError::Gguf(format!(
+            "Q4_0: {} bytes for {n} values (want 18 per 32)",
+            raw.len()
+        )));
+    }
+    let mut out = vec![0f32; n];
+    for (b, blk) in raw.chunks_exact(18).enumerate() {
+        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let base = b * 32;
+        for j in 0..16 {
+            let byte = blk[2 + j];
+            let lo = (byte & 0x0F) as i32 - 8;
+            let hi = ((byte >> 4) & 0x0F) as i32 - 8;
+            out[base + j] = lo as f32 * d;
+            out[base + j + 16] = hi as f32 * d;
+        }
+    }
+    Ok(out)
+}
+
+/// Standard Q4_0 quantization: 32-element blocks with `d = f16(max_abs / 7.5)` and
+/// `q_i = round(x_i / d).clamp(-8, 7)` packed into 18 bytes (`f16 d` + 16 split-half nibbles).
+pub fn quant_q4_0(vals: &[f32]) -> Result<Vec<u8>> {
+    if !vals.len().is_multiple_of(32) {
+        return Err(LinkError::Gguf(format!(
+            "Q4_0 quant: {} values not a multiple of 32",
+            vals.len()
+        )));
+    }
+    let mut out = Vec::with_capacity((vals.len() / 32) * 18);
+    for (bi, blk) in vals.chunks_exact(32).enumerate() {
+        let mut max_abs = 0.0f32;
+        for &x in blk {
+            if !x.is_finite() {
+                return Err(LinkError::Gguf(format!(
+                    "Q4_0 quant: non-finite value {x} in block {bi}"
+                )));
+            }
+            max_abs = max_abs.max(x.abs());
+        }
+        let d_f16 = half::f16::from_f32(max_abs / 7.5);
+        let d = d_f16.to_f32();
+        if !d.is_finite() {
+            return Err(LinkError::Gguf(format!(
+                "Q4_0 quant: scale overflow in block {bi} (max_abs={max_abs})"
+            )));
+        }
+        if d == 0.0 {
+            out.extend_from_slice(&half::f16::ZERO.to_le_bytes());
+            out.extend_from_slice(&[0x88u8; 16]);
+        } else {
+            out.extend_from_slice(&d_f16.to_le_bytes());
+            let inv_d = 1.0 / d;
+            for j in 0..16 {
+                let q_lo = ((blk[j] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                let q_hi = ((blk[j + 16] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                out.push((q_lo & 0x0F) | ((q_hi & 0x0F) << 4));
             }
         }
     }
@@ -1298,5 +1367,23 @@ mod tests {
         std::fs::write(&direct_path, encode_typed(&[], &direct_ts)).unwrap();
         let err = load_direct_deltas_f32(&direct_path, 1.0).unwrap_err().to_string();
         assert!(err.contains("non-finite"), "{err}");
+    }
+
+    #[test]
+    fn quant_q4_0_roundtrip_and_nibble_layout() {
+        let mut vals = vec![0.0f32; 64];
+        for (i, v) in vals.iter_mut().enumerate() {
+            *v = ((i as f32) - 31.5) * 0.1;
+        }
+        let raw = quant_q4_0(&vals).unwrap();
+        assert_eq!(raw.len(), 36);
+        let dq = dequant_q4_0(&raw, 64).unwrap();
+        for (a, b) in vals.iter().zip(dq.iter()) {
+            assert!((a - b).abs() < 0.25, "q4_0 roundtrip diff too big: {a} vs {b}");
+        }
+        // Zero block decodes identically to zeros (nibble 8 - 8 == 0).
+        let zeros = vec![0.0f32; 32];
+        let zraw = quant_q4_0(&zeros).unwrap();
+        assert_eq!(dequant_q4_0(&zraw, 32).unwrap(), zeros);
     }
 }
