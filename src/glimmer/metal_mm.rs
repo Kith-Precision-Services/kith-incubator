@@ -44,6 +44,7 @@ kernel void glimmer_bf16_mm_t_mma(
     constexpr uint BM = 32;
     constexpr uint BN = 32;
     constexpr uint BK = 32;
+    constexpr uint S = BK + 4;
 
     uint row0 = tgid.y * BM;
     uint col0 = tgid.x * BN;
@@ -52,8 +53,8 @@ kernel void glimmer_bf16_mm_t_mma(
     uint sg_m = (sg_id >> 1) * 16;
     uint sg_n = (sg_id & 1) * 16;
 
-    threadgroup float As[BM][BK];
-    threadgroup float Bs[BN][BK]; // B tile holds W[col0 + n, k0 + k], transposed on load into matrix.
+    threadgroup float As[BM][S];
+    threadgroup float Bs[BN][S]; // B tile holds W[col0 + n, k0 + k], transposed on load into matrix.
 
     simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -80,11 +81,11 @@ kernel void glimmer_bf16_mm_t_mma(
 
         for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_float8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &As[sg_m + 0][kk], BK);
-            simdgroup_load(a1, &As[sg_m + 8][kk], BK);
+            simdgroup_load(a0, &As[sg_m + 0][kk], S);
+            simdgroup_load(a1, &As[sg_m + 8][kk], S);
             // transpose_elements = true loads W[col, k] as [k, col] directly for X @ W^T.
-            simdgroup_load(b0, &Bs[sg_n + 0][kk], BK, 0, true);
-            simdgroup_load(b1, &Bs[sg_n + 8][kk], BK, 0, true);
+            simdgroup_load(b0, &Bs[sg_n + 0][kk], S, 0, true);
+            simdgroup_load(b1, &Bs[sg_n + 8][kk], S, 0, true);
 
             simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
             simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
@@ -113,7 +114,96 @@ kernel void glimmer_bf16_mm_t_mma(
     }
 }
 
-// Hardware simdgroup_float8x8 backward dx: dx[t, in_dim] += dy[t, out_dim] @ W[out_dim, in_dim].
+// Hardware simdgroup_float8x8 BF16 GEMM (64x64 BK=16 +4-padded, 8 SGs x 8 acc, 10.0 KiB SRAM).
+kernel void glimmer_bf16_mm_t_mma64(
+    device const float* x [[buffer(0)]],
+    device const ushort* w [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant MatmulParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64, BN = 64, BK = 16, S = BK + 4;
+    uint row0 = tgid.y * BM, col0 = tgid.x * BN;
+    if (row0 >= p.t || col0 >= p.out_dim) return;
+    // 8 simdgroups (256 threads) arranged 4x2: each SG owns 16x32 (2x4 = 8 accumulators).
+    uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 32;
+
+    threadgroup union {
+        struct {
+            float As[BM][S];
+            float Bs[BN][S];
+        } ab;
+        float Cs[BM][32];
+    } smem;
+
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 4; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    for (uint k0 = 0; k0 < p.in_dim; k0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 256) {
+            uint r = idx >> 4, k = idx & 15u;
+            smem.ab.As[r][k] = (row0 + r < p.t && k0 + k < p.in_dim) ? x[(row0 + r) * p.in_dim + (k0 + k)] : 0.0f;
+        }
+        for (uint idx = tid; idx < BN * BK; idx += 256) {
+            uint n = idx >> 4, k = idx & 15u;
+            smem.ab.Bs[n][k] = (col0 + n < p.out_dim && k0 + k < p.in_dim) ? bf16_to_f32(w[(col0 + n) * p.in_dim + (k0 + k)]) : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
+            simdgroup_load(a0, &smem.ab.As[sg_m + 0][kk], S);
+            simdgroup_load(a1, &smem.ab.As[sg_m + 8][kk], S);
+            simdgroup_load(b0, &smem.ab.Bs[sg_n + 0][kk], S, 0, true);
+            simdgroup_load(b1, &smem.ab.Bs[sg_n + 8][kk], S, 0, true);
+            simdgroup_load(b2, &smem.ab.Bs[sg_n + 16][kk], S, 0, true);
+            simdgroup_load(b3, &smem.ab.Bs[sg_n + 24][kk], S, 0, true);
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[0][2], a0, b2, acc[0][2]);
+            simdgroup_multiply_accumulate(acc[0][3], a0, b3, acc[0][3]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+            simdgroup_multiply_accumulate(acc[1][2], a1, b2, acc[1][2]);
+            simdgroup_multiply_accumulate(acc[1][3], a1, b3, acc[1][3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row0 + BM <= p.t && col0 + BN <= p.out_dim) {
+        for (uint i = 0; i < 2; ++i) {
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_store(acc[i][j], &y[(row0 + sg_m + i * 8) * p.out_dim + (col0 + sg_n + j * 8)], p.out_dim);
+            }
+        }
+    } else {
+        for (uint half_n = 0; half_n < 2; ++half_n) {
+            if ((sg_id & 1) == half_n) {
+                for (uint i = 0; i < 2; ++i) {
+                    for (uint j = 0; j < 4; ++j) {
+                        simdgroup_store(acc[i][j], &smem.Cs[sg_m + i * 8][j * 8], 32);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint n_off = half_n * 32;
+            for (uint idx = tid; idx < BM * 32; idx += 256) {
+                uint r = idx >> 5, n = idx & 31u;
+                if (row0 + r < p.t && col0 + n_off + n < p.out_dim) {
+                    y[(row0 + r) * p.out_dim + (col0 + n_off + n)] = smem.Cs[r][n];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Hardware simdgroup_float8x8 backward dx: dx[t, in_dim] += dy[t, out_dim] @ W[out_dim, in_dim] (+4-padded).
 kernel void glimmer_bf16_mm_dx_mma(
     device const float* dy [[buffer(0)]],
     device const ushort* w [[buffer(1)]],
@@ -126,6 +216,7 @@ kernel void glimmer_bf16_mm_dx_mma(
     constexpr uint BM = 32;
     constexpr uint BN = 32;
     constexpr uint BK = 32;
+    constexpr uint S = BK + 4;
 
     uint row0 = tgid.y * BM;
     uint col0 = tgid.x * BN;
@@ -134,8 +225,8 @@ kernel void glimmer_bf16_mm_dx_mma(
     uint sg_m = (sg_id >> 1) * 16;
     uint sg_n = (sg_id & 1) * 16;
 
-    threadgroup float As[BM][BK];
-    threadgroup float Bs[BK][BN]; // W[k0 + k, col0 + n]
+    threadgroup float As[BM][S];
+    threadgroup float Bs[BK][S]; // W[k0 + k, col0 + n]
 
     simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -161,10 +252,10 @@ kernel void glimmer_bf16_mm_dx_mma(
 
         for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_float8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, &As[sg_m + 0][kk], BK);
-            simdgroup_load(a1, &As[sg_m + 8][kk], BK);
-            simdgroup_load(b0, &Bs[kk][sg_n + 0], BN);
-            simdgroup_load(b1, &Bs[kk][sg_n + 8], BN);
+            simdgroup_load(a0, &As[sg_m + 0][kk], S);
+            simdgroup_load(a1, &As[sg_m + 8][kk], S);
+            simdgroup_load(b0, &Bs[kk][sg_n + 0], S);
+            simdgroup_load(b1, &Bs[kk][sg_n + 8], S);
 
             simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
             simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
@@ -276,6 +367,7 @@ struct MetalState {
 pub struct GlimmerMetal {
     ctx: *mut MtlCtx,
     fn_mm_t: CString,
+    fn_mm_t64: CString,
     fn_mm_dx: CString,
     state: RefCell<MetalState>,
 }
@@ -294,6 +386,7 @@ impl GlimmerMetal {
         Ok(Self {
             ctx,
             fn_mm_t: CString::new("glimmer_bf16_mm_t_mma")?,
+            fn_mm_t64: CString::new("glimmer_bf16_mm_t_mma64")?,
             fn_mm_dx: CString::new("glimmer_bf16_mm_dx_mma")?,
             state: RefCell::new(MetalState {
                 weights: HashMap::new(),
@@ -371,13 +464,19 @@ impl GlimmerMetal {
             out_dim: out_dim as u32,
             in_dim: in_dim as u32,
         };
-        let gx = (out_dim as u32).div_ceil(32);
-        let gy = (t as u32).div_ceil(32);
+        let use64 = t >= 64 && out_dim >= 64;
+        let (fn_ptr, tile, tgx) = if use64 {
+            (self.fn_mm_t64.as_ptr(), 64u32, 256u32)
+        } else {
+            (self.fn_mm_t.as_ptr(), 32u32, 128u32)
+        };
+        let gx = (out_dim as u32).div_ceil(tile);
+        let gy = (t as u32).div_ceil(tile);
         let mut err_buf = vec![0u8; 1024];
         let rc = unsafe {
             mtl_dispatch_one(
                 self.ctx,
-                self.fn_mm_t.as_ptr(),
+                fn_ptr,
                 bufs.as_ptr(),
                 3,
                 &params as *const _ as *const c_void,
@@ -385,7 +484,7 @@ impl GlimmerMetal {
                 gx,
                 gy,
                 1,
-                128,
+                tgx,
                 1,
                 1,
                 err_buf.as_mut_ptr() as *mut c_char,

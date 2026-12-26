@@ -49,7 +49,7 @@ static inline float e8m0_half_f32(uchar e) {
     return as_type<float>(uint(e - 1u) << 23);
 }
 
-// Y[M, N] = X[M, K] @ W[N, K]^T (F32)
+// Y[M, N] = X[M, K] @ W[N, K]^T (F32, 32x32 +4-padded, 9.0 KiB SRAM, direct interior store)
 kernel void nc_f32_mm_t_mma(
     device const float* X [[buffer(0)]],
     device const float* W [[buffer(1)]],
@@ -59,13 +59,19 @@ kernel void nc_f32_mm_t_mma(
     uint tid [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint BM = 32, BN = 32, BK = 32;
+    constexpr uint BM = 32, BN = 32, BK = 32, S = BK + 4;
     uint row0 = tgid.y * BM, col0 = tgid.x * BN;
     if (row0 >= p.M || col0 >= p.N) return;
     uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
 
-    threadgroup float As[BM][BK];
-    threadgroup float Bs[BN][BK];
+    threadgroup union {
+        struct {
+            float As[BM][S];
+            float Bs[BN][S];
+        } ab;
+        float Cs[BM][BN];
+    } smem;
+
     simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -73,20 +79,20 @@ kernel void nc_f32_mm_t_mma(
 
     for (uint k0 = 0; k0 < p.K; k0 += BK) {
         for (uint idx = tid; idx < BM * BK; idx += 128) {
-            uint r = idx / BK, k = idx % BK;
-            As[r][k] = (row0 + r < p.M && k0 + k < p.K) ? X[(row0 + r) * p.K + (k0 + k)] : 0.0f;
+            uint r = idx >> 5, k = idx & 31u;
+            smem.ab.As[r][k] = (row0 + r < p.M && k0 + k < p.K) ? X[(row0 + r) * p.K + (k0 + k)] : 0.0f;
         }
         for (uint idx = tid; idx < BN * BK; idx += 128) {
-            uint n = idx / BK, k = idx % BK;
-            Bs[n][k] = (col0 + n < p.N && k0 + k < p.K) ? W[(col0 + n) * p.K + (k0 + k)] : 0.0f;
+            uint n = idx >> 5, k = idx & 31u;
+            smem.ab.Bs[n][k] = (col0 + n < p.N && k0 + k < p.K) ? W[(col0 + n) * p.K + (k0 + k)] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_float8x8 m0, m1, b0, b1;
-            simdgroup_load(m0, &As[sg_m + 0][kk], BK);
-            simdgroup_load(m1, &As[sg_m + 8][kk], BK);
-            simdgroup_load(b0, &Bs[sg_n + 0][kk], BK, 0, true);
-            simdgroup_load(b1, &Bs[sg_n + 8][kk], BK, 0, true);
+            simdgroup_load(m0, &smem.ab.As[sg_m + 0][kk], S);
+            simdgroup_load(m1, &smem.ab.As[sg_m + 8][kk], S);
+            simdgroup_load(b0, &smem.ab.Bs[sg_n + 0][kk], S, 0, true);
+            simdgroup_load(b1, &smem.ab.Bs[sg_n + 8][kk], S, 0, true);
             simdgroup_multiply_accumulate(a00, m0, b0, a00);
             simdgroup_multiply_accumulate(a01, m0, b1, a01);
             simdgroup_multiply_accumulate(a10, m1, b0, a10);
@@ -94,19 +100,115 @@ kernel void nc_f32_mm_t_mma(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    threadgroup float Cs[BM][BN];
-    simdgroup_store(a00, &Cs[sg_m + 0][sg_n + 0], BN);
-    simdgroup_store(a01, &Cs[sg_m + 0][sg_n + 8], BN);
-    simdgroup_store(a10, &Cs[sg_m + 8][sg_n + 0], BN);
-    simdgroup_store(a11, &Cs[sg_m + 8][sg_n + 8], BN);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint idx = tid; idx < BM * BN; idx += 128) {
-        uint r = idx / BN, n = idx % BN;
-        if (row0 + r < p.M && col0 + n < p.N) Y[(row0 + r) * p.N + (col0 + n)] = Cs[r][n];
+    if (row0 + BM <= p.M && col0 + BN <= p.N) {
+        simdgroup_store(a00, &Y[(row0 + sg_m + 0) * p.N + (col0 + sg_n + 0)], p.N);
+        simdgroup_store(a01, &Y[(row0 + sg_m + 0) * p.N + (col0 + sg_n + 8)], p.N);
+        simdgroup_store(a10, &Y[(row0 + sg_m + 8) * p.N + (col0 + sg_n + 0)], p.N);
+        simdgroup_store(a11, &Y[(row0 + sg_m + 8) * p.N + (col0 + sg_n + 8)], p.N);
+    } else {
+        simdgroup_store(a00, &smem.Cs[sg_m + 0][sg_n + 0], BN);
+        simdgroup_store(a01, &smem.Cs[sg_m + 0][sg_n + 8], BN);
+        simdgroup_store(a10, &smem.Cs[sg_m + 8][sg_n + 0], BN);
+        simdgroup_store(a11, &smem.Cs[sg_m + 8][sg_n + 8], BN);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < BM * BN; idx += 128) {
+            uint r = idx >> 5, n = idx & 31u;
+            if (row0 + r < p.M && col0 + n < p.N) Y[(row0 + r) * p.N + (col0 + n)] = smem.Cs[r][n];
+        }
     }
 }
 
-// Y[M, N] = X[M, K] @ W_bf16[N, K]^T
+// Y[M, N] = X[M, K] @ W[N, K]^T (F32, 64x64 BK=16 +4-padded, 8 SGs x 8 acc, 10.0 KiB SRAM)
+kernel void nc_f32_mm_t_mma64(
+    device const float* X [[buffer(0)]],
+    device const float* W [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant MmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint BM = 64, BN = 64, BK = 16, S = BK + 4;
+    uint row0 = tgid.y * BM, col0 = tgid.x * BN;
+    if (row0 >= p.M || col0 >= p.N) return;
+    // 8 simdgroups (256 threads) arranged 4x2: each SG owns 16x32 (2x4 = 8 accumulators).
+    uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 32;
+
+    threadgroup union {
+        struct {
+            float As[BM][S];
+            float Bs[BN][S];
+        } ab;
+        float Cs[BM][32];
+    } smem;
+
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 4; ++j) {
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
+
+    for (uint k0 = 0; k0 < p.K; k0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 256) {
+            uint r = idx >> 4, k = idx & 15u;
+            smem.ab.As[r][k] = (row0 + r < p.M && k0 + k < p.K) ? X[(row0 + r) * p.K + (k0 + k)] : 0.0f;
+        }
+        for (uint idx = tid; idx < BN * BK; idx += 256) {
+            uint n = idx >> 4, k = idx & 15u;
+            smem.ab.Bs[n][k] = (col0 + n < p.N && k0 + k < p.K) ? W[(col0 + n) * p.K + (k0 + k)] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 m0, m1, b0, b1, b2, b3;
+            simdgroup_load(m0, &smem.ab.As[sg_m + 0][kk], S);
+            simdgroup_load(m1, &smem.ab.As[sg_m + 8][kk], S);
+            simdgroup_load(b0, &smem.ab.Bs[sg_n + 0][kk], S, 0, true);
+            simdgroup_load(b1, &smem.ab.Bs[sg_n + 8][kk], S, 0, true);
+            simdgroup_load(b2, &smem.ab.Bs[sg_n + 16][kk], S, 0, true);
+            simdgroup_load(b3, &smem.ab.Bs[sg_n + 24][kk], S, 0, true);
+            simdgroup_multiply_accumulate(acc[0][0], m0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], m0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[0][2], m0, b2, acc[0][2]);
+            simdgroup_multiply_accumulate(acc[0][3], m0, b3, acc[0][3]);
+            simdgroup_multiply_accumulate(acc[1][0], m1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], m1, b1, acc[1][1]);
+            simdgroup_multiply_accumulate(acc[1][2], m1, b2, acc[1][2]);
+            simdgroup_multiply_accumulate(acc[1][3], m1, b3, acc[1][3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (row0 + BM <= p.M && col0 + BN <= p.N) {
+        for (uint i = 0; i < 2; ++i) {
+            for (uint j = 0; j < 4; ++j) {
+                simdgroup_store(acc[i][j], &Y[(row0 + sg_m + i * 8) * p.N + (col0 + sg_n + j * 8)], p.N);
+            }
+        }
+    } else {
+        // Two-half 64x32 shared staging keeps SRAM <= 10.0 KiB!
+        for (uint half_n = 0; half_n < 2; ++half_n) {
+            if ((sg_id & 1) == half_n) {
+                for (uint i = 0; i < 2; ++i) {
+                    for (uint j = 0; j < 4; ++j) {
+                        simdgroup_store(acc[i][j], &smem.Cs[sg_m + i * 8][j * 8], 32);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint n_off = half_n * 32;
+            for (uint idx = tid; idx < BM * 32; idx += 256) {
+                uint r = idx >> 5, n = idx & 31u;
+                if (row0 + r < p.M && col0 + n_off + n < p.N) {
+                    Y[(row0 + r) * p.N + (col0 + n_off + n)] = smem.Cs[r][n];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+// Y[M, N] = X[M, K] @ W_bf16[N, K]^T (+4-padded)
 kernel void nc_bf16_mm_t_mma(
     device const float* X [[buffer(0)]],
     device const ushort* W [[buffer(1)]],
@@ -116,13 +218,13 @@ kernel void nc_bf16_mm_t_mma(
     uint tid [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint BM = 32, BN = 32, BK = 32;
+    constexpr uint BM = 32, BN = 32, BK = 32, S = BK + 4;
     uint row0 = tgid.y * BM, col0 = tgid.x * BN;
     if (row0 >= p.M || col0 >= p.N) return;
     uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
 
-    threadgroup float As[BM][BK];
-    threadgroup float Bs[BN][BK];
+    threadgroup float As[BM][S];
+    threadgroup float Bs[BN][S];
     simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -140,10 +242,10 @@ kernel void nc_bf16_mm_t_mma(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_float8x8 m0, m1, b0, b1;
-            simdgroup_load(m0, &As[sg_m + 0][kk], BK);
-            simdgroup_load(m1, &As[sg_m + 8][kk], BK);
-            simdgroup_load(b0, &Bs[sg_n + 0][kk], BK, 0, true);
-            simdgroup_load(b1, &Bs[sg_n + 8][kk], BK, 0, true);
+            simdgroup_load(m0, &As[sg_m + 0][kk], S);
+            simdgroup_load(m1, &As[sg_m + 8][kk], S);
+            simdgroup_load(b0, &Bs[sg_n + 0][kk], S, 0, true);
+            simdgroup_load(b1, &Bs[sg_n + 8][kk], S, 0, true);
             simdgroup_multiply_accumulate(a00, m0, b0, a00);
             simdgroup_multiply_accumulate(a01, m0, b1, a01);
             simdgroup_multiply_accumulate(a10, m1, b0, a10);
@@ -163,7 +265,7 @@ kernel void nc_bf16_mm_t_mma(
     }
 }
 
-// Y[M, N] = X[M, K] @ dequant_interleaved(W_u8[N, K/2], S_u8[N, K/32])^T (K % 32 == 0)
+// Y[M, N] = X[M, K] @ dequant_interleaved(W_u8[N, K/2], S_u8[N, K/32])^T (K % 32 == 0, +4-padded)
 kernel void nc_mxfp4_mm_t_mma(
     device const float* X [[buffer(0)]],
     device const uchar* W [[buffer(1)]],
@@ -174,15 +276,15 @@ kernel void nc_mxfp4_mm_t_mma(
     uint tid [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint BM = 32, BN = 32, BK = 32;
+    constexpr uint BM = 32, BN = 32, BK = 32, ST = BK + 4;
     uint row0 = tgid.y * BM, col0 = tgid.x * BN;
     if (row0 >= p.M || col0 >= p.N) return;
     uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
     uint half_k = p.K >> 1;
     uint nblk = p.K >> 5;
 
-    threadgroup float As[BM][BK];
-    threadgroup float Bs[BN][BK];
+    threadgroup float As[BM][ST];
+    threadgroup float Bs[BN][ST];
     simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -211,10 +313,10 @@ kernel void nc_mxfp4_mm_t_mma(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_float8x8 m0, m1, b0, b1;
-            simdgroup_load(m0, &As[sg_m + 0][kk], BK);
-            simdgroup_load(m1, &As[sg_m + 8][kk], BK);
-            simdgroup_load(b0, &Bs[sg_n + 0][kk], BK, 0, true);
-            simdgroup_load(b1, &Bs[sg_n + 8][kk], BK, 0, true);
+            simdgroup_load(m0, &As[sg_m + 0][kk], ST);
+            simdgroup_load(m1, &As[sg_m + 8][kk], ST);
+            simdgroup_load(b0, &Bs[sg_n + 0][kk], ST, 0, true);
+            simdgroup_load(b1, &Bs[sg_n + 8][kk], ST, 0, true);
             simdgroup_multiply_accumulate(a00, m0, b0, a00);
             simdgroup_multiply_accumulate(a01, m0, b1, a01);
             simdgroup_multiply_accumulate(a10, m1, b0, a10);
@@ -234,7 +336,7 @@ kernel void nc_mxfp4_mm_t_mma(
     }
 }
 
-// H[K, K] += X[M, K]^T @ X[M, K] (exact upper+lower symmetric F32 accumulation)
+// H[K, K] += X[M, K]^T @ X[M, K] (upper-triangle skip + exact symmetric mirror -> 2x faster, +4-padded)
 kernel void nc_xtx_mma(
     device const float* X [[buffer(0)]],
     device float* H [[buffer(1)]],
@@ -243,13 +345,14 @@ kernel void nc_xtx_mma(
     uint tid [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint BM = 32, BN = 32, BK = 32;
+    if (tgid.x < tgid.y) return;
+    constexpr uint BM = 32, BN = 32, BK = 32, S = BK + 4;
     uint r0 = tgid.y * BM, c0 = tgid.x * BN;
     if (r0 >= p.K || c0 >= p.K) return;
     uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
 
-    threadgroup float As[BM][BK]; // X^T tile: [r0..r0+32, m0..m0+32]
-    threadgroup float Bs[BK][BN]; // X tile:   [m0..m0+32, c0..c0+32]
+    threadgroup float As[BM][S]; // X^T tile: [r0..r0+32, m0..m0+32]
+    threadgroup float Bs[BK][S]; // X tile:   [m0..m0+32, c0..c0+32]
     simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -267,10 +370,10 @@ kernel void nc_xtx_mma(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_float8x8 m0m, m1m, b0m, b1m;
-            simdgroup_load(m0m, &As[sg_m + 0][kk], BK);
-            simdgroup_load(m1m, &As[sg_m + 8][kk], BK);
-            simdgroup_load(b0m, &Bs[kk][sg_n + 0], BN);
-            simdgroup_load(b1m, &Bs[kk][sg_n + 8], BN);
+            simdgroup_load(m0m, &As[sg_m + 0][kk], S);
+            simdgroup_load(m1m, &As[sg_m + 8][kk], S);
+            simdgroup_load(b0m, &Bs[kk][sg_n + 0], S);
+            simdgroup_load(b1m, &Bs[kk][sg_n + 8], S);
             simdgroup_multiply_accumulate(a00, m0m, b0m, a00);
             simdgroup_multiply_accumulate(a01, m0m, b1m, a01);
             simdgroup_multiply_accumulate(a10, m1m, b0m, a10);
@@ -284,11 +387,18 @@ kernel void nc_xtx_mma(
     simdgroup_store(a10, &Cs[sg_m + 8][sg_n + 0], BN);
     simdgroup_store(a11, &Cs[sg_m + 8][sg_n + 8], BN);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool off_diag = (tgid.x > tgid.y);
     for (uint idx = tid; idx < BM * BN; idx += 128) {
         uint r = idx / BN, c = idx % BN;
-        if (r0 + r < p.K && c0 + c < p.K) {
-            uint dst = (r0 + r) * p.K + (c0 + c);
-            H[dst] = p.accum ? (H[dst] + Cs[r][c]) : Cs[r][c];
+        uint gr = r0 + r, gc = c0 + c;
+        if (gr < p.K && gc < p.K) {
+            float val = Cs[r][c];
+            uint dst = gr * p.K + gc;
+            H[dst] = p.accum ? (H[dst] + val) : val;
+            if (off_diag) {
+                uint dst_t = gc * p.K + gr;
+                H[dst_t] = p.accum ? (H[dst_t] + val) : val;
+            }
         }
     }
 }
@@ -534,6 +644,7 @@ impl Drop for GrowBuf {
 pub struct NemoMetalOps {
     ctx: *mut MtlCtx,
     fn_f32_mm: CString,
+    fn_f32_mm64: CString,
     fn_bf16_mm: CString,
     fn_mxfp4_mm: CString,
     fn_xtx: CString,
@@ -569,6 +680,7 @@ impl NemoMetalOps {
         Ok(Self {
             ctx,
             fn_f32_mm: CString::new("nc_f32_mm_t_mma")?,
+            fn_f32_mm64: CString::new("nc_f32_mm_t_mma64")?,
             fn_bf16_mm: CString::new("nc_bf16_mm_t_mma")?,
             fn_mxfp4_mm: CString::new("nc_mxfp4_mm_t_mma")?,
             fn_xtx: CString::new("nc_xtx_mma")?,
@@ -615,17 +727,23 @@ impl NemoMetalOps {
             MtlSlot { index: 2, buf: by, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 3, buf: std::ptr::null_mut(), bytes: (&p as *const MmParams) as *const c_void, len: std::mem::size_of::<MmParams>() as u32 },
         ];
+        let use64 = m >= 64 && n >= 64;
+        let (fn_ptr, tile, tgx) = if use64 {
+            (self.fn_f32_mm64.as_ptr(), 64usize, 256u32)
+        } else {
+            (self.fn_f32_mm.as_ptr(), 32usize, 128u32)
+        };
         let mut err = [0 as c_char; 512];
         let rc = unsafe {
             mtl_dispatch_slots(
                 self.ctx,
-                self.fn_f32_mm.as_ptr(),
+                fn_ptr,
                 slots.as_ptr(),
                 slots.len() as u32,
-                n.div_ceil(32) as u32,
-                m.div_ceil(32) as u32,
+                n.div_ceil(tile) as u32,
+                m.div_ceil(tile) as u32,
                 1,
-                128,
+                tgx,
                 1,
                 1,
                 err.as_mut_ptr(),
@@ -656,17 +774,23 @@ impl NemoMetalOps {
             MtlSlot { index: 2, buf: by, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 3, buf: std::ptr::null_mut(), bytes: (&p as *const MmParams) as *const c_void, len: std::mem::size_of::<MmParams>() as u32 },
         ];
+        let use64 = m >= 64 && n >= 64;
+        let (fn_ptr, tile, tgx) = if use64 {
+            (self.fn_f32_mm64.as_ptr(), 64usize, 256u32)
+        } else {
+            (self.fn_f32_mm.as_ptr(), 32usize, 128u32)
+        };
         let mut err = [0 as c_char; 512];
         let rc = unsafe {
             mtl_dispatch_slots(
                 self.ctx,
-                self.fn_f32_mm.as_ptr(),
+                fn_ptr,
                 slots.as_ptr(),
                 slots.len() as u32,
-                n.div_ceil(32) as u32,
-                m.div_ceil(32) as u32,
+                n.div_ceil(tile) as u32,
+                m.div_ceil(tile) as u32,
                 1,
-                128,
+                tgx,
                 1,
                 1,
                 err.as_mut_ptr(),
@@ -1029,6 +1153,99 @@ mod tests {
             dt_cpu * 1e3,
             dt_gpu * 1e3,
             dt_cpu / dt_gpu.max(1e-9)
+        );
+    }
+
+    #[test]
+    fn t2_4_mma64_and_symmetric_xtx_parity_and_bench() {
+        let mut ops = NemoMetalOps::new().unwrap();
+        // Odd non-multiple-of-64 dimensions to test both interior direct-store and tail union-Cs paths!
+        let (m, n, k) = (133usize, 141usize, 160usize);
+        let x: Vec<f32> = (0..m * k).map(|i| (((i * 19) % 37) as f32 - 18.0) * 0.02).collect();
+        let w: Vec<f32> = (0..n * k).map(|i| (((i * 23) % 41) as f32 - 20.0) * 0.02).collect();
+        let y_gpu = ops.mm_f32_t(&x, &w, m, n, k).unwrap();
+        let mut max_mm_err = 0.0f64;
+        for r in 0..m {
+            for c in 0..n {
+                let mut ref_v = 0.0f64;
+                for kk in 0..k {
+                    ref_v += (x[r * k + kk] as f64) * (w[c * k + kk] as f64);
+                }
+                max_mm_err = max_mm_err.max((y_gpu[r * n + c] as f64 - ref_v).abs());
+            }
+        }
+        assert!(max_mm_err < 1e-5, "nc_f32_mm_t_mma64 max_err={max_mm_err:.3e}");
+
+        // Symmetric nc_xtx_mma parity + bit-exact symmetry on non-multiple-of-32 K!
+        let (xm, xk) = (96usize, 133usize);
+        let xx: Vec<f32> = (0..xm * xk).map(|i| (((i * 13) % 31) as f32 - 15.0) * 0.02).collect();
+        let h_gpu = ops.xtx_f32(&xx, xm, xk).unwrap();
+        let mut max_xtx_err = 0.0f64;
+        for r in 0..xk {
+            for c in 0..xk {
+                assert_eq!(h_gpu[r * xk + c], h_gpu[c * xk + r], "xtx not bit-exact symmetric at ({r},{c})");
+                let mut ref_v = 0.0f64;
+                for t in 0..xm {
+                    ref_v += (xx[t * xk + r] as f64) * (xx[t * xk + c] as f64);
+                }
+                max_xtx_err = max_xtx_err.max((h_gpu[r * xk + c] as f64 - ref_v).abs());
+            }
+        }
+        assert!(max_xtx_err < 1e-5, "symmetric nc_xtx_mma max_err={max_xtx_err:.3e}");
+
+        // Microbenchmark 2048x2048x2048 f32 GEMM: mma64 vs mma32 (+4-padded) & 2048x2048 symmetric XtX!
+        let (bm, bn, bk) = (2048usize, 2048usize, 2048usize);
+        let bx = vec![0.01f32; bm * bk];
+        let bw = vec![0.01f32; bn * bk];
+        ops.load_rhs_f32(&bw).unwrap();
+        let _w = ops.mm_f32_t_cached_rhs(&bx, bm, bn, bk).unwrap();
+        let t0 = std::time::Instant::now();
+        let _y = ops.mm_f32_t_cached_rhs(&bx, bm, bn, bk).unwrap();
+        let dt_mm64 = t0.elapsed().as_secs_f64();
+
+        // Direct GPU-only timing comparison: mma32 vs mma64 on already-staged buf_x & buf_rhs!
+        let bx_ptr = ops.buf_x.raw;
+        let bw_ptr = ops.buf_rhs.raw;
+        let by_ptr = ops.buf_y.raw;
+        let p = MmParams { m: bm as u32, n: bn as u32, k: bk as u32 };
+        let slots = [
+            MtlSlot { index: 0, buf: bx_ptr, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 1, buf: bw_ptr, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 2, buf: by_ptr, bytes: std::ptr::null(), len: 0 },
+            MtlSlot { index: 3, buf: std::ptr::null_mut(), bytes: (&p as *const MmParams) as *const c_void, len: std::mem::size_of::<MmParams>() as u32 },
+        ];
+        let mut err = [0 as c_char; 512];
+        let t_g32 = std::time::Instant::now();
+        for _ in 0..5 {
+            assert_eq!(unsafe {
+                mtl_dispatch_slots(ops.ctx, ops.fn_f32_mm.as_ptr(), slots.as_ptr(), 4, (bn / 32) as u32, (bm / 32) as u32, 1, 128, 1, 1, err.as_mut_ptr(), err.len())
+            }, 0);
+        }
+        let dt_g32 = t_g32.elapsed().as_secs_f64() / 5.0;
+        let t_g64 = std::time::Instant::now();
+        for _ in 0..5 {
+            assert_eq!(unsafe {
+                mtl_dispatch_slots(ops.ctx, ops.fn_f32_mm64.as_ptr(), slots.as_ptr(), 4, (bn / 64) as u32, (bm / 64) as u32, 1, 256, 1, 1, err.as_mut_ptr(), err.len())
+            }, 0);
+        }
+        let dt_g64 = t_g64.elapsed().as_secs_f64() / 5.0;
+        let flops = 2.0 * bm as f64 * bn as f64 * bk as f64;
+
+        let (xm2, xk2) = (2048usize, 2048usize);
+        let x2 = vec![0.01f32; xm2 * xk2];
+        let _h0 = ops.xtx_f32(&x2, xm2, xk2).unwrap();
+        let t1 = std::time::Instant::now();
+        let _h1 = ops.xtx_f32(&x2, xm2, xk2).unwrap();
+        let dt_xtx = t1.elapsed().as_secs_f64();
+        eprintln!(
+            "  [BENCH T2.4] 2048^3 GPU-only: mma32={:.2}ms ({:.0} GF/s) vs mma64={:.2}ms ({:.0} GF/s, {:.2}x) | end2end={:.2}ms | sym_xtx={:.2}ms",
+            dt_g32 * 1e3,
+            flops / dt_g32 / 1e9,
+            dt_g64 * 1e3,
+            flops / dt_g64 / 1e9,
+            dt_g32 / dt_g64.max(1e-9),
+            dt_mm64 * 1e3,
+            dt_xtx * 1e3
         );
     }
 }

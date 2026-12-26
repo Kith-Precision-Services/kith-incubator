@@ -242,13 +242,9 @@ pub struct RawTensor {
     pub bytes: Vec<u8>,
 }
 
-/// Encode a GGUF v3 file from tensors given as their bytes (the one writer `encode_typed` composes).
-pub fn encode_raw(kv: &[(String, Value)], tensors: &[RawTensor]) -> Vec<u8> {
+/// Encode GGUF v3 key-value pairs into raw wire bytes (shared by in-memory and streaming writers).
+pub fn encode_kv_pairs(kv: &[(String, Value)]) -> Vec<u8> {
     let mut b = Vec::new();
-    b.extend_from_slice(MAGIC);
-    b.extend_from_slice(&VERSION.to_le_bytes());
-    b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-    b.extend_from_slice(&(kv.len() as u64).to_le_bytes());
     for (k, v) in kv {
         put_str(&mut b, k);
         match v {
@@ -282,6 +278,17 @@ pub fn encode_raw(kv: &[(String, Value)], tensors: &[RawTensor]) -> Vec<u8> {
             }
         }
     }
+    b
+}
+
+/// Encode a GGUF v3 file from tensors given as their bytes (the one writer `encode_typed` composes).
+pub fn encode_raw(kv: &[(String, Value)], tensors: &[RawTensor]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(MAGIC);
+    b.extend_from_slice(&VERSION.to_le_bytes());
+    b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    b.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+    b.extend_from_slice(&encode_kv_pairs(kv));
     let mut offset = 0usize;
     for t in tensors {
         put_str(&mut b, &t.name);

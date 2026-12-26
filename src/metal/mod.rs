@@ -370,6 +370,7 @@ impl MetalDevice {
             return Err(err("metal static table buffer alloc failed"));
         }
         unsafe {
+            std::ptr::write_bytes(mtl_buf_ptr(dummy) as *mut u8, 0, 64);
             let p1 = mtl_buf_ptr(iq2xxs_grid) as *mut u64;
             std::ptr::copy_nonoverlapping(crate::inkling2::iq2::IQ2_XXS_GRID.as_ptr(), p1, crate::inkling2::iq2::IQ2_XXS_GRID.len());
             let p2 = mtl_buf_ptr(iq2s_grid) as *mut u64;
@@ -412,6 +413,9 @@ impl MetalDevice {
         let raw = unsafe { mtl_buf_alloc(self.ctx, alloc_bytes) };
         if raw.is_null() {
             return Err(err(format!("metal alloc failed for {alloc_bytes} bytes")));
+        }
+        if zero_init && bytes > 0 {
+            unsafe { std::ptr::write_bytes(mtl_buf_ptr(raw) as *mut u8, 0, bytes) };
         }
         Ok(OwnedBuf {
             raw,

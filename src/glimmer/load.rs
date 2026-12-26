@@ -17,6 +17,7 @@ use safetensors::tensor::Dtype as StDtype;
 use safetensors::SafeTensors;
 use serde::Deserialize;
 
+use crate::glimmer::body::par_for;
 use crate::glimmer::config::GlimmerConfig;
 
 #[derive(Deserialize)]
@@ -24,11 +25,50 @@ struct SafetensorsIndex {
     weight_map: HashMap<String, String>,
 }
 
-/// Memory-mapped multi-shard (or single-file) safetensors reader.
+struct CachedTensorMeta {
+    dtype: StDtype,
+    shape: Vec<usize>,
+    start: usize,
+    end: usize,
+}
+
+struct CachedShard {
+    mmap: Mmap,
+    tensors: HashMap<String, CachedTensorMeta>,
+}
+
+fn build_cached_shard(mmap: Mmap, label: &str) -> Result<CachedShard> {
+    let base = mmap.as_ptr() as usize;
+    let total_len = mmap.len();
+    let st = SafeTensors::deserialize(&mmap).with_context(|| format!("parse {label}"))?;
+    let mut tensors = HashMap::new();
+    for (name, view) in st.tensors() {
+        let data = view.data();
+        let start = (data.as_ptr() as usize)
+            .checked_sub(base)
+            .with_context(|| format!("tensor {name} pointer precedes mmap base in {label}"))?;
+        let end = start + data.len();
+        if end > total_len {
+            bail!("tensor {name} range [{start}..{end}] exceeds mmap len {total_len} in {label}");
+        }
+        tensors.insert(
+            name,
+            CachedTensorMeta {
+                dtype: view.dtype(),
+                shape: view.shape().to_vec(),
+                start,
+                end,
+            },
+        );
+    }
+    Ok(CachedShard { mmap, tensors })
+}
+
+/// Memory-mapped multi-shard (or single-file) safetensors reader with cached per-shard tensor headers.
 pub struct ShardedSafetensors {
     root: PathBuf,
     weight_map: HashMap<String, String>,
-    shards: HashMap<String, Mmap>,
+    shards: HashMap<String, CachedShard>,
 }
 
 impl ShardedSafetensors {
@@ -51,13 +91,12 @@ impl ShardedSafetensors {
                 );
             }
             let mmap = mmap_file(&single)?;
-            let st = SafeTensors::deserialize(&mmap)
-                .with_context(|| format!("parse {}", single.display()))?;
+            let cached = build_cached_shard(mmap, &single.display().to_string())?;
             let mut wm = HashMap::new();
-            for name in st.names() {
-                wm.insert(name.to_string(), "model.safetensors".to_string());
+            for name in cached.tensors.keys() {
+                wm.insert(name.clone(), "model.safetensors".to_string());
             }
-            (wm, Some(("model.safetensors".to_string(), mmap)))
+            (wm, Some(("model.safetensors".to_string(), cached)))
         };
         let mut shards = HashMap::new();
         if let Some((k, m)) = initial_shard {
@@ -78,7 +117,7 @@ impl ShardedSafetensors {
         self.weight_map.keys().map(String::as_str)
     }
 
-    fn ensure_shard(&mut self, shard_file: &str) -> Result<&Mmap> {
+    fn ensure_shard(&mut self, shard_file: &str) -> Result<&CachedShard> {
         if !self.shards.contains_key(shard_file) {
             let path = self.root.join(shard_file);
             let part_path = self.root.join(format!("{shard_file}.part"));
@@ -95,34 +134,55 @@ impl ShardedSafetensors {
                 }
             }
             let mmap = mmap_file(&path)?;
-            self.shards.insert(shard_file.to_string(), mmap);
+            let cached = build_cached_shard(mmap, shard_file)?;
+            self.shards.insert(shard_file.to_string(), cached);
         }
         Ok(&self.shards[shard_file])
     }
 
-    /// Read a tensor verbatim as compact BF16 words (`u16`), checking exact shape.
-    pub fn read_bf16(&mut self, name: &str, expected_shape: &[usize]) -> Result<Vec<u16>> {
+    fn lookup_tensor(&mut self, name: &str, expected_shape: &[usize]) -> Result<(StDtype, &[u8])> {
         let shard = self
             .weight_map
             .get(name)
             .cloned()
             .with_context(|| format!("missing tensor {name}"))?;
-        let mmap = self.ensure_shard(&shard)?;
-        let st = SafeTensors::deserialize(mmap).with_context(|| format!("deserialize {shard}"))?;
-        let view = st.tensor(name).with_context(|| format!("tensor {name} in {shard}"))?;
-        if view.shape() != expected_shape {
+        let cached = self.ensure_shard(&shard)?;
+        let meta = cached
+            .tensors
+            .get(name)
+            .with_context(|| format!("tensor {name} in {shard}"))?;
+        if meta.shape.as_slice() != expected_shape {
             bail!(
                 "tensor {name} shape mismatch: got {:?}, expected {:?}",
-                view.shape(),
+                meta.shape,
                 expected_shape
             );
         }
-        let data = view.data();
-        match view.dtype() {
-            StDtype::BF16 => Ok(data
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect()),
+        Ok((meta.dtype, &cached.mmap[meta.start..meta.end]))
+    }
+
+    /// Read a tensor verbatim as compact BF16 words (`u16`), checking exact shape.
+    pub fn read_bf16(&mut self, name: &str, expected_shape: &[usize]) -> Result<Vec<u16>> {
+        let (dtype, data) = self.lookup_tensor(name, expected_shape)?;
+        let n: usize = expected_shape.iter().product();
+        match dtype {
+            StDtype::BF16 => {
+                let mut out = vec![0u16; n];
+                #[cfg(target_endian = "little")]
+                {
+                    // Safety: u16 has 2-byte elements and little-endian byte order matches safetensors BF16.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), out.as_mut_ptr() as *mut u8, n * 2);
+                    }
+                }
+                #[cfg(not(target_endian = "little"))]
+                {
+                    for (dst, c) in out.iter_mut().zip(data.chunks_exact(2)) {
+                        *dst = u16::from_le_bytes([c[0], c[1]]);
+                    }
+                }
+                Ok(out)
+            }
             StDtype::F16 => Ok(data
                 .chunks_exact(2)
                 .map(|c| bf16::from_f32(f16::from_le_bytes([c[0], c[1]]).to_f32()).to_bits())
@@ -135,47 +195,137 @@ impl ShardedSafetensors {
         }
     }
 
-    /// Read a tensor as `f32`, adding `GlimmerConfig::norm_shift(name)` for shifted block norms.
+    /// Read a tensor as `f32` directly from mmap in parallel, adding `GlimmerConfig::norm_shift(name)` if requested.
     pub fn read_f32_with_shift(
         &mut self,
         name: &str,
         expected_shape: &[usize],
         apply_norm_shift: bool,
     ) -> Result<Vec<f32>> {
-        let shard = self
-            .weight_map
-            .get(name)
-            .cloned()
-            .with_context(|| format!("missing tensor {name}"))?;
-        let mmap = self.ensure_shard(&shard)?;
-        let st = SafeTensors::deserialize(mmap).with_context(|| format!("deserialize {shard}"))?;
-        let view = st.tensor(name).with_context(|| format!("tensor {name} in {shard}"))?;
-        if view.shape() != expected_shape {
-            bail!(
-                "tensor {name} shape mismatch: got {:?}, expected {:?}",
-                view.shape(),
-                expected_shape
-            );
-        }
         let shift = if apply_norm_shift {
             GlimmerConfig::norm_shift(name) as f32
         } else {
             0.0
         };
-        let data = view.data();
-        match view.dtype() {
-            StDtype::BF16 => Ok(data
-                .chunks_exact(2)
-                .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])).to_f32() + shift)
-                .collect()),
-            StDtype::F16 => Ok(data
-                .chunks_exact(2)
-                .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32() + shift)
-                .collect()),
-            StDtype::F32 => Ok(data
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) + shift)
-                .collect()),
+        let (dtype, data) = self.lookup_tensor(name, expected_shape)?;
+        let n: usize = expected_shape.iter().product();
+        let mut out = vec![0.0f32; n];
+        const CHUNK: usize = 65_536;
+        let n_chunks = n.div_ceil(CHUNK);
+        let src_ptr = data.as_ptr() as usize;
+        let dst_ptr = out.as_mut_ptr() as usize;
+        match dtype {
+            StDtype::BF16 => {
+                par_for(n_chunks, |ci| {
+                    let i0 = ci * CHUNK;
+                    let len = (n - i0).min(CHUNK);
+                    let src = unsafe { std::slice::from_raw_parts((src_ptr as *const u8).add(i0 * 2), len * 2) };
+                    let dst = unsafe { std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(i0), len) };
+                    if shift == 0.0 {
+                        for k in 0..len {
+                            let bits = u16::from_le_bytes([src[2 * k], src[2 * k + 1]]);
+                            dst[k] = f32::from_bits((bits as u32) << 16);
+                        }
+                    } else {
+                        for k in 0..len {
+                            let bits = u16::from_le_bytes([src[2 * k], src[2 * k + 1]]);
+                            dst[k] = f32::from_bits((bits as u32) << 16) + shift;
+                        }
+                    }
+                });
+                Ok(out)
+            }
+            StDtype::F16 => {
+                par_for(n_chunks, |ci| {
+                    let i0 = ci * CHUNK;
+                    let len = (n - i0).min(CHUNK);
+                    let src = unsafe { std::slice::from_raw_parts((src_ptr as *const u8).add(i0 * 2), len * 2) };
+                    let dst = unsafe { std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(i0), len) };
+                    for k in 0..len {
+                        dst[k] = f16::from_le_bytes([src[2 * k], src[2 * k + 1]]).to_f32() + shift;
+                    }
+                });
+                Ok(out)
+            }
+            StDtype::F32 => {
+                par_for(n_chunks, |ci| {
+                    let i0 = ci * CHUNK;
+                    let len = (n - i0).min(CHUNK);
+                    let src = unsafe { std::slice::from_raw_parts((src_ptr as *const u8).add(i0 * 4), len * 4) };
+                    let dst = unsafe { std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(i0), len) };
+                    for k in 0..len {
+                        let o = 4 * k;
+                        dst[k] = f32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]) + shift;
+                    }
+                });
+                Ok(out)
+            }
+            other => bail!("unsupported dtype {other:?} for tensor {name}"),
+        }
+    }
+
+    /// Read a 2D `[rows, cols]` tensor directly from mmap into a zero-padded `[pr, pc]` `f32` buffer in parallel
+    /// (avoids allocating a temporary `Vec<u16>`).
+    pub fn read_f32_padded_2d(
+        &mut self,
+        name: &str,
+        rows: usize,
+        cols: usize,
+        pr: usize,
+        pc: usize,
+    ) -> Result<Vec<f32>> {
+        if pr < rows || pc < cols {
+            bail!("read_f32_padded_2d({name}): padded [{pr},{pc}] < [{rows},{cols}]");
+        }
+        let (dtype, data) = self.lookup_tensor(name, &[rows, cols])?;
+        let mut out = vec![0.0f32; pr * pc];
+        let src_ptr = data.as_ptr() as usize;
+        let dst_ptr = out.as_mut_ptr() as usize;
+        match dtype {
+            StDtype::BF16 => {
+                par_for(rows, |r| {
+                    let src = unsafe {
+                        std::slice::from_raw_parts((src_ptr as *const u8).add(r * cols * 2), cols * 2)
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(r * pc), cols)
+                    };
+                    for c in 0..cols {
+                        let bits = u16::from_le_bytes([src[2 * c], src[2 * c + 1]]);
+                        dst[c] = f32::from_bits((bits as u32) << 16);
+                    }
+                });
+                Ok(out)
+            }
+            StDtype::F16 => {
+                par_for(rows, |r| {
+                    let src = unsafe {
+                        std::slice::from_raw_parts((src_ptr as *const u8).add(r * cols * 2), cols * 2)
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(r * pc), cols)
+                    };
+                    for c in 0..cols {
+                        dst[c] = f16::from_le_bytes([src[2 * c], src[2 * c + 1]]).to_f32();
+                    }
+                });
+                Ok(out)
+            }
+            StDtype::F32 => {
+                par_for(rows, |r| {
+                    let src = unsafe {
+                        std::slice::from_raw_parts((src_ptr as *const u8).add(r * cols * 4), cols * 4)
+                    };
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(r * pc), cols)
+                    };
+                    for c in 0..cols {
+                        let o = 4 * c;
+                        dst[c] = f32::from_le_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+                    }
+                });
+                Ok(out)
+            }
             other => bail!("unsupported dtype {other:?} for tensor {name}"),
         }
     }

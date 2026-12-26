@@ -197,6 +197,7 @@ fn compile_metal_bridge(root: &Path) {
     println!("cargo:rustc-link-lib=static=incubator_metal_bridge");
     println!("cargo:rustc-link-lib=framework=Metal");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=Accelerate");
 }
 
 fn inkling2_f32_map(root: &Path) {

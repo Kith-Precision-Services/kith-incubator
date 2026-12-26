@@ -230,10 +230,9 @@ pub fn rademacher_signs(dim: usize, seed: u64, tag: &str) -> Vec<f32> {
         .collect()
 }
 
-/// Orthonormal in-place Sylvester Fast Walsh-Hadamard Transform of power-of-two length `blk`.
-/// Because it is scaled by `1 / sqrt(blk)`, `H_blk` is symmetric and self-inverse (`H_blk * H_blk = I`).
+/// Scalar orthonormal in-place Sylvester Fast Walsh-Hadamard Transform of power-of-two length `blk`.
 #[inline]
-pub fn fwht_in_place_f32(slice: &mut [f32]) {
+fn fwht_in_place_f32_scalar(slice: &mut [f32]) {
     let n = slice.len();
     debug_assert!(n.is_power_of_two());
     if n <= 1 {
@@ -258,6 +257,68 @@ pub fn fwht_in_place_f32(slice: &mut [f32]) {
     for v in slice.iter_mut() {
         *v *= norm;
     }
+}
+
+/// Single-pass 32-register `aarch64` NEON orthonormal 128-point FWHT (`H_128 / sqrt(128)`).
+/// Holds all 128 floats in 32 `float32x4_t` registers across all 7 butterfly stages + scaling.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn fwht128_in_place_neon(slice: &mut [f32]) {
+    use std::arch::aarch64::*;
+    debug_assert_eq!(slice.len(), 128);
+    let ptr = slice.as_mut_ptr();
+    let mut v = [vdupq_n_f32(0.0); 32];
+    for (k, dst) in v.iter_mut().enumerate() {
+        *dst = vld1q_f32(ptr.add(k * 4));
+    }
+
+    // Stages 0 (h=1) and 1 (h=2) fused across consecutive vector pairs (v[2k], v[2k+1]).
+    for k in (0..32).step_by(2) {
+        let a = v[k];
+        let b = v[k + 1];
+        let ev = vuzp1q_f32(a, b);
+        let od = vuzp2q_f32(a, b);
+        let s0 = vaddq_f32(ev, od);
+        let d0 = vsubq_f32(ev, od);
+        let t0 = vtrn1q_f32(s0, d0);
+        let t1 = vtrn2q_f32(s0, d0);
+        let s1 = vaddq_f32(t0, t1);
+        let d1 = vsubq_f32(t0, t1);
+        v[k] = vcombine_f32(vget_low_f32(s1), vget_low_f32(d1));
+        v[k + 1] = vcombine_f32(vget_high_f32(s1), vget_high_f32(d1));
+    }
+
+    // Stages 2..6 (h = 4, 8, 16, 32, 64 -> vector strides 1, 2, 4, 8, 16): pure register butterflies.
+    for stride in [1usize, 2, 4, 8, 16] {
+        let step = stride << 1;
+        let mut i = 0usize;
+        while i < 32 {
+            for j in i..i + stride {
+                let x = v[j];
+                let y = v[j + stride];
+                v[j] = vaddq_f32(x, y);
+                v[j + stride] = vsubq_f32(x, y);
+            }
+            i += step;
+        }
+    }
+
+    let norm = vdupq_n_f32(1.0f32 / 128.0f32.sqrt());
+    for (k, &reg) in v.iter().enumerate() {
+        vst1q_f32(ptr.add(k * 4), vmulq_f32(reg, norm));
+    }
+}
+
+/// Orthonormal in-place Sylvester Fast Walsh-Hadamard Transform of power-of-two length `blk`.
+/// Because it is scaled by `1 / sqrt(blk)`, `H_blk` is symmetric and self-inverse (`H_blk * H_blk = I`).
+#[inline]
+pub fn fwht_in_place_f32(slice: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if slice.len() == 128 {
+        unsafe { fwht128_in_place_neon(slice) };
+        return;
+    }
+    fwht_in_place_f32_scalar(slice);
 }
 
 #[inline]
@@ -790,6 +851,95 @@ unsafe fn ldlq_update_strip_avx2(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn cholesky_dot_2x4_neon(
+    du0: *const f32,
+    du1: *const f32,
+    uk0: *const f32,
+    uk1: *const f32,
+    uk2: *const f32,
+    uk3: *const f32,
+    w: usize,
+) -> [f32; 8] {
+    use std::arch::aarch64::*;
+    let (mut a00, mut a01, mut a02, mut a03) = (
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+    );
+    let (mut a10, mut a11, mut a12, mut a13) = (
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+        vdupq_n_f32(0.0),
+    );
+    let mut p = 0usize;
+    while p + 4 <= w {
+        let d0 = vld1q_f32(du0.add(p));
+        let d1 = vld1q_f32(du1.add(p));
+        let u0 = vld1q_f32(uk0.add(p));
+        let u1 = vld1q_f32(uk1.add(p));
+        let u2 = vld1q_f32(uk2.add(p));
+        let u3 = vld1q_f32(uk3.add(p));
+        a00 = vfmaq_f32(a00, d0, u0);
+        a01 = vfmaq_f32(a01, d0, u1);
+        a02 = vfmaq_f32(a02, d0, u2);
+        a03 = vfmaq_f32(a03, d0, u3);
+        a10 = vfmaq_f32(a10, d1, u0);
+        a11 = vfmaq_f32(a11, d1, u1);
+        a12 = vfmaq_f32(a12, d1, u2);
+        a13 = vfmaq_f32(a13, d1, u3);
+        p += 4;
+    }
+    let mut out = [
+        vaddvq_f32(a00),
+        vaddvq_f32(a01),
+        vaddvq_f32(a02),
+        vaddvq_f32(a03),
+        vaddvq_f32(a10),
+        vaddvq_f32(a11),
+        vaddvq_f32(a12),
+        vaddvq_f32(a13),
+    ];
+    while p < w {
+        let d0 = *du0.add(p);
+        let d1 = *du1.add(p);
+        let u0 = *uk0.add(p);
+        let u1 = *uk1.add(p);
+        let u2 = *uk2.add(p);
+        let u3 = *uk3.add(p);
+        out[0] += d0 * u0;
+        out[1] += d0 * u1;
+        out[2] += d0 * u2;
+        out[3] += d0 * u3;
+        out[4] += d1 * u0;
+        out[5] += d1 * u1;
+        out[6] += d1 * u2;
+        out[7] += d1 * u3;
+        p += 1;
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn cblas_ssyrk(
+        order: i32,
+        uplo: i32,
+        trans: i32,
+        n: i32,
+        k: i32,
+        alpha: f32,
+        a: *const f32,
+        lda: i32,
+        beta: f32,
+        c: *mut f32,
+        ldc: i32,
+    );
+}
+
 /// High-throughput 128-Blocked Right-Looking `f32` Reverse-Cholesky (`H_rot + \lambda I = U D U^T`).
 /// Uses parallel L1-tiled symmetrization, contiguous active-panel factorization, and dynamic
 /// work-stealing 2x4 register-blocked trailing updates while matching `f64` reference to `< 1e-4`.
@@ -941,12 +1091,21 @@ pub fn factor_reverse_ldlq_f32_in_place(h: &mut [f32], dim: usize, ridge_frac: f
         }
 
         // 1b. Scatter factored panel back to `h[0..b_end, b_start..b_end]`, zero `h[b_start..b_end, 0..b_start]`,
-        //     and build `du_panel[0..b_start, 0..w]` in parallel.
+        //     and build `du_panel[0..b_start, 0..w]` (`U * sqrt(D)` for macOS AMX `cblas_ssyrk`,
+        //     or `U * D` for portable/SIMD tiled trailing update) in parallel.
+        #[cfg(target_os = "macos")]
+        let use_amx_ssyrk = b_start >= 64;
+        #[cfg(not(target_os = "macos"))]
+        let use_amx_ssyrk = false;
         {
             let h_ptr = h.as_mut_ptr() as usize;
             let p_ptr = panel.as_ptr() as usize;
             let du_ptr = du_panel.as_mut_ptr() as usize;
-            let d_panel: Vec<f32> = (0..w).map(|p| d_diag[b_start + p] as f32).collect();
+            let d_scale: Vec<f32> = if use_amx_ssyrk {
+                (0..w).map(|p| d_diag[b_start + p].sqrt() as f32).collect()
+            } else {
+                (0..w).map(|p| d_diag[b_start + p] as f32).collect()
+            };
             let n_workers = crate::glimmer::body::parallel_workers(b_end * w, b_end, 32_768);
             let rows_per = b_end.div_ceil(n_workers);
             par_for(n_workers, |wi| {
@@ -964,7 +1123,7 @@ pub fn factor_reverse_ldlq_f32_in_place(h: &mut [f32], dim: usize, ridge_frac: f
                             let dst_du =
                                 std::slice::from_raw_parts_mut((du_ptr as *mut f32).add(i * w), w);
                             for p in 0..w {
-                                dst_du[p] = src[p] * d_panel[p];
+                                dst_du[p] = src[p] * d_scale[p];
                             }
                         } else if b_start > 0 {
                             let low_h = std::slice::from_raw_parts_mut(
@@ -978,8 +1137,30 @@ pub fn factor_reverse_ldlq_f32_in_place(h: &mut [f32], dim: usize, ridge_frac: f
             });
         }
 
-        // 2. Apply ONE dynamic work-stealing 2x4 register-blocked symmetric rank-`w` trailing update
+        // 2. Apply symmetric rank-`w` trailing update on the upper triangle
         //    `A[0..b_start, 0..b_start] -= (U_panel * D) * U_panel^T`.
+        #[cfg(target_os = "macos")]
+        if use_amx_ssyrk {
+            // Apple Accelerate AMX `cblas_ssyrk`: CblasRowMajor=101, CblasUpper=121, CblasNoTrans=111.
+            // Because `du_panel` holds `S = U_panel * sqrt(D)`, `S * S^T == (U_panel * D) * U_panel^T`.
+            unsafe {
+                cblas_ssyrk(
+                    101,
+                    121,
+                    111,
+                    b_start as i32,
+                    w as i32,
+                    -1.0f32,
+                    du_panel.as_ptr(),
+                    w as i32,
+                    1.0f32,
+                    h.as_mut_ptr(),
+                    dim as i32,
+                );
+            }
+            b_end = b_start;
+            continue;
+        }
         if b_start > 0 {
             let h_ptr = h.as_mut_ptr() as usize;
             let u_ptr = panel.as_ptr() as usize;
@@ -1045,54 +1226,81 @@ pub fn factor_reverse_ldlq_f32_in_place(h: &mut [f32], dim: usize, ridge_frac: f
                                     k += 4;
                                     continue;
                                 }
-                                let uk0 = unsafe {
-                                    std::slice::from_raw_parts((u_ptr as *const f32).add(k * w), w)
-                                };
-                                let uk1 = unsafe {
-                                    std::slice::from_raw_parts(
-                                        (u_ptr as *const f32).add((k + 1) * w),
-                                        w,
-                                    )
-                                };
-                                let uk2 = unsafe {
-                                    std::slice::from_raw_parts(
-                                        (u_ptr as *const f32).add((k + 2) * w),
-                                        w,
-                                    )
-                                };
-                                let uk3 = unsafe {
-                                    std::slice::from_raw_parts(
-                                        (u_ptr as *const f32).add((k + 3) * w),
-                                        w,
-                                    )
-                                };
-                                let (mut a00, mut a01, mut a02, mut a03) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                                let (mut a10, mut a11, mut a12, mut a13) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                                for p in 0..w {
-                                    let d0 = du0[p];
-                                    let d1 = du1[p];
-                                    let u0 = uk0[p];
-                                    let u1 = uk1[p];
-                                    let u2 = uk2[p];
-                                    let u3 = uk3[p];
-                                    a00 += d0 * u0;
-                                    a01 += d0 * u1;
-                                    a02 += d0 * u2;
-                                    a03 += d0 * u3;
-                                    a10 += d1 * u0;
-                                    a11 += d1 * u1;
-                                    a12 += d1 * u2;
-                                    a13 += d1 * u3;
+                                #[cfg(target_arch = "aarch64")]
+                                {
+                                    let out = unsafe {
+                                        cholesky_dot_2x4_neon(
+                                            du0.as_ptr(),
+                                            du1.as_ptr(),
+                                            (u_ptr as *const f32).add(k * w),
+                                            (u_ptr as *const f32).add((k + 1) * w),
+                                            (u_ptr as *const f32).add((k + 2) * w),
+                                            (u_ptr as *const f32).add((k + 3) * w),
+                                            w,
+                                        )
+                                    };
+                                    row0[k] -= out[0];
+                                    row0[k + 1] -= out[1];
+                                    row0[k + 2] -= out[2];
+                                    row0[k + 3] -= out[3];
+                                    row1[k] -= out[4];
+                                    row1[k + 1] -= out[5];
+                                    row1[k + 2] -= out[6];
+                                    row1[k + 3] -= out[7];
+                                    k += 4;
+                                    continue;
                                 }
-                                row0[k] -= a00;
-                                row0[k + 1] -= a01;
-                                row0[k + 2] -= a02;
-                                row0[k + 3] -= a03;
-                                row1[k] -= a10;
-                                row1[k + 1] -= a11;
-                                row1[k + 2] -= a12;
-                                row1[k + 3] -= a13;
-                                k += 4;
+                                #[cfg(not(target_arch = "aarch64"))]
+                                {
+                                    let uk0 = unsafe {
+                                        std::slice::from_raw_parts((u_ptr as *const f32).add(k * w), w)
+                                    };
+                                    let uk1 = unsafe {
+                                        std::slice::from_raw_parts(
+                                            (u_ptr as *const f32).add((k + 1) * w),
+                                            w,
+                                        )
+                                    };
+                                    let uk2 = unsafe {
+                                        std::slice::from_raw_parts(
+                                            (u_ptr as *const f32).add((k + 2) * w),
+                                            w,
+                                        )
+                                    };
+                                    let uk3 = unsafe {
+                                        std::slice::from_raw_parts(
+                                            (u_ptr as *const f32).add((k + 3) * w),
+                                            w,
+                                        )
+                                    };
+                                    let (mut a00, mut a01, mut a02, mut a03) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                                    let (mut a10, mut a11, mut a12, mut a13) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                                    for p in 0..w {
+                                        let d0 = du0[p];
+                                        let d1 = du1[p];
+                                        let u0 = uk0[p];
+                                        let u1 = uk1[p];
+                                        let u2 = uk2[p];
+                                        let u3 = uk3[p];
+                                        a00 += d0 * u0;
+                                        a01 += d0 * u1;
+                                        a02 += d0 * u2;
+                                        a03 += d0 * u3;
+                                        a10 += d1 * u0;
+                                        a11 += d1 * u1;
+                                        a12 += d1 * u2;
+                                        a13 += d1 * u3;
+                                    }
+                                    row0[k] -= a00;
+                                    row0[k + 1] -= a01;
+                                    row0[k + 2] -= a02;
+                                    row0[k + 3] -= a03;
+                                    row1[k] -= a10;
+                                    row1[k + 1] -= a11;
+                                    row1[k + 2] -= a12;
+                                    row1[k + 3] -= a13;
+                                    k += 4;
+                                }
                             }
                             while k < k1_blk {
                                 let uk = unsafe {
@@ -7578,5 +7786,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn t2_4_neon_fwht128_and_amx_reverse_ldlq_parity_and_bench() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0x2026_1225_7204);
+        let n_rows = 1024usize;
+        let mut rows_fast = vec![0.0f32; n_rows * 128];
+        for v in rows_fast.iter_mut() {
+            *v = (rng.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        }
+        let mut rows_ref = rows_fast.clone();
+
+        let t0 = std::time::Instant::now();
+        for ch in rows_ref.chunks_exact_mut(128) {
+            fwht_in_place_f32_scalar(ch);
+        }
+        let dt_scalar = t0.elapsed().as_secs_f64();
+
+        let t1 = std::time::Instant::now();
+        for ch in rows_fast.chunks_exact_mut(128) {
+            fwht_in_place_f32(ch);
+        }
+        let dt_fast = t1.elapsed().as_secs_f64();
+
+        let max_err = rows_fast
+            .iter()
+            .zip(rows_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "T2.4 fwht128 (1024 rows): scalar={:.3}ms fast={:.3}ms speedup={:.2}x max_err={:.2e}",
+            dt_scalar * 1e3,
+            dt_fast * 1e3,
+            dt_scalar / dt_fast.max(1e-9),
+            max_err
+        );
+        assert!(max_err < 1e-6, "fwht128 max_err={max_err}");
+
+        // Reverse-LDLQ AMX/NEON f32 vs f64 reference parity on correlated 384x384 SPD matrix.
+        let dim = 384usize;
+        let rank = 64usize;
+        let mut f_mat = vec![0.0f64; rank * dim];
+        for v in f_mat.iter_mut() {
+            *v = (rng.next_u32() as f64 / u32::MAX as f64) * 2.0 - 1.0;
+        }
+        let mut h64 = vec![0.0f64; dim * dim];
+        for i in 0..dim {
+            h64[i * dim + i] = 0.5;
+            for j in i..dim {
+                let mut s = 0.0;
+                for k in 0..rank {
+                    s += f_mat[k * dim + i] * f_mat[k * dim + j];
+                }
+                h64[i * dim + j] += s;
+                h64[j * dim + i] = h64[i * dim + j];
+            }
+        }
+        let mut h32: Vec<f32> = h64.iter().map(|&v| v as f32).collect();
+        let d64 = factor_reverse_ldlq_in_place(&mut h64, dim, 0.01);
+        let d32 = factor_reverse_ldlq_f32_in_place(&mut h32, dim, 0.01);
+        let max_u_err = h32
+            .iter()
+            .zip(h64.iter())
+            .map(|(&a, &b)| ((a as f64) - b).abs())
+            .fold(0.0f64, f64::max);
+        let max_d_rel = d32
+            .iter()
+            .zip(d64.iter())
+            .map(|(&a, &b)| (a - b).abs() / b.abs().max(1e-6))
+            .fold(0.0f64, f64::max);
+        eprintln!(
+            "T2.4 reverse-LDLQ ({dim}x{dim}): max_u_err={max_u_err:.2e} max_d_rel={max_d_rel:.2e}"
+        );
+        assert!(max_u_err < 1e-4, "reverse-LDLQ U max_err={max_u_err}");
+        assert!(max_d_rel < 1e-4, "reverse-LDLQ D max_rel={max_d_rel}");
     }
 }

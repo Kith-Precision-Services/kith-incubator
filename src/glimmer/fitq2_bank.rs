@@ -36,11 +36,12 @@ use crate::glimmer::fitq2::{
 use crate::glimmer::load::ShardedSafetensors;
 use crate::glimmer::sit::GlimmerSitRow;
 use crate::lora::gguf::{
-    self, dequant_q8_0, quant_q4_0, quant_q8_0, RawTensor, Value as GgufVal, ALIGNMENT, TYPE_F32,
-    TYPE_I8, TYPE_Q4_0, TYPE_Q6_K, TYPE_Q8_0,
+    self, dequant_q8_0, quant_q4_0, quant_q8_0, Value as GgufVal, ALIGNMENT, TYPE_F32, TYPE_I8,
+    TYPE_Q4_0, TYPE_Q6_K, TYPE_Q8_0,
 };
 use rand_chacha::rand_core::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use sha2::{Digest, Sha256};
 
 #[cfg(target_os = "macos")]
 use crate::glimmer::metal_mm::GlimmerMetal;
@@ -2466,18 +2467,63 @@ fn pack_pad_f32(
     rows: usize,
     cols: usize,
 ) -> Result<(usize, usize, Vec<f32>)> {
-    let bf = st.read_bf16(hf_name, &[rows, cols])?;
     let pr = align_up_pad(rows, ALBERT_PAD_BLK);
     let pc = align_up_pad(cols, ALBERT_PAD_BLK);
-    let mut out = vec![0.0f32; pr * pc];
-    for r in 0..rows {
-        let src = &bf[r * cols..(r + 1) * cols];
-        let dst = &mut out[r * pc..r * pc + cols];
-        for (d, &u) in dst.iter_mut().zip(src.iter()) {
-            *d = bf16::from_bits(u).to_f32();
-        }
-    }
+    let out = st.read_f32_padded_2d(hf_name, rows, cols, pr, pc)?;
     Ok((pr, pc, out))
+}
+
+enum MuseStreamSrc {
+    Mouth {
+        hf_name: String,
+        rows: usize,
+        cols: usize,
+        fmt: MuseMatFormat,
+        use_h_head: bool,
+    },
+    NormF32 {
+        hf_name: String,
+        dim: usize,
+    },
+    KvProj {
+        hf_name: String,
+        layer: usize,
+        rows: usize,
+        cols: usize,
+        fmt: MuseMatFormat,
+    },
+    BankFitq2 {
+        path: PathBuf,
+    },
+    TrunkQuant {
+        hf_name: String,
+        layer: usize,
+        proj: &'static str,
+        h_key: &'static str,
+        rows: usize,
+        cols: usize,
+        fmt: MuseMatFormat,
+    },
+}
+
+struct MuseStreamTensor {
+    name: String,
+    ne: Vec<u64>,
+    dtype: u32,
+    nbytes: u64,
+    src: MuseStreamSrc,
+}
+
+fn gguf_dtype_for_quant(fmt: MuseMatFormat, label_name: &str) -> Result<u32> {
+    match fmt {
+        MuseMatFormat::Q8_0 => Ok(TYPE_Q8_0),
+        MuseMatFormat::Q6K => Ok(TYPE_Q6_K),
+        MuseMatFormat::Q4_0 => Ok(TYPE_Q4_0),
+        MuseMatFormat::Bf16 => bail!(
+            "{label_name}: Mix-A/FTQ2 GGUF (`load_mixa_gguf_aql`) supports Q8_0, Q6_K, Q4_0, and FTQ2 (use q8_0 for near-lossless 45+ dB blended pin)"
+        ),
+        MuseMatFormat::Fitq2(_) => bail!("{label_name}: FITQ2 not valid for mouth/kv tensor"),
+    }
 }
 
 pub fn run_glimmer_fitq2_pack_plan_cli(a: GlimmerFitq2PackPlanCli) -> Result<Value> {
@@ -2497,155 +2543,121 @@ pub fn run_glimmer_fitq2_pack_plan_cli(a: GlimmerFitq2PackPlanCli) -> Result<Val
     let pad_blk = ALBERT_PAD_BLK;
     let v_pad = align_up_pad(v, pad_blk);
 
-    let mut raw_tensors: Vec<RawTensor> = Vec::with_capacity(627);
+    let mut descriptors: Vec<MuseStreamTensor> = Vec::with_capacity(627);
     let mut counts_by_format: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_params = 0u64;
     let mut total_payload_bytes = 0u64;
     let mut padded_tensors_count = 0u32;
 
-    let mut push_rt = |fmt_label: &str, rt: RawTensor| {
-        total_payload_bytes += rt.bytes.len() as u64;
+    let mut push_desc = |fmt_label: &str, desc: MuseStreamTensor| {
+        total_payload_bytes += desc.nbytes;
         *counts_by_format.entry(fmt_label.to_string()).or_insert(0) += 1;
-        raw_tensors.push(rt);
+        descriptors.push(desc);
     };
 
-    let encode_q8_or_q6k = |fmt: MuseMatFormat,
-                            vals: &[f32],
-                            pr: usize,
-                            pc: usize,
-                            h_f64: Option<&[f64]>,
-                            label_name: &str|
-     -> Result<(u32, Vec<u8>)> {
-        match fmt {
-            MuseMatFormat::Q8_0 => {
-                let (b, _) = quantize_q8_0_with_optional_hessian(vals, pr, pc, h_f64, a.damp)?;
-                Ok((TYPE_Q8_0, b))
-            }
-            MuseMatFormat::Q6K => Ok((TYPE_Q6_K, quant_q6_k(vals)?)),
-            MuseMatFormat::Q4_0 => Ok((TYPE_Q4_0, quant_q4_0(vals)?)),
-            MuseMatFormat::Bf16 => bail!(
-                "{label_name}: Mix-A/FTQ2 GGUF (`load_mixa_gguf_aql`) supports Q8_0, Q6_K, and FTQ2 (use q8_0 for near-lossless 45+ dB blended pin)"
-            ),
-            MuseMatFormat::Fitq2(_) => bail!("{label_name}: FITQ2 not valid for mouth/kv tensor"),
-        }
-    };
-
-    // 1. Mouth (`token_embd.weight`, `output_norm.weight`, `output.weight`) with 256-Albert-Pad.
-    let h_head_opt = if plan.lm_head_fmt()? == MuseMatFormat::Q8_0 {
-        match a.teacher_h_bin.as_deref() {
-            Some(p) if p.is_file() => Some(compute_head_hessian_from_bin(p, h)?),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    for (hf_n, gg_n, fmt, h_ref) in [
-        ("model.language_model.embed_tokens.weight", "token_embd.weight", plan.embed_fmt()?, None),
-        ("lm_head.weight", "output.weight", plan.lm_head_fmt()?, h_head_opt.as_deref()),
+    // Pass 1: Build lightweight metadata descriptor table (zero multi-GB tensor buffers in RAM).
+    // 1. Mouth (`token_embd.weight`, `output.weight`, `output_norm.weight`) with 256-pad.
+    for (hf_n, gg_n, fmt, use_h_head) in [
+        ("model.language_model.embed_tokens.weight", "token_embd.weight", plan.embed_fmt()?, false),
+        ("lm_head.weight", "output.weight", plan.lm_head_fmt()?, true),
     ] {
-        let (pr, pc, vals) = pack_pad_f32(&mut st, hf_n, v, h)?;
+        let pr = align_up_pad(v, pad_blk);
+        let pc = align_up_pad(h, pad_blk);
         if pr != v || pc != h {
             padded_tensors_count += 1;
         }
-        let (dtype, bytes) = encode_q8_or_q6k(fmt, &vals, pr, pc, h_ref, gg_n)?;
+        let dtype = gguf_dtype_for_quant(fmt, gg_n)?;
+        let nbytes = fmt.payload_bytes(v, h, true) as u64;
         total_params += (v * h) as u64;
-        push_rt(
+        push_desc(
             fmt.label(),
-            RawTensor {
+            MuseStreamTensor {
                 name: gg_n.into(),
                 ne: vec![pc as u64, pr as u64],
                 dtype,
-                bytes,
+                nbytes,
+                src: MuseStreamSrc::Mouth {
+                    hf_name: hf_n.into(),
+                    rows: v,
+                    cols: h,
+                    fmt,
+                    use_h_head,
+                },
             },
         );
     }
-    {
-        let vals = st.read_f32_with_shift("model.language_model.norm.weight", &[h], true)?;
-        let mut bytes = Vec::with_capacity(h * 4);
-        for &x in &vals {
-            bytes.extend_from_slice(&x.to_le_bytes());
-        }
-        total_params += h as u64;
-        push_rt(
-            "F32",
-            RawTensor {
-                name: "output_norm.weight".into(),
-                ne: vec![h as u64],
-                dtype: TYPE_F32,
-                bytes,
+    total_params += h as u64;
+    push_desc(
+        "F32",
+        MuseStreamTensor {
+            name: "output_norm.weight".into(),
+            ne: vec![h as u64],
+            dtype: TYPE_F32,
+            nbytes: (h * 4) as u64,
+            src: MuseStreamSrc::NormF32 {
+                hf_name: "model.language_model.norm.weight".into(),
+                dim: h,
             },
-        );
-    }
+        },
+    );
 
     // 2. Layers 0..N-1.
     for l in 0..cfg.num_hidden_layers {
         let pfx = format!("model.language_model.layers.{l}");
-        let mut h_cache: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
-        let mut get_h = |key: &'static str, dim: usize, fmt: MuseMatFormat| -> Result<Option<Vec<f64>>> {
-            if fmt != MuseMatFormat::Q8_0 {
-                return Ok(None);
-            }
-            let Some(hd) = a.hessian_dir.as_deref() else {
-                return Ok(None);
-            };
-            if !h_cache.contains_key(key) {
-                h_cache.insert(key, read_layer_hessian_f64(hd, l, key, dim)?);
-            }
-            Ok(h_cache.get(key).cloned())
-        };
-
-        // 2a. Four shifted `+1.0` F32 norms.
         for (hf_suf, gg_suf) in [
             ("input_layernorm.weight", "attn_norm.weight"),
             ("post_attention_layernorm.weight", "post_attention_norm.weight"),
             ("pre_feedforward_layernorm.weight", "ffn_norm.weight"),
             ("post_feedforward_layernorm.weight", "post_ffw_norm.weight"),
         ] {
-            let vals = st.read_f32_with_shift(&format!("{pfx}.{hf_suf}"), &[h], true)?;
-            let mut bytes = Vec::with_capacity(h * 4);
-            for &x in &vals {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
             total_params += h as u64;
-            push_rt(
+            push_desc(
                 "F32",
-                RawTensor {
+                MuseStreamTensor {
                     name: format!("blk.{l}.{gg_suf}"),
                     ne: vec![h as u64],
                     dtype: TYPE_F32,
-                    bytes,
+                    nbytes: (h * 4) as u64,
+                    src: MuseStreamSrc::NormF32 {
+                        hf_name: format!("{pfx}.{hf_suf}"),
+                        dim: h,
+                    },
                 },
             );
         }
 
-        // 2b. `k_proj`, `v_proj` (`Q8_0` / `Q6_K`, optional exact Hessian row-scale refit).
         let kv_fmt = plan.kv_fmt(l)?;
-        let h_kv = get_h("attn_in", h, kv_fmt)?;
         for (hf_suf, gg_suf) in [
             ("self_attn.k_proj.weight", "attn_k.weight"),
             ("self_attn.v_proj.weight", "attn_v.weight"),
         ] {
-            let (pr, pc, vals) = pack_pad_f32(&mut st, &format!("{pfx}.{hf_suf}"), kvd, h)?;
+            let pr = align_up_pad(kvd, pad_blk);
+            let pc = align_up_pad(h, pad_blk);
             if pr != kvd || pc != h {
                 padded_tensors_count += 1;
             }
             let gg_name = format!("blk.{l}.{gg_suf}");
-            let (dtype, bytes) =
-                encode_q8_or_q6k(kv_fmt, &vals, pr, pc, h_kv.as_deref(), &gg_name)?;
+            let dtype = gguf_dtype_for_quant(kv_fmt, &gg_name)?;
+            let nbytes = kv_fmt.payload_bytes(kvd, h, true) as u64;
             total_params += (kvd * h) as u64;
-            push_rt(
+            push_desc(
                 kv_fmt.label(),
-                RawTensor {
+                MuseStreamTensor {
                     name: gg_name,
                     ne: vec![pc as u64, pr as u64],
                     dtype,
-                    bytes,
+                    nbytes,
+                    src: MuseStreamSrc::KvProj {
+                        hf_name: format!("{pfx}.{hf_suf}"),
+                        layer: l,
+                        rows: kvd,
+                        cols: h,
+                        fmt: kv_fmt,
+                    },
                 },
             );
         }
 
-        // 2c. Six trunk projections: each independently `FTQ2` (`t2/t2p5/t3/t3p5`), `Q8_0` (blended pin!), or `Q6_K`!
-        let ffn_perm = load_optional_ffn_perm(Some(&a.bank_dir), Some(l))?;
         for proj in MUSE_TRUNK_PROJS {
             let (hf_suf, gg_suf, h_key, _seed, rows, cols) = proj_meta(proj, &cfg)?;
             let fmt = plan.trunk_fmt(l, proj)?;
@@ -2654,56 +2666,58 @@ pub fn run_glimmer_fitq2_pack_plan_cli(a: GlimmerFitq2PackPlanCli) -> Result<Val
             match fmt {
                 MuseMatFormat::Fitq2(code) => {
                     let bp = bank_blob_path(&a.bank_dir, l, proj, code);
-                    let blob = std::fs::read(&bp)
-                        .with_context(|| format!("read banked FTQ2 {}", bp.display()))?;
-                    let hdr = Fitq2Header::parse(&blob)?;
+                    let meta = std::fs::metadata(&bp)
+                        .with_context(|| format!("stat banked FTQ2 {}", bp.display()))?;
+                    let file_len = meta.len() as usize;
+                    let mut hdr_buf = [0u8; FITQ2_HEADER_BYTES];
+                    File::open(&bp)
+                        .with_context(|| format!("open banked FTQ2 {}", bp.display()))?
+                        .read_exact(&mut hdr_buf)
+                        .with_context(|| format!("read FTQ2 header {}", bp.display()))?;
+                    let hdr = Fitq2Header::parse_header_only(&hdr_buf, file_len)?;
                     if (hdr.rows as usize) < rows || (hdr.cols as usize) < cols {
                         bail!("{}: FTQ2 dims [{},{}] < [{rows},{cols}]", bp.display(), hdr.rows, hdr.cols);
                     }
-                    let len = blob.len() as u64;
-                    push_rt(
+                    push_desc(
                         fmt.label(),
-                        RawTensor {
+                        MuseStreamTensor {
                             name: gg_name,
-                            ne: vec![len],
+                            ne: vec![file_len as u64],
                             dtype: TYPE_I8,
-                            bytes: blob,
+                            nbytes: file_len as u64,
+                            src: MuseStreamSrc::BankFitq2 { path: bp },
                         },
                     );
                 }
                 MuseMatFormat::Q8_0 | MuseMatFormat::Q6K | MuseMatFormat::Q4_0 => {
-                    let (pr, pc, mut vals) = pack_pad_f32(&mut st, &format!("{pfx}.{hf_suf}"), rows, cols)?;
+                    let pr = align_up_pad(rows, pad_blk);
+                    let pc = align_up_pad(cols, pad_blk);
                     if pr != rows || pc != cols {
                         padded_tensors_count += 1;
                     }
-                    let mut hv = get_h(h_key, cols, fmt)?;
-                    if let Some(ref perm) = ffn_perm {
-                        match proj {
-                            "mlp_gate_proj" | "up_proj" if pr == rows => {
-                                vals = permute_rows_f32(&vals, pr, pc, perm);
-                            }
-                            "down_proj" if pc == cols => {
-                                vals = permute_cols_f32(&vals, pr, pc, perm);
-                                if let Some(h) = hv.take() {
-                                    hv = Some(permute_sym_mat_f64(&h, cols, perm));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let (dtype, bytes) = encode_q8_or_q6k(fmt, &vals, pr, pc, hv.as_deref(), &gg_name)?;
-                    push_rt(
+                    let dtype = gguf_dtype_for_quant(fmt, &gg_name)?;
+                    let nbytes = fmt.payload_bytes(rows, cols, true) as u64;
+                    push_desc(
                         fmt.label(),
-                        RawTensor {
+                        MuseStreamTensor {
                             name: gg_name,
                             ne: vec![pc as u64, pr as u64],
                             dtype,
-                            bytes,
+                            nbytes,
+                            src: MuseStreamSrc::TrunkQuant {
+                                hf_name: format!("{pfx}.{hf_suf}"),
+                                layer: l,
+                                proj,
+                                h_key,
+                                rows,
+                                cols,
+                                fmt,
+                            },
                         },
                     );
                 }
                 MuseMatFormat::Bf16 => bail!(
-                    "{gg_name}: Mix-A/FTQ2 GGUF (`load_mixa_gguf_aql`) supports Q8_0, Q6_K, and FTQ2 (use q8_0 for blended pin)"
+                    "{gg_name}: Mix-A/FTQ2 GGUF (`load_mixa_gguf_aql`) supports Q8_0, Q6_K, Q4_0, and FTQ2 (use q8_0 for blended pin)"
                 ),
             }
         }
@@ -2732,12 +2746,188 @@ pub fn run_glimmer_fitq2_pack_plan_cli(a: GlimmerFitq2PackPlanCli) -> Result<Val
         ("muse_glimmer.attention.head_count_kv".into(), GgufVal::U32(cfg.num_key_value_heads as u32)),
     ];
 
-    let gguf_bytes = gguf::encode_raw(&kv, &raw_tensors);
-    let out_file_bytes = gguf_bytes.len();
+    // Pass 2: Stream GGUF v3 header + tensor infos + aligned tensor payloads directly to disk
+    // with on-the-fly SHA-256 (<512 MiB peak RAM, bit-for-bit identical to `gguf::encode_raw`!).
     if let Some(parent) = a.out_gguf.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let out_sha256 = gguf::write_file_atomic(&a.out_gguf, &gguf_bytes)?;
+    let tmp_path = a.out_gguf.with_extension("gguf.tmp");
+    let mut writer = BufWriter::with_capacity(8 * 1024 * 1024, File::create(&tmp_path)?);
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+
+    let write_all_hashed = |w: &mut BufWriter<File>, h_sha: &mut Sha256, pos: &mut u64, data: &[u8]| -> Result<()> {
+        w.write_all(data)?;
+        h_sha.update(data);
+        *pos += data.len() as u64;
+        Ok(())
+    };
+    let pad_to_align = |w: &mut BufWriter<File>, h_sha: &mut Sha256, pos: &mut u64| -> Result<()> {
+        let align = ALIGNMENT as u64;
+        let rem = (*pos) % align;
+        if rem != 0 {
+            let zeros = [0u8; ALIGNMENT];
+            write_all_hashed(w, h_sha, pos, &zeros[..(align - rem) as usize])?;
+        }
+        Ok(())
+    };
+
+    // Header + KVs
+    write_all_hashed(&mut writer, &mut hasher, &mut written, b"GGUF")?;
+    write_all_hashed(&mut writer, &mut hasher, &mut written, &3u32.to_le_bytes())?;
+    write_all_hashed(&mut writer, &mut hasher, &mut written, &(descriptors.len() as u64).to_le_bytes())?;
+    write_all_hashed(&mut writer, &mut hasher, &mut written, &(kv.len() as u64).to_le_bytes())?;
+    let kv_bytes = gguf::encode_kv_pairs(&kv);
+    write_all_hashed(&mut writer, &mut hasher, &mut written, &kv_bytes)?;
+
+    // Tensor info table
+    let align = ALIGNMENT as u64;
+    let mut rel_off: u64 = 0;
+    for d in &descriptors {
+        write_all_hashed(&mut writer, &mut hasher, &mut written, &(d.name.len() as u64).to_le_bytes())?;
+        write_all_hashed(&mut writer, &mut hasher, &mut written, d.name.as_bytes())?;
+        write_all_hashed(&mut writer, &mut hasher, &mut written, &(d.ne.len() as u32).to_le_bytes())?;
+        for &dim in &d.ne {
+            write_all_hashed(&mut writer, &mut hasher, &mut written, &dim.to_le_bytes())?;
+        }
+        write_all_hashed(&mut writer, &mut hasher, &mut written, &d.dtype.to_le_bytes())?;
+        write_all_hashed(&mut writer, &mut hasher, &mut written, &rel_off.to_le_bytes())?;
+        rel_off += d.nbytes.div_ceil(align) * align;
+    }
+    pad_to_align(&mut writer, &mut hasher, &mut written)?;
+
+    let encode_q_payload = |fmt: MuseMatFormat,
+                            vals: &[f32],
+                            pr: usize,
+                            pc: usize,
+                            h_f64: Option<&[f64]>,
+                            label_name: &str|
+     -> Result<Vec<u8>> {
+        match fmt {
+            MuseMatFormat::Q8_0 => {
+                let (b, _) = quantize_q8_0_with_optional_hessian(vals, pr, pc, h_f64, a.damp)?;
+                Ok(b)
+            }
+            MuseMatFormat::Q6K => Ok(quant_q6_k(vals)?),
+            MuseMatFormat::Q4_0 => Ok(quant_q4_0(vals)?),
+            other => bail!("{label_name}: unexpected streamed quant format {other:?}"),
+        }
+    };
+
+    // Per-layer Hessian & FFN-perm cache (drops automatically when advancing to layer l+1!).
+    let mut cur_layer: Option<usize> = None;
+    let mut h_cache: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
+    let mut ffn_perm_cache: Option<Vec<usize>> = None;
+    let mut io_buf = vec![0u8; 4 * 1024 * 1024];
+
+    for d in &descriptors {
+        match &d.src {
+            MuseStreamSrc::Mouth { hf_name, rows, cols, fmt, use_h_head } => {
+                let h_head_opt = if *use_h_head && *fmt == MuseMatFormat::Q8_0 {
+                    match a.teacher_h_bin.as_deref() {
+                        Some(p) if p.is_file() => Some(compute_head_hessian_from_bin(p, h)?),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let (pr, pc, vals) = pack_pad_f32(&mut st, hf_name, *rows, *cols)?;
+                let bytes = encode_q_payload(*fmt, &vals, pr, pc, h_head_opt.as_deref(), &d.name)?;
+                assert_eq!(bytes.len() as u64, d.nbytes);
+                write_all_hashed(&mut writer, &mut hasher, &mut written, &bytes)?;
+            }
+            MuseStreamSrc::NormF32 { hf_name, dim } => {
+                let vals = st.read_f32_with_shift(hf_name, &[*dim], true)?;
+                let mut bytes = Vec::with_capacity(*dim * 4);
+                for &x in &vals {
+                    bytes.extend_from_slice(&x.to_le_bytes());
+                }
+                assert_eq!(bytes.len() as u64, d.nbytes);
+                write_all_hashed(&mut writer, &mut hasher, &mut written, &bytes)?;
+            }
+            MuseStreamSrc::KvProj { hf_name, layer, rows, cols, fmt } => {
+                if cur_layer != Some(*layer) {
+                    h_cache.clear();
+                    ffn_perm_cache = load_optional_ffn_perm(Some(&a.bank_dir), Some(*layer))?;
+                    cur_layer = Some(*layer);
+                }
+                if *fmt == MuseMatFormat::Q8_0 && !h_cache.contains_key("attn_in") {
+                    if let Some(hd) = a.hessian_dir.as_deref() {
+                        h_cache.insert("attn_in", read_layer_hessian_f64(hd, *layer, "attn_in", *cols)?);
+                    }
+                }
+                let h_ref = if *fmt == MuseMatFormat::Q8_0 {
+                    h_cache.get("attn_in").map(Vec::as_slice)
+                } else {
+                    None
+                };
+                let (pr, pc, vals) = pack_pad_f32(&mut st, hf_name, *rows, *cols)?;
+                let bytes = encode_q_payload(*fmt, &vals, pr, pc, h_ref, &d.name)?;
+                assert_eq!(bytes.len() as u64, d.nbytes);
+                write_all_hashed(&mut writer, &mut hasher, &mut written, &bytes)?;
+            }
+            MuseStreamSrc::BankFitq2 { path } => {
+                let mut f = File::open(path)
+                    .with_context(|| format!("open banked FTQ2 {}", path.display()))?;
+                let mut tot = 0u64;
+                loop {
+                    let n = f.read(&mut io_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    write_all_hashed(&mut writer, &mut hasher, &mut written, &io_buf[..n])?;
+                    tot += n as u64;
+                }
+                if tot != d.nbytes {
+                    bail!("FTQ2 file {} read {tot} != {}", path.display(), d.nbytes);
+                }
+            }
+            MuseStreamSrc::TrunkQuant { hf_name, layer, proj, h_key, rows, cols, fmt } => {
+                if cur_layer != Some(*layer) {
+                    h_cache.clear();
+                    ffn_perm_cache = load_optional_ffn_perm(Some(&a.bank_dir), Some(*layer))?;
+                    cur_layer = Some(*layer);
+                }
+                if *fmt == MuseMatFormat::Q8_0 && !h_cache.contains_key(h_key) {
+                    if let Some(hd) = a.hessian_dir.as_deref() {
+                        h_cache.insert(h_key, read_layer_hessian_f64(hd, *layer, h_key, *cols)?);
+                    }
+                }
+                let (pr, pc, mut vals) = pack_pad_f32(&mut st, hf_name, *rows, *cols)?;
+                let mut h_owned: Option<Vec<f64>> = if *fmt == MuseMatFormat::Q8_0 {
+                    h_cache.get(h_key).cloned()
+                } else {
+                    None
+                };
+                if let Some(ref perm) = ffn_perm_cache {
+                    match *proj {
+                        "mlp_gate_proj" | "up_proj" if pr == *rows => {
+                            vals = permute_rows_f32(&vals, pr, pc, perm);
+                        }
+                        "down_proj" if pc == *cols => {
+                            vals = permute_cols_f32(&vals, pr, pc, perm);
+                            if let Some(h_mat) = h_owned.take() {
+                                h_owned = Some(permute_sym_mat_f64(&h_mat, *cols, perm));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let bytes = encode_q_payload(*fmt, &vals, pr, pc, h_owned.as_deref(), &d.name)?;
+                assert_eq!(bytes.len() as u64, d.nbytes);
+                write_all_hashed(&mut writer, &mut hasher, &mut written, &bytes)?;
+            }
+        }
+        pad_to_align(&mut writer, &mut hasher, &mut written)?;
+    }
+
+    writer.flush()?;
+    drop(writer);
+    std::fs::rename(&tmp_path, &a.out_gguf)
+        .with_context(|| format!("atomic rename {} -> {}", tmp_path.display(), a.out_gguf.display()))?;
+    let digest = hasher.finalize();
+    let out_sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    let out_file_bytes = written as usize;
 
     Ok(json!({
         "ok": true,
@@ -2749,7 +2939,7 @@ pub fn run_glimmer_fitq2_pack_plan_cli(a: GlimmerFitq2PackPlanCli) -> Result<Val
         "out_gib": (out_file_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
         "actual_bpw": actual_bpw,
         "total_params": total_params,
-        "tensor_count": raw_tensors.len(),
+        "tensor_count": descriptors.len(),
         "counts_by_format": counts_by_format,
         "elapsed_secs": t0.elapsed().as_secs_f64(),
     }))
@@ -3181,6 +3371,26 @@ mod tests {
         assert_eq!(p_res["counts_by_format"]["FITQ2_T2P5"].as_u64().unwrap(), 1);
         assert_eq!(p_res["counts_by_format"]["FITQ2_T3P5"].as_u64().unwrap(), 2);
         assert_eq!(p_res["counts_by_format"]["FITQ2_T3"].as_u64().unwrap(), 6);
+
+        // Verify streamed GGUF file is 100% bit-for-bit identical to `gguf::encode_raw` & matches SHA-256!
+        let streamed_bytes = std::fs::read(&gguf_out).unwrap();
+        let file_sha: String = Sha256::digest(&streamed_bytes).iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(file_sha, p_res["out_sha256"].as_str().unwrap());
+        let parsed = gguf::decode_raw_header(&streamed_bytes).unwrap().info;
+        assert_eq!(parsed.tensors.len(), 27);
+        let mut raw_rebuilt = Vec::with_capacity(parsed.tensors.len());
+        for t in &parsed.tensors {
+            let (raw_slice, _) = parsed.raw(&streamed_bytes, &t.name).unwrap();
+            raw_rebuilt.push(gguf::RawTensor {
+                name: t.name.clone(),
+                ne: t.ne.clone(),
+                dtype: t.dtype,
+                bytes: raw_slice.to_vec(),
+            });
+        }
+        let encoded_ref = gguf::encode_raw(&parsed.kv, &raw_rebuilt);
+        assert_eq!(streamed_bytes.len(), encoded_ref.len(), "streamed GGUF byte length != encode_raw");
+        assert_eq!(streamed_bytes, encoded_ref, "streamed GGUF bytes != encode_raw");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

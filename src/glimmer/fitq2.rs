@@ -202,7 +202,7 @@ impl Fitq2Header {
         h
     }
 
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
+    pub fn parse_header_only(bytes: &[u8], total_len: usize) -> Result<Self> {
         if bytes.len() < FITQ2_HEADER_BYTES || &bytes[0..4] != FITQ2_MAGIC {
             bail!("invalid FTQ2 header magic");
         }
@@ -243,10 +243,14 @@ impl Fitq2Header {
             centre_f32,
         };
         let exp = hdr.expected_bytes();
-        if bytes.len() != exp {
-            bail!("FTQ2 payload byte length mismatch: got {}, expected {exp}", bytes.len());
+        if total_len != exp {
+            bail!("FTQ2 payload byte length mismatch: got {total_len}, expected {exp}");
         }
         Ok(hdr)
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        Self::parse_header_only(bytes, bytes.len())
     }
 }
 
@@ -426,8 +430,22 @@ pub fn pack_fitq2_matrix(
     };
     let mut out = Vec::with_capacity(hdr.expected_bytes());
     out.extend_from_slice(&hdr.encode());
-    for &w in tile_words_u32 {
-        out.extend_from_slice(&w.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        // Safety: u32 slice in little-endian layout maps 1-to-1 onto LE wire bytes.
+        let tile_bytes = unsafe {
+            std::slice::from_raw_parts(
+                tile_words_u32.as_ptr() as *const u8,
+                tile_words_u32.len() * 4,
+            )
+        };
+        out.extend_from_slice(tile_bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for &w in tile_words_u32 {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
     }
     let unit = code.unit_f32();
     for &sr in s_row_f32 {

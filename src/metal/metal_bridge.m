@@ -105,9 +105,9 @@ MtlBuf *mtl_buf_alloc(MtlCtx *ctx, size_t bytes) {
     if (!ctx) return NULL;
     size_t alloc_bytes = bytes == 0 ? 16 : bytes;
     @autoreleasepool {
+        // Uninitialized shared buffer; callers requiring zeroed memory (e.g. zero_init=true) zero explicitly.
         id<MTLBuffer> buf = [ctx->device newBufferWithLength:alloc_bytes options:MTLResourceStorageModeShared];
         if (!buf) return NULL;
-        memset([buf contents], 0, alloc_bytes);
         MtlBuf *h = (MtlBuf *)calloc(1, sizeof(MtlBuf));
         h->buffer = buf;
         h->size = bytes;
