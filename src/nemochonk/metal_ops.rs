@@ -25,12 +25,20 @@ struct MmParams {
     uint M;
     uint N;
     uint K;
+    uint _pad0;
+    ulong x_off;
+    ulong w_off;
+    ulong s_off;
+    ulong y_off;
 };
 
 struct XtxParams {
     uint M;
     uint K;
     uint accum;
+    uint _pad0;
+    ulong x_off;
+    ulong h_off;
 };
 
 static inline float bf16_to_f32(ushort bits) {
@@ -282,6 +290,10 @@ kernel void nc_mxfp4_mm_t_mma(
     uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
     uint half_k = p.K >> 1;
     uint nblk = p.K >> 5;
+    device const float* Xp = X + p.x_off;
+    device const uchar* Wp = W + p.w_off;
+    device const uchar* Sp = S + p.s_off;
+    device float* Yp = Y + p.y_off;
 
     threadgroup float As[BM][ST];
     threadgroup float Bs[BN][ST];
@@ -294,15 +306,15 @@ kernel void nc_mxfp4_mm_t_mma(
         uint blk = k0 >> 5;
         for (uint idx = tid; idx < BM * BK; idx += 128) {
             uint r = idx / BK, k = idx % BK;
-            As[r][k] = (row0 + r < p.M && k0 + k < p.K) ? X[(row0 + r) * p.K + (k0 + k)] : 0.0f;
+            As[r][k] = (row0 + r < p.M && k0 + k < p.K) ? Xp[ulong(row0 + r) * ulong(p.K) + ulong(k0 + k)] : 0.0f;
         }
         // 32 rows * 16 packed bytes = 512 bytes -> 4 bytes/thread
         for (uint idx = tid; idx < BN * 16; idx += 128) {
             uint n = idx >> 4, j = idx & 15u;
             uint gn = col0 + n;
             if (gn < p.N) {
-                float d = e8m0_half_f32(S[gn * nblk + blk]);
-                uchar byte = W[gn * half_k + (k0 >> 1) + j];
+                float d = e8m0_half_f32(Sp[ulong(gn) * ulong(nblk) + ulong(blk)]);
+                uchar byte = Wp[ulong(gn) * ulong(half_k) + ulong(k0 >> 1) + ulong(j)];
                 Bs[n][2u * j]      = kMxfp4Lut[byte & 0x0Fu] * d;
                 Bs[n][2u * j + 1u] = kMxfp4Lut[(byte >> 4) & 0x0Fu] * d;
             } else {
@@ -332,7 +344,7 @@ kernel void nc_mxfp4_mm_t_mma(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint idx = tid; idx < BM * BN; idx += 128) {
         uint r = idx / BN, n = idx % BN;
-        if (row0 + r < p.M && col0 + n < p.N) Y[(row0 + r) * p.N + (col0 + n)] = Cs[r][n];
+        if (row0 + r < p.M && col0 + n < p.N) Yp[ulong(row0 + r) * ulong(p.N) + ulong(col0 + n)] = Cs[r][n];
     }
 }
 
@@ -350,6 +362,8 @@ kernel void nc_xtx_mma(
     uint r0 = tgid.y * BM, c0 = tgid.x * BN;
     if (r0 >= p.K || c0 >= p.K) return;
     uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
+    device const float* Xp = X + p.x_off;
+    device float* Hp = H + p.h_off;
 
     threadgroup float As[BM][S]; // X^T tile: [r0..r0+32, m0..m0+32]
     threadgroup float Bs[BK][S]; // X tile:   [m0..m0+32, c0..c0+32]
@@ -361,11 +375,11 @@ kernel void nc_xtx_mma(
     for (uint m0 = 0; m0 < p.M; m0 += BK) {
         for (uint idx = tid; idx < BM * BK; idx += 128) {
             uint r = idx / BK, k = idx % BK;
-            As[r][k] = (m0 + k < p.M && r0 + r < p.K) ? X[(m0 + k) * p.K + (r0 + r)] : 0.0f;
+            As[r][k] = (m0 + k < p.M && r0 + r < p.K) ? Xp[ulong(m0 + k) * ulong(p.K) + ulong(r0 + r)] : 0.0f;
         }
         for (uint idx = tid; idx < BK * BN; idx += 128) {
             uint k = idx / BN, c = idx % BN;
-            Bs[k][c] = (m0 + k < p.M && c0 + c < p.K) ? X[(m0 + k) * p.K + (c0 + c)] : 0.0f;
+            Bs[k][c] = (m0 + k < p.M && c0 + c < p.K) ? Xp[ulong(m0 + k) * ulong(p.K) + ulong(c0 + c)] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < BK; kk += 8) {
@@ -393,17 +407,17 @@ kernel void nc_xtx_mma(
         uint gr = r0 + r, gc = c0 + c;
         if (gr < p.K && gc < p.K) {
             float val = Cs[r][c];
-            uint dst = gr * p.K + gc;
-            H[dst] = p.accum ? (H[dst] + val) : val;
+            ulong dst = ulong(gr) * ulong(p.K) + ulong(gc);
+            Hp[dst] = p.accum ? (Hp[dst] + val) : val;
             if (off_diag) {
-                uint dst_t = gc * p.K + gr;
-                H[dst_t] = p.accum ? (H[dst_t] + val) : val;
+                ulong dst_t = ulong(gc) * ulong(p.K) + ulong(gr);
+                Hp[dst_t] = p.accum ? (Hp[dst_t] + val) : val;
             }
         }
     }
 }
 
-// Block-128 diagonal X^T X: H_blk[blk, 128, 128] += X[:, blk*128..(blk+1)*128]^T @ X[:, blk*128..(blk+1)*128]
+// Block-128 diagonal X^T X (symmetric upper-triangle skip + exact mirror -> 2x faster, +4-padded)
 // Grid: (4, 4, K/128), Block: 128
 kernel void nc_xtx_blk128_mma(
     device const float* X [[buffer(0)]],
@@ -413,15 +427,18 @@ kernel void nc_xtx_blk128_mma(
     uint tid [[thread_index_in_threadgroup]],
     uint sg_id [[simdgroup_index_in_threadgroup]]
 ) {
-    constexpr uint BM = 32, BN = 32, BK = 32;
+    if (tgid.x < tgid.y) return;
+    constexpr uint BM = 32, BN = 32, BK = 32, S = BK + 4;
     uint blk = tgid.z;
     uint base_k = blk * 128u;
     uint r0 = tgid.y * BM, c0 = tgid.x * BN;
     if (base_k + r0 >= p.K || base_k + c0 >= p.K) return;
     uint sg_m = (sg_id >> 1) * 16, sg_n = (sg_id & 1) * 16;
+    device const float* Xp = X + p.x_off;
+    device float* Hp = H_blk + p.h_off;
 
-    threadgroup float As[BM][BK];
-    threadgroup float Bs[BK][BN];
+    threadgroup float As[BM][S];
+    threadgroup float Bs[BK][S];
     simdgroup_float8x8 a00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 a10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -430,19 +447,19 @@ kernel void nc_xtx_blk128_mma(
     for (uint m0 = 0; m0 < p.M; m0 += BK) {
         for (uint idx = tid; idx < BM * BK; idx += 128) {
             uint r = idx / BK, k = idx % BK;
-            As[r][k] = (m0 + k < p.M) ? X[(m0 + k) * p.K + base_k + r0 + r] : 0.0f;
+            As[r][k] = (m0 + k < p.M) ? Xp[ulong(m0 + k) * ulong(p.K) + ulong(base_k + r0 + r)] : 0.0f;
         }
         for (uint idx = tid; idx < BK * BN; idx += 128) {
             uint k = idx / BN, c = idx % BN;
-            Bs[k][c] = (m0 + k < p.M) ? X[(m0 + k) * p.K + base_k + c0 + c] : 0.0f;
+            Bs[k][c] = (m0 + k < p.M) ? Xp[ulong(m0 + k) * ulong(p.K) + ulong(base_k + c0 + c)] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < BK; kk += 8) {
             simdgroup_float8x8 m0m, m1m, b0m, b1m;
-            simdgroup_load(m0m, &As[sg_m + 0][kk], BK);
-            simdgroup_load(m1m, &As[sg_m + 8][kk], BK);
-            simdgroup_load(b0m, &Bs[kk][sg_n + 0], BN);
-            simdgroup_load(b1m, &Bs[kk][sg_n + 8], BN);
+            simdgroup_load(m0m, &As[sg_m + 0][kk], S);
+            simdgroup_load(m1m, &As[sg_m + 8][kk], S);
+            simdgroup_load(b0m, &Bs[kk][sg_n + 0], S);
+            simdgroup_load(b1m, &Bs[kk][sg_n + 8], S);
             simdgroup_multiply_accumulate(a00, m0m, b0m, a00);
             simdgroup_multiply_accumulate(a01, m0m, b1m, a01);
             simdgroup_multiply_accumulate(a10, m1m, b0m, a10);
@@ -457,10 +474,16 @@ kernel void nc_xtx_blk128_mma(
     simdgroup_store(a11, &Cs[sg_m + 8][sg_n + 8], BN);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     ulong blk_off = ulong(blk) * 16384ul;
+    bool off_diag = (tgid.x > tgid.y);
     for (uint idx = tid; idx < BM * BN; idx += 128) {
         uint r = idx / BN, c = idx % BN;
+        float val = Cs[r][c];
         ulong dst = blk_off + ulong(r0 + r) * 128ul + ulong(c0 + c);
-        H_blk[dst] = p.accum ? (H_blk[dst] + Cs[r][c]) : Cs[r][c];
+        Hp[dst] = p.accum ? (Hp[dst] + val) : val;
+        if (off_diag) {
+            ulong dst_t = blk_off + ulong(c0 + c) * 128ul + ulong(r0 + r);
+            Hp[dst_t] = p.accum ? (Hp[dst_t] + val) : val;
+        }
     }
 }
 
@@ -541,6 +564,12 @@ struct MtlBuf {
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
+struct MtlBatch {
+    _opaque: [u8; 0],
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
 struct MtlSlot {
     index: u32,
     buf: *mut MtlBuf,
@@ -554,6 +583,28 @@ struct MmParams {
     m: u32,
     n: u32,
     k: u32,
+    _pad0: u32,
+    x_off: u64,
+    w_off: u64,
+    s_off: u64,
+    y_off: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl MmParams {
+    #[inline]
+    fn simple(m: usize, n: usize, k: usize) -> Self {
+        Self {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            _pad0: 0,
+            x_off: 0,
+            w_off: 0,
+            s_off: 0,
+            y_off: 0,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -562,6 +613,24 @@ struct XtxParams {
     m: u32,
     k: u32,
     accum: u32,
+    _pad0: u32,
+    x_off: u64,
+    h_off: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl XtxParams {
+    #[inline]
+    fn simple(m: usize, k: usize, accum: u32) -> Self {
+        Self {
+            m: m as u32,
+            k: k as u32,
+            accum,
+            _pad0: 0,
+            x_off: 0,
+            h_off: 0,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -585,6 +654,24 @@ extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> i32;
+    fn mtl_batch_begin(ctx: *mut MtlCtx) -> *mut MtlBatch;
+    fn mtl_batch_dispatch_slots(
+        ctx: *mut MtlCtx,
+        batch: *mut MtlBatch,
+        fn_name: *const c_char,
+        slots: *const MtlSlot,
+        nslots: u32,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        tx: u32,
+        ty: u32,
+        tz: u32,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> i32;
+    fn mtl_batch_commit_wait(batch: *mut MtlBatch, err_buf: *mut c_char, err_cap: usize) -> i32;
+    fn mtl_batch_abort(batch: *mut MtlBatch);
 }
 
 #[cfg(target_os = "macos")]
@@ -720,7 +807,7 @@ impl NemoMetalOps {
         self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
         let bw = self.buf_rhs.raw;
         let by = self.buf_y.ensure(self.ctx, m * n * 4)?;
-        let p = MmParams { m: m as u32, n: n as u32, k: k as u32 };
+        let p = MmParams::simple(m, n, k);
         let slots = [
             MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 1, buf: bw, bytes: std::ptr::null(), len: 0 },
@@ -767,7 +854,7 @@ impl NemoMetalOps {
         let bw = self.buf_w.ensure(self.ctx, w.len() * 4)?;
         self.buf_w.slice_mut::<f32>(w.len()).copy_from_slice(w);
         let by = self.buf_y.ensure(self.ctx, m * n * 4)?;
-        let p = MmParams { m: m as u32, n: n as u32, k: k as u32 };
+        let p = MmParams::simple(m, n, k);
         let slots = [
             MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 1, buf: bw, bytes: std::ptr::null(), len: 0 },
@@ -814,7 +901,7 @@ impl NemoMetalOps {
         let bw = self.buf_w.ensure(self.ctx, w_bf16_bytes.len())?;
         self.buf_w.slice_mut::<u8>(w_bf16_bytes.len()).copy_from_slice(w_bf16_bytes);
         let by = self.buf_y.ensure(self.ctx, m * n * 4)?;
-        let p = MmParams { m: m as u32, n: n as u32, k: k as u32 };
+        let p = MmParams::simple(m, n, k);
         let slots = [
             MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 1, buf: bw, bytes: std::ptr::null(), len: 0 },
@@ -865,7 +952,7 @@ impl NemoMetalOps {
         let bs = self.buf_s.ensure(self.ctx, s_u8.len())?;
         self.buf_s.slice_mut::<u8>(s_u8.len()).copy_from_slice(s_u8);
         let by = self.buf_y.ensure(self.ctx, m * n * 4)?;
-        let p = MmParams { m: m as u32, n: n as u32, k: k as u32 };
+        let p = MmParams::simple(m, n, k);
         let slots = [
             MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 1, buf: bw, bytes: std::ptr::null(), len: 0 },
@@ -905,7 +992,7 @@ impl NemoMetalOps {
         let bx = self.buf_x.ensure(self.ctx, x.len() * 4)?;
         self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
         let bh = self.buf_y.ensure(self.ctx, k * k * 4)?;
-        let p = XtxParams { m: m as u32, k: k as u32, accum: 0 };
+        let p = XtxParams::simple(m, k, 0);
         let slots = [
             MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 1, buf: bh, bytes: std::ptr::null(), len: 0 },
@@ -947,7 +1034,7 @@ impl NemoMetalOps {
         let bx = self.buf_x.ensure(self.ctx, x.len() * 4)?;
         self.buf_x.slice_mut::<f32>(x.len()).copy_from_slice(x);
         let bh = self.buf_y.ensure(self.ctx, nblk * 128 * 128 * 4)?;
-        let p = XtxParams { m: m as u32, k: k as u32, accum: 0 };
+        let p = XtxParams::simple(m, k, 0);
         let slots = [
             MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 1, buf: bh, bytes: std::ptr::null(), len: 0 },
@@ -999,7 +1086,7 @@ impl NemoMetalOps {
         let by_in = self.buf_w.ensure(self.ctx, y.len() * 4)?;
         self.buf_w.slice_mut::<f32>(y.len()).copy_from_slice(y);
         let bh = self.buf_y.ensure(self.ctx, nblk * 128 * 128 * 4)?;
-        let p = XtxParams { m: m as u32, k: k as u32, accum: 0 };
+        let p = XtxParams::simple(m, k, 0);
         let slots = [
             MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 1, buf: by_in, bytes: std::ptr::null(), len: 0 },
@@ -1028,6 +1115,292 @@ impl NemoMetalOps {
             bail!("nc_xty_blk128_mma failed: {msg}");
         }
         Ok(self.buf_y.slice::<f32>(nblk * 128 * 128).to_vec())
+    }
+
+    /// T2.3: Batched `mm_mxfp4_t` for a chunk of experts in ONE Metal command buffer.
+    pub fn batch_mxfp4_mm_t(
+        &mut self,
+        items: &[(&[f32], &[u8], &[u8], usize, usize, usize)],
+    ) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tot_x = 0usize;
+        let mut tot_w = 0usize;
+        let mut tot_s = 0usize;
+        let mut tot_y = 0usize;
+        let mut offsets: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(items.len());
+        for &(x, w, s, m, n, _k) in items {
+            offsets.push((tot_x, tot_w, tot_s, tot_y));
+            if m > 0 && n > 0 {
+                tot_x += x.len();
+                tot_w += w.len();
+                tot_s += s.len();
+                tot_y += m * n;
+            }
+        }
+        if tot_y == 0 {
+            return Ok(vec![Vec::new(); items.len()]);
+        }
+        let bx = self.buf_x.ensure(self.ctx, tot_x * 4)?;
+        let bw = self.buf_w.ensure(self.ctx, tot_w)?;
+        let bs = self.buf_s.ensure(self.ctx, tot_s)?;
+        let by = self.buf_y.ensure(self.ctx, tot_y * 4)?;
+        let x_dst = self.buf_x.slice_mut::<f32>(tot_x);
+        let w_dst = self.buf_w.slice_mut::<u8>(tot_w);
+        let s_dst = self.buf_s.slice_mut::<u8>(tot_s);
+        for (&(x, w, s, m, n, _k), &(ox, ow, os, _oy)) in items.iter().zip(offsets.iter()) {
+            if m > 0 && n > 0 {
+                x_dst[ox..ox + x.len()].copy_from_slice(x);
+                w_dst[ow..ow + w.len()].copy_from_slice(w);
+                s_dst[os..os + s.len()].copy_from_slice(s);
+            }
+        }
+        let mut err = [0 as c_char; 512];
+        let batch = unsafe { mtl_batch_begin(self.ctx) };
+        if batch.is_null() {
+            bail!("batch_mxfp4_mm_t mtl_batch_begin failed");
+        }
+        for (&(_x, _w, _s, m, n, k), &(ox, ow, os, oy)) in items.iter().zip(offsets.iter()) {
+            if m == 0 || n == 0 {
+                continue;
+            }
+            let p = MmParams {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                _pad0: 0,
+                x_off: ox as u64,
+                w_off: ow as u64,
+                s_off: os as u64,
+                y_off: oy as u64,
+            };
+            let slots = [
+                MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+                MtlSlot { index: 1, buf: bw, bytes: std::ptr::null(), len: 0 },
+                MtlSlot { index: 2, buf: bs, bytes: std::ptr::null(), len: 0 },
+                MtlSlot { index: 3, buf: by, bytes: std::ptr::null(), len: 0 },
+                MtlSlot { index: 4, buf: std::ptr::null_mut(), bytes: (&p as *const MmParams) as *const c_void, len: std::mem::size_of::<MmParams>() as u32 },
+            ];
+            let rc = unsafe {
+                mtl_batch_dispatch_slots(
+                    self.ctx,
+                    batch,
+                    self.fn_mxfp4_mm.as_ptr(),
+                    slots.as_ptr(),
+                    slots.len() as u32,
+                    n.div_ceil(32) as u32,
+                    m.div_ceil(32) as u32,
+                    1,
+                    128,
+                    1,
+                    1,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if rc != 0 {
+                unsafe { mtl_batch_abort(batch) };
+                let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+                bail!("batch_mxfp4_mm_t dispatch failed: {msg}");
+            }
+        }
+        let rc = unsafe { mtl_batch_commit_wait(batch, err.as_mut_ptr(), err.len()) };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("batch_mxfp4_mm_t commit failed: {msg}");
+        }
+        let y_src = self.buf_y.slice::<f32>(tot_y);
+        let mut out = Vec::with_capacity(items.len());
+        for (&(_, _, _, m, n, _), &(_, _, _, oy)) in items.iter().zip(offsets.iter()) {
+            if m == 0 || n == 0 {
+                out.push(Vec::new());
+            } else {
+                out.push(y_src[oy..oy + m * n].to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    /// T2.3: Batched `xtx_f32` for a chunk of experts in ONE Metal command buffer.
+    pub fn batch_xtx_f32(&mut self, items: &[(&[f32], usize, usize)]) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tot_x = 0usize;
+        let mut tot_h = 0usize;
+        let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+        for &(x, m, k) in items {
+            offsets.push((tot_x, tot_h));
+            if m > 0 && k > 0 {
+                tot_x += x.len();
+                tot_h += k * k;
+            }
+        }
+        if tot_h == 0 {
+            return Ok(items.iter().map(|&(_, _, k)| vec![0.0f32; k * k]).collect());
+        }
+        let bx = self.buf_x.ensure(self.ctx, tot_x * 4)?;
+        let bh = self.buf_y.ensure(self.ctx, tot_h * 4)?;
+        let x_dst = self.buf_x.slice_mut::<f32>(tot_x);
+        for (&(x, m, k), &(ox, _oh)) in items.iter().zip(offsets.iter()) {
+            if m > 0 && k > 0 {
+                x_dst[ox..ox + x.len()].copy_from_slice(x);
+            }
+        }
+        let mut err = [0 as c_char; 512];
+        let batch = unsafe { mtl_batch_begin(self.ctx) };
+        if batch.is_null() {
+            bail!("batch_xtx_f32 mtl_batch_begin failed");
+        }
+        for (&(_x, m, k), &(ox, oh)) in items.iter().zip(offsets.iter()) {
+            if m == 0 || k == 0 {
+                continue;
+            }
+            let p = XtxParams {
+                m: m as u32,
+                k: k as u32,
+                accum: 0,
+                _pad0: 0,
+                x_off: ox as u64,
+                h_off: oh as u64,
+            };
+            let slots = [
+                MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+                MtlSlot { index: 1, buf: bh, bytes: std::ptr::null(), len: 0 },
+                MtlSlot { index: 2, buf: std::ptr::null_mut(), bytes: (&p as *const XtxParams) as *const c_void, len: std::mem::size_of::<XtxParams>() as u32 },
+            ];
+            let rc = unsafe {
+                mtl_batch_dispatch_slots(
+                    self.ctx,
+                    batch,
+                    self.fn_xtx.as_ptr(),
+                    slots.as_ptr(),
+                    slots.len() as u32,
+                    k.div_ceil(32) as u32,
+                    k.div_ceil(32) as u32,
+                    1,
+                    128,
+                    1,
+                    1,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if rc != 0 {
+                unsafe { mtl_batch_abort(batch) };
+                let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+                bail!("batch_xtx_f32 dispatch failed: {msg}");
+            }
+        }
+        let rc = unsafe { mtl_batch_commit_wait(batch, err.as_mut_ptr(), err.len()) };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("batch_xtx_f32 commit failed: {msg}");
+        }
+        let h_src = self.buf_y.slice::<f32>(tot_h);
+        let mut out = Vec::with_capacity(items.len());
+        for (&(_, m, k), &(_, oh)) in items.iter().zip(offsets.iter()) {
+            if m == 0 || k == 0 {
+                out.push(vec![0.0f32; k * k]);
+            } else {
+                out.push(h_src[oh..oh + k * k].to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    /// T2.3: Batched `xtx_blk128_f32` for a chunk of experts in ONE Metal command buffer.
+    pub fn batch_xtx_blk128_f32(&mut self, items: &[(&[f32], usize, usize)]) -> Result<Vec<Vec<f32>>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tot_x = 0usize;
+        let mut tot_h = 0usize;
+        let mut offsets: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+        for &(x, m, k) in items {
+            if !k.is_multiple_of(128) {
+                bail!("batch_xtx_blk128_f32: k={k} not divisible by 128");
+            }
+            offsets.push((tot_x, tot_h));
+            if m > 0 && k > 0 {
+                tot_x += x.len();
+                tot_h += (k / 128) * 16384;
+            }
+        }
+        if tot_h == 0 {
+            return Ok(items.iter().map(|&(_, _, k)| vec![0.0f32; (k / 128) * 16384]).collect());
+        }
+        let bx = self.buf_x.ensure(self.ctx, tot_x * 4)?;
+        let bh = self.buf_y.ensure(self.ctx, tot_h * 4)?;
+        let x_dst = self.buf_x.slice_mut::<f32>(tot_x);
+        for (&(x, m, k), &(ox, _oh)) in items.iter().zip(offsets.iter()) {
+            if m > 0 && k > 0 {
+                x_dst[ox..ox + x.len()].copy_from_slice(x);
+            }
+        }
+        let mut err = [0 as c_char; 512];
+        let batch = unsafe { mtl_batch_begin(self.ctx) };
+        if batch.is_null() {
+            bail!("batch_xtx_blk128_f32 mtl_batch_begin failed");
+        }
+        for (&(_x, m, k), &(ox, oh)) in items.iter().zip(offsets.iter()) {
+            if m == 0 || k == 0 {
+                continue;
+            }
+            let nblk = k / 128;
+            let p = XtxParams {
+                m: m as u32,
+                k: k as u32,
+                accum: 0,
+                _pad0: 0,
+                x_off: ox as u64,
+                h_off: oh as u64,
+            };
+            let slots = [
+                MtlSlot { index: 0, buf: bx, bytes: std::ptr::null(), len: 0 },
+                MtlSlot { index: 1, buf: bh, bytes: std::ptr::null(), len: 0 },
+                MtlSlot { index: 2, buf: std::ptr::null_mut(), bytes: (&p as *const XtxParams) as *const c_void, len: std::mem::size_of::<XtxParams>() as u32 },
+            ];
+            let rc = unsafe {
+                mtl_batch_dispatch_slots(
+                    self.ctx,
+                    batch,
+                    self.fn_xtx_blk128.as_ptr(),
+                    slots.as_ptr(),
+                    slots.len() as u32,
+                    4,
+                    4,
+                    nblk as u32,
+                    128,
+                    1,
+                    1,
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if rc != 0 {
+                unsafe { mtl_batch_abort(batch) };
+                let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+                bail!("batch_xtx_blk128_f32 dispatch failed: {msg}");
+            }
+        }
+        let rc = unsafe { mtl_batch_commit_wait(batch, err.as_mut_ptr(), err.len()) };
+        if rc != 0 {
+            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy();
+            bail!("batch_xtx_blk128_f32 commit failed: {msg}");
+        }
+        let h_src = self.buf_y.slice::<f32>(tot_h);
+        let mut out = Vec::with_capacity(items.len());
+        for (&(_, m, k), &(_, oh)) in items.iter().zip(offsets.iter()) {
+            let nblk = k / 128;
+            if m == 0 || k == 0 {
+                out.push(vec![0.0f32; nblk * 16384]);
+            } else {
+                out.push(h_src[oh..oh + nblk * 16384].to_vec());
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -1207,7 +1580,7 @@ mod tests {
         let bx_ptr = ops.buf_x.raw;
         let bw_ptr = ops.buf_rhs.raw;
         let by_ptr = ops.buf_y.raw;
-        let p = MmParams { m: bm as u32, n: bn as u32, k: bk as u32 };
+        let p = MmParams::simple(bm, bn, bk);
         let slots = [
             MtlSlot { index: 0, buf: bx_ptr, bytes: std::ptr::null(), len: 0 },
             MtlSlot { index: 1, buf: bw_ptr, bytes: std::ptr::null(), len: 0 },
@@ -1247,5 +1620,54 @@ mod tests {
             dt_mm64 * 1e3,
             dt_xtx * 1e3
         );
+    }
+
+    #[test]
+    fn t2_3_batched_mxfp4_and_xtx_match_single_calls_bit_exact() {
+        let mut ops = NemoMetalOps::new().unwrap();
+        let x0: Vec<f32> = (0..37 * 128).map(|i| ((i * 19 % 31) as f32 - 15.0) * 0.03).collect();
+        let w0: Vec<u8> = (0..48 * 64).map(|i| ((i * 73 + 11) & 0xFF) as u8).collect();
+        let s0: Vec<u8> = (0..48 * 4).map(|i| 120u8 + (i % 12) as u8).collect();
+
+        let x1: Vec<f32> = (0..53 * 256).map(|i| ((i * 23 % 37) as f32 - 18.0) * 0.02).collect();
+        let w1: Vec<u8> = (0..64 * 128).map(|i| ((i * 41 + 7) & 0xFF) as u8).collect();
+        let s1: Vec<u8> = (0..64 * 8).map(|i| 118u8 + (i % 15) as u8).collect();
+
+        let y0_ref = ops.mm_mxfp4_t(&x0, &w0, &s0, 37, 48, 128).unwrap();
+        let y1_ref = ops.mm_mxfp4_t(&x1, &w1, &s1, 53, 64, 256).unwrap();
+        let y_bat = ops
+            .batch_mxfp4_mm_t(&[
+                (&x0, &w0, &s0, 37, 48, 128),
+                (&[], &w0, &s0, 0, 48, 128),
+                (&x1, &w1, &s1, 53, 64, 256),
+            ])
+            .unwrap();
+        assert_eq!(y_bat[0], y0_ref, "batch_mxfp4_mm_t[0] must be bit-exact vs single");
+        assert!(y_bat[1].is_empty());
+        assert_eq!(y_bat[2], y1_ref, "batch_mxfp4_mm_t[2] must be bit-exact vs single");
+
+        let h0_ref = ops.xtx_f32(&x0, 37, 128).unwrap();
+        let h1_ref = ops.xtx_f32(&x1, 53, 256).unwrap();
+        let h_bat = ops.batch_xtx_f32(&[(&x0, 37, 128), (&x1, 53, 256)]).unwrap();
+        assert_eq!(h_bat[0], h0_ref, "batch_xtx_f32[0] must be bit-exact vs single");
+        assert_eq!(h_bat[1], h1_ref, "batch_xtx_f32[1] must be bit-exact vs single");
+
+        let b0_ref = ops.xtx_blk128_f32(&x0, 37, 128).unwrap();
+        let b1_ref = ops.xtx_blk128_f32(&x1, 53, 256).unwrap();
+        let b_bat = ops.batch_xtx_blk128_f32(&[(&x0, 37, 128), (&x1, 53, 256)]).unwrap();
+        assert_eq!(b_bat[0], b0_ref, "batch_xtx_blk128_f32[0] must be bit-exact vs single");
+        assert_eq!(b_bat[1], b1_ref, "batch_xtx_blk128_f32[1] must be bit-exact vs single");
+        // Verify symmetric upper-tri mirror on blk128
+        for blk in 0..2 {
+            for r in 0..128 {
+                for c in 0..128 {
+                    assert_eq!(
+                        b1_ref[blk * 16384 + r * 128 + c],
+                        b1_ref[blk * 16384 + c * 128 + r],
+                        "xtx_blk128 not bit-exact symmetric"
+                    );
+                }
+            }
+        }
     }
 }

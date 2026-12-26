@@ -29,6 +29,7 @@ struct Fast32Params {
     uint32_t bt_stride_u32;
     uint32_t buf_stride_u64;
     uint32_t spill_stride_u64;
+    int32_t step_shift;
 };
 
 inline uint32_t phase_c(int32_t ph, constant Fast32Params& p) {
@@ -310,7 +311,9 @@ kernel void pm32_m6_k128(
             const int32_t ph = (t + p.par0) & 3;
             const uint32_t Cp = phase_c(ph, p);
             const uint32_t C_step = Cp << 8;
-            const uint64_t xoff = (uint64_t(b) * uint64_t(n) + uint64_t(t)) * 4ull;
+            const uint64_t xoff = (p.step_shift > 0)
+                ? (uint64_t(b) * 64ull + uint64_t((t + p.step_shift) & 63)) * 4ull
+                : (uint64_t(b) * uint64_t(n) + uint64_t(t)) * 4ull;
             const float4 xv = float4(X[xoff], X[xoff + 1], X[xoff + 2], X[xoff + 3]);
             const float4 xvc = xv + centre * unit;
             const bool f0 = free0 && (t == 0);
@@ -1407,7 +1410,9 @@ kernel void pm32_m6_k256(
         for (int32_t t = 0; t < n; t++) {
             const int32_t ph = (t + p.par0) & 3;
             const uint32_t Cp = phase_c(ph, p);
-            const uint64_t xoff = (uint64_t(b) * uint64_t(n) + uint64_t(t)) * 4ull;
+            const uint64_t xoff = (p.step_shift > 0)
+                ? (uint64_t(b) * 64ull + uint64_t((t + p.step_shift) & 63)) * 4ull
+                : (uint64_t(b) * uint64_t(n) + uint64_t(t)) * 4ull;
             const float4 xv = float4(X[xoff], X[xoff + 1], X[xoff + 2], X[xoff + 3]);
             const float4 xvc = xv + centre * unit;
             const bool f0 = free0 && (t == 0);
@@ -2266,7 +2271,9 @@ kernel void pm32_m6_k512(
             const int32_t ph = (t + p.par0) & 3;
             const uint32_t Cp = phase_c(ph, p);
             const uint32_t C_step = Cp << 8;
-            const uint64_t xoff = (uint64_t(b) * uint64_t(n) + uint64_t(t)) * 4ull;
+            const uint64_t xoff = (p.step_shift > 0)
+                ? (uint64_t(b) * 64ull + uint64_t((t + p.step_shift) & 63)) * 4ull
+                : (uint64_t(b) * uint64_t(n) + uint64_t(t)) * 4ull;
             const float4 xv = float4(X[xoff], X[xoff + 1], X[xoff + 2], X[xoff + 3]);
             const float4 xvc = xv + centre * unit;
             const bool f0 = free0 && (t == 0);
@@ -2976,5 +2983,183 @@ kernel void pm32_m6_k512(
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
+}
+
+struct ExtractOvParams {
+    uint32_t n_tiles;
+    uint32_t n_steps;
+    uint32_t warm_step;
+    uint32_t k_s;
+    uint32_t mask_g;
+};
+
+// GPU seam extraction between Pass 1 and Pass 2 (eliminates Pass-1 CPU wakeup & ov upload).
+kernel void fitq2_extract_ov_u64(
+    device const int64_t* states_p1 [[buffer(0)]],
+    device int32_t* ov_out          [[buffer(1)]],
+    device int32_t* wq              [[buffer(2)]],
+    device int32_t* status_p2       [[buffer(3)]],
+    constant ExtractOvParams& p     [[buffer(4)]],
+    uint tid                        [[thread_position_in_grid]]
+) {
+    if (tid == 0u) {
+        wq[0] = 0;
+    }
+    if (tid < p.n_tiles) {
+        uint32_t s = uint32_t(uint64_t(states_p1[uint64_t(tid) * uint64_t(p.n_steps) + uint64_t(p.warm_step)]));
+        ov_out[tid] = int32_t((s >> p.k_s) & p.mask_g);
+    }
+}
+
+struct PackFast32Params {
+    uint32_t n_tiles;
+    uint32_t k_s;
+    uint32_t w_cnt;
+    uint32_t C0, C1, K2, K3, M1;
+    float centre;
+    float unit;
+};
+
+// GPU MSB-ring word packing + Zero-LDS SyAv SWAR decode (eliminates states2 download & CPU decode!).
+kernel void fitq2_pack_and_decode_fast32(
+    device const int64_t* states_p2 [[buffer(0)]],
+    device uint32_t* out_words      [[buffer(1)]],
+    device float* out_dec           [[buffer(2)]],
+    constant PackFast32Params& p    [[buffer(3)]],
+    uint b                          [[thread_position_in_grid]]
+) {
+    if (b >= p.n_tiles) return;
+    const uint32_t k_s = p.k_s;
+    const uint32_t w_cnt = p.w_cnt;
+    const uint32_t mask = (1u << k_s) - 1u;
+    uint32_t syms[64];
+    device const int64_t* st_tile = states_p2 + uint64_t(b) * 64ull;
+    device float* dst_d = out_dec + uint64_t(b) * 256ull;
+    for (uint32_t t = 0u; t < 64u; ++t) {
+        uint32_t s = uint32_t(uint64_t(st_tile[t]));
+        syms[t] = s & mask;
+        uint32_t ph = t & 3u;
+        uint32_t Cp = (ph == 0u) ? p.C0 : ((ph == 1u) ? p.C1 : ((ph == 2u) ? p.K2 : p.K3));
+        uint32_t packed = m6_word(s * Cp, p.M1);
+        for (uint32_t v = 0u; v < 4u; ++v) {
+            float q = float((packed >> (8u * v)) & 0xFFu);
+            dst_d[t * 4u + v] = (q - p.centre) * p.unit;
+        }
+    }
+    device uint32_t* dst_w = out_words + uint64_t(b) * uint64_t(w_cnt);
+    for (uint32_t w = 0u; w < w_cnt; ++w) {
+        uint64_t acc = 0ull;
+        int32_t t0 = int32_t((32u * w) / k_s);
+        int32_t t1 = min(int32_t((32u * w + 31u) / k_s + 1u), 64);
+        for (int32_t t = t0; t < t1; ++t) {
+            uint64_t sym = uint64_t(syms[t]) & uint64_t(mask);
+            int32_t sh = int32_t(32u * (w + 1u)) - int32_t((uint32_t(t) + 1u) * k_s);
+            if (sh >= 0) {
+                acc |= (sym << uint32_t(sh));
+            } else {
+                acc |= (sym >> uint32_t(-sh));
+            }
+        }
+        dst_w[w] = uint32_t(acc & 0xFFFFFFFFull);
+    }
+}
+
+struct ExpTileMeta {
+    uint32_t exp_id;
+    uint32_t r_tile_in_exp;
+    uint32_t row0_global;
+    uint32_t blk_idx;
+    uint32_t tw_exp_base;
+    uint32_t m_exp_base;
+};
+
+struct ExpPackParams {
+    uint32_t total_tiles;
+    uint32_t cols;
+    uint32_t step;
+    uint32_t is_blk128;
+};
+
+// T2.3 GPU-resident expert LDLQ step pack: extracts & normalizes 16-col strip directly on GPU.
+kernel void fitq2_exp_pack_16col(
+    device const float* w_cur       [[buffer(0)]],
+    device const float* inv_s_row   [[buffer(1)]],
+    device const ExpTileMeta* meta  [[buffer(2)]],
+    device float* x_out             [[buffer(3)]],
+    device int32_t* wq              [[buffer(4)]],
+    device int32_t* status_p1       [[buffer(5)]],
+    constant ExpPackParams& p       [[buffer(6)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]]
+) {
+    if (tgid == 0u && tid == 0u) wq[0] = 0;
+    if (tgid >= p.total_tiles) return;
+    ExpTileMeta m = meta[tgid];
+    uint32_t c0 = p.is_blk128 ? (m.blk_idx * 128u + p.step * 16u) : (p.step * 16u);
+    uint32_t lr = tid >> 4u;
+    uint32_t lc = tid & 15u;
+    uint32_t row = m.row0_global + lr;
+    x_out[uint64_t(tgid) * 256ull + uint64_t(tid)] =
+        w_cur[uint64_t(row) * uint64_t(p.cols) + uint64_t(c0 + lc)] * inv_s_row[row];
+}
+
+struct ExpObsParams {
+    uint32_t total_tiles;
+    uint32_t cols;
+    uint32_t tc;
+    uint32_t tw;
+    uint32_t step;
+    uint32_t is_blk128;
+    uint32_t m_rel_off;
+    uint32_t m_blk_stride;
+    uint32_t rest;
+};
+
+// T2.3 GPU-resident expert LDLQ scatter + OBS rank-16 update directly in unified GPU memory.
+kernel void fitq2_exp_scatter_obs(
+    device const uint32_t* words_in [[buffer(0)]],
+    device const float* dec_in      [[buffer(1)]],
+    device const float* s_row       [[buffer(2)]],
+    device const ExpTileMeta* meta  [[buffer(3)]],
+    device const float* m_all       [[buffer(4)]],
+    device uint32_t* tile_words_all [[buffer(5)]],
+    device float* q_rot             [[buffer(6)]],
+    device float* w_cur             [[buffer(7)]],
+    constant ExpObsParams& p        [[buffer(8)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.total_tiles) return;
+    ExpTileMeta m = meta[tgid];
+    uint32_t c_tile = p.is_blk128 ? (m.blk_idx * 8u + p.step) : p.step;
+    uint32_t c0 = c_tile * 16u;
+    if (tid < p.tw) {
+        uint64_t dst_w = uint64_t(m.tw_exp_base)
+            + uint64_t(m.r_tile_in_exp * p.tc + c_tile) * uint64_t(p.tw)
+            + uint64_t(tid);
+        tile_words_all[dst_w] = words_in[uint64_t(tgid) * uint64_t(p.tw) + uint64_t(tid)];
+    }
+    threadgroup float err16[16][16];
+    uint32_t lr = tid >> 4u;
+    uint32_t lc = tid & 15u;
+    uint32_t row = m.row0_global + lr;
+    float qv = dec_in[uint64_t(tgid) * 256ull + uint64_t(tid)] * s_row[row];
+    uint64_t w_idx = uint64_t(row) * uint64_t(p.cols) + uint64_t(c0 + lc);
+    q_rot[w_idx] = qv;
+    err16[lr][lc] = w_cur[w_idx] - qv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.rest > 0u) {
+        uint64_t m_base = uint64_t(m.m_exp_base)
+            + (p.is_blk128 ? uint64_t(m.blk_idx) * uint64_t(p.m_blk_stride) : 0ull)
+            + uint64_t(p.m_rel_off);
+        uint64_t row_off = uint64_t(row) * uint64_t(p.cols) + uint64_t(c0 + 16u);
+        for (uint32_t j = lc; j < p.rest; j += 16u) {
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < 16u; ++k) {
+                acc = fma(err16[lr][k], m_all[m_base + uint64_t(k) * uint64_t(p.rest) + uint64_t(j)], acc);
+            }
+            w_cur[row_off + uint64_t(j)] -= acc;
+        }
     }
 }

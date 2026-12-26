@@ -1267,171 +1267,263 @@ pub fn run_nemochonk_hessian_cut_cli(a: NemoChonkHessianCutCli) -> Result<Value>
             let mut h_w1_layer_mean = vec![0.0f64; latent * latent];
             let mut w1_mean_den = 0.0f64;
 
-            for e in 0..n_exp {
-                let w1_n = format!("{pfx}.experts.{e}.w1.weight");
-                let s1_n = format!("{pfx}.experts.{e}.w1.weight_scale");
-                let w2_n = format!("{pfx}.experts.{e}.w2.weight");
-                let s2_n = format!("{pfx}.experts.{e}.w2.weight_scale");
-                let (_, _, w1_raw, s1_raw) = st.read_expert_mxfp4_raw(&w1_n, &s1_n)?;
-                let (_, _, w2_raw, s2_raw) = st.read_expert_mxfp4_raw(&w2_n, &s2_n)?;
+            // T2.3: Process 512 experts in chunks of 64 with 28-core parallel MXFP4 dequant/LPT/ReLU^2
+            // and batched `MtlBatch` GPU command buffers (32 commits/layer instead of 3,072 sync stalls!).
+            const FWD_CHUNK: usize = 64;
+            let mut e0 = 0usize;
+            while e0 < n_exp {
+                let e1 = (e0 + FWD_CHUNK).min(n_exp);
+                let clen = e1 - e0;
 
-                // T1.6: Single physical SSD read per expert! Dequant + LPT-prune directly from
-                // the already-loaded raw MXFP4 bytes instead of re-reading via F_NOCACHE 3x!
-                let live = if do_cut {
-                    let w1_f32 = dequant_mxfp4_matrix(
-                        &w1_raw,
-                        &s1_raw,
-                        orig_inter,
-                        latent,
-                        Mxfp4Order::InterleavedLoHi,
-                    )?;
-                    let w2_f32 = dequant_mxfp4_matrix(
-                        &w2_raw,
-                        &s2_raw,
-                        latent,
-                        orig_inter,
-                        Mxfp4Order::InterleavedLoHi,
-                    )?;
-                    let (mask, w1_p, w2_p) = prune_expert_w2_zero_with_lpt(
-                        &w1_f32,
-                        &w2_f32,
-                        orig_inter,
-                        latent,
-                        a.lpt_stratify,
-                        None,
-                    )?;
-                    let pi = mask.padded_inter;
-                    pruned_w1.push((mask.live_count, pi, w1_p));
-                    pruned_w2.push((mask.live_count, pi, w2_p));
-                    prune_masks.push((mask.live_indices, pi));
-                    Some(&prune_masks[e])
-                } else {
-                    None
-                };
-
-                let bkt = &buckets[e];
-                let m_e = bkt.len();
-                if m_e == 0 {
-                    if do_cut {
-                        let pi = prune_masks[e].1;
-                        h_w2_blk_all.push(vec![0.0f64; (pi / 128) * 16384]);
-                    }
-                    continue;
+                // 1. Read raw MXFP4 weights for the 64-expert chunk (single physical read per expert).
+                let mut raw_chunk: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::with_capacity(clen);
+                for e in e0..e1 {
+                    let w1_n = format!("{pfx}.experts.{e}.w1.weight");
+                    let s1_n = format!("{pfx}.experts.{e}.w1.weight_scale");
+                    let w2_n = format!("{pfx}.experts.{e}.w2.weight");
+                    let s2_n = format!("{pfx}.experts.{e}.w2.weight_scale");
+                    let (_, _, w1_raw, s1_raw) = st.read_expert_mxfp4_raw(&w1_n, &s1_n)?;
+                    let (_, _, w2_raw, s2_raw) = st.read_expert_mxfp4_raw(&w2_n, &s2_n)?;
+                    raw_chunk.push((w1_raw, s1_raw, w2_raw, s2_raw));
                 }
-                let mut x_e = vec![0.0f32; m_e * latent];
-                let mut x_e_wk = if do_cut { vec![0.0f32; m_e * latent] } else { Vec::new() };
-                let mut sum_wk2_f = 0.0f64;
-                let mut sum_wk2_b = 0.0f64;
-                let nf = c_fresh[e];
-                for (i, &(tok_m, wk)) in bkt.iter().enumerate() {
-                    let src = &lin[tok_m * latent..(tok_m + 1) * latent];
-                    x_e[i * latent..(i + 1) * latent].copy_from_slice(src);
-                    if do_cut {
-                        let dst_w = &mut x_e_wk[i * latent..(i + 1) * latent];
-                        for c in 0..latent {
-                            dst_w[c] = src[c] * wk;
-                        }
-                        let wk2 = (wk as f64) * (wk as f64);
-                        if i < nf {
-                            sum_wk2_f += wk2;
+
+                // 2. Parallel CPU: dequant + LPT-prune + gather `x_e` and `x_e_wk` across all 64 experts!
+                struct ChunkPrep {
+                    pruned: Option<(usize, usize, Vec<f32>, Vec<f32>, Vec<u16>)>,
+                    x_e: Vec<f32>,
+                    x_e_wk: Vec<f32>,
+                    sum_wk2_f: f64,
+                    sum_wk2_b: f64,
+                }
+                let mut preps: Vec<Option<Result<ChunkPrep>>> = (0..clen).map(|_| None).collect();
+                let preps_ptr = preps.as_mut_ptr() as usize;
+                let lin_ref = &lin;
+                let buckets_ref = &buckets;
+                let c_fresh_ref = &c_fresh;
+                let raw_ref = &raw_chunk;
+                let lpt_flag = a.lpt_stratify;
+                crate::glimmer::body::par_for(clen, |ci| {
+                    let e = e0 + ci;
+                    let (w1_raw, s1_raw, w2_raw, s2_raw) = &raw_ref[ci];
+                    let res = (|| -> Result<ChunkPrep> {
+                        let pruned = if do_cut {
+                            let w1_f32 = dequant_mxfp4_matrix(
+                                w1_raw, s1_raw, orig_inter, latent, Mxfp4Order::InterleavedLoHi,
+                            )?;
+                            let w2_f32 = dequant_mxfp4_matrix(
+                                w2_raw, s2_raw, latent, orig_inter, Mxfp4Order::InterleavedLoHi,
+                            )?;
+                            let (mask, w1_p, w2_p) = prune_expert_w2_zero_with_lpt(
+                                &w1_f32, &w2_f32, orig_inter, latent, lpt_flag, None,
+                            )?;
+                            Some((mask.live_count, mask.padded_inter, w1_p, w2_p, mask.live_indices))
                         } else {
-                            sum_wk2_b += wk2;
+                            None
+                        };
+                        let bkt = &buckets_ref[e];
+                        let m_e = bkt.len();
+                        let mut x_e = vec![0.0f32; m_e * latent];
+                        let mut x_e_wk = if do_cut && m_e > 0 { vec![0.0f32; m_e * latent] } else { Vec::new() };
+                        let mut sum_wk2_f = 0.0f64;
+                        let mut sum_wk2_b = 0.0f64;
+                        let nf = c_fresh_ref[e];
+                        for (i, &(tok_m, wk)) in bkt.iter().enumerate() {
+                            let src = &lin_ref[tok_m * latent..(tok_m + 1) * latent];
+                            x_e[i * latent..(i + 1) * latent].copy_from_slice(src);
+                            if do_cut {
+                                let dst_w = &mut x_e_wk[i * latent..(i + 1) * latent];
+                                for c in 0..latent {
+                                    dst_w[c] = src[c] * wk;
+                                }
+                                let wk2 = (wk as f64) * (wk as f64);
+                                if i < nf {
+                                    sum_wk2_f += wk2;
+                                } else {
+                                    sum_wk2_b += wk2;
+                                }
+                            }
                         }
+                        Ok(ChunkPrep { pruned, x_e, x_e_wk, sum_wk2_f, sum_wk2_b })
+                    })();
+                    unsafe {
+                        *(preps_ptr as *mut Option<Result<ChunkPrep>>).add(ci) = Some(res);
                     }
+                });
+                let mut chunk_preps: Vec<ChunkPrep> = Vec::with_capacity(clen);
+                for slot in preps {
+                    chunk_preps.push(slot.unwrap()?);
                 }
-
-                // Exact Gauss-Newton `wk^2`-weighted H_w1 (768x768) with two-sided fresh/broad balance
                 if do_cut {
-                    let nb = c_broad[e];
-                    let wf = if nf > 0 && nb > 0 && sum_wk2_f > 0.0 {
-                        0.5 / sum_wk2_f
-                    } else if nf > 0 && sum_wk2_f > 0.0 {
-                        1.0 / sum_wk2_f
-                    } else {
-                        0.0
-                    };
-                    let wb = if nf > 0 && nb > 0 && sum_wk2_b > 0.0 {
-                        0.5 / sum_wk2_b
-                    } else if nb > 0 && sum_wk2_b > 0.0 {
-                        1.0 / sum_wk2_b
-                    } else {
-                        0.0
-                    };
-                    let he = &mut h_w1_all[e];
-                    if nf > 0 && wf > 0.0 {
-                        let hf = ops.xtx_f32(&x_e_wk[..nf * latent], nf, latent)?;
-                        for (dst, &v) in he.iter_mut().zip(hf.iter()) {
-                            *dst += (v as f64) * wf;
-                        }
+                    for cp in chunk_preps.iter_mut() {
+                        let (lc, pi, w1_p, w2_p, live_idx) = cp.pruned.take().unwrap();
+                        pruned_w1.push((lc, pi, w1_p));
+                        pruned_w2.push((lc, pi, w2_p));
+                        prune_masks.push((live_idx, pi));
                     }
-                    if nb > 0 && wb > 0.0 {
-                        let hb = ops.xtx_f32(&x_e_wk[nf * latent..], nb, latent)?;
-                        for (dst, &v) in he.iter_mut().zip(hb.iter()) {
-                            *dst += (v as f64) * wb;
-                        }
-                    }
-                    let w_exp = (sum_wk2_f + sum_wk2_b).max(1e-12);
-                    for (m_dst, &v) in h_w1_layer_mean.iter_mut().zip(he.iter()) {
-                        *m_dst += v * w_exp;
-                    }
-                    w1_mean_den += w_exp;
                 }
 
-                // Forward through stock MXFP4 w1 -> clamped ReLU^2 -> w2
-                let mut h_act = ops.mm_mxfp4_t(&x_e, &w1_raw, &s1_raw, m_e, orig_inter, latent)?;
-                for v in h_act.iter_mut() {
-                    *v = clamped_relu2_f32(*v, cs);
+                // 3. Batched Metal `xtx_f32` for all fresh + broad `x_e_wk` in the 64-expert chunk (1 commit!).
+                if do_cut {
+                    let mut xtx_items: Vec<(&[f32], usize, usize)> = Vec::with_capacity(clen * 2);
+                    let mut xtx_meta: Vec<(usize, f64)> = Vec::with_capacity(clen * 2);
+                    for ci in 0..clen {
+                        let e = e0 + ci;
+                        let m_e = buckets[e].len();
+                        if m_e == 0 {
+                            continue;
+                        }
+                        let nf = c_fresh[e];
+                        let nb = c_broad[e];
+                        let sf = chunk_preps[ci].sum_wk2_f;
+                        let sb = chunk_preps[ci].sum_wk2_b;
+                        let wf = if nf > 0 && nb > 0 && sf > 0.0 { 0.5 / sf } else if nf > 0 && sf > 0.0 { 1.0 / sf } else { 0.0 };
+                        let wb = if nf > 0 && nb > 0 && sb > 0.0 { 0.5 / sb } else if nb > 0 && sb > 0.0 { 1.0 / sb } else { 0.0 };
+                        if nf > 0 && wf > 0.0 {
+                            xtx_items.push((&chunk_preps[ci].x_e_wk[..nf * latent], nf, latent));
+                            xtx_meta.push((e, wf));
+                        }
+                        if nb > 0 && wb > 0.0 {
+                            xtx_items.push((&chunk_preps[ci].x_e_wk[nf * latent..], nb, latent));
+                            xtx_meta.push((e, wb));
+                        }
+                    }
+                    let xtx_res = ops.batch_xtx_f32(&xtx_items)?;
+                    for ((e, w_fac), h_mat) in xtx_meta.into_iter().zip(xtx_res.into_iter()) {
+                        let he = &mut h_w1_all[e];
+                        for (dst, &v) in he.iter_mut().zip(h_mat.iter()) {
+                            *dst += (v as f64) * w_fac;
+                        }
+                    }
+                    for ci in 0..clen {
+                        let e = e0 + ci;
+                        if buckets[e].is_empty() {
+                            continue;
+                        }
+                        let w_exp = (chunk_preps[ci].sum_wk2_f + chunk_preps[ci].sum_wk2_b).max(1e-12);
+                        for (m_dst, &v) in h_w1_layer_mean.iter_mut().zip(h_w1_all[e].iter()) {
+                            *m_dst += v * w_exp;
+                        }
+                        w1_mean_den += w_exp;
+                    }
                 }
 
-                if let Some((live_idx, pi)) = live {
-                    let pi = *pi;
-                    let mut h_pr = vec![0.0f32; m_e * pi];
-                    for (i, &(_, wk)) in bkt.iter().enumerate() {
-                        let src = &h_act[i * orig_inter..(i + 1) * orig_inter];
-                        let dst = &mut h_pr[i * pi..(i + 1) * pi];
-                        for (nj, &oj) in live_idx.iter().enumerate() {
-                            dst[nj] = src[oj as usize] * wk;
+                // 4. Batched Metal `mm_mxfp4_t` for w1 across all 64 experts (1 commit!).
+                let w1_items: Vec<(&[f32], &[u8], &[u8], usize, usize, usize)> = (0..clen)
+                    .map(|ci| {
+                        let e = e0 + ci;
+                        (
+                            chunk_preps[ci].x_e.as_slice(),
+                            raw_chunk[ci].0.as_slice(),
+                            raw_chunk[ci].1.as_slice(),
+                            buckets[e].len(),
+                            orig_inter,
+                            latent,
+                        )
+                    })
+                    .collect();
+                let mut h_acts = ops.batch_mxfp4_mm_t(&w1_items)?;
+
+                // 5. Parallel CPU: clamped ReLU^2 + gather pruned `h_pr` for w2 Hessians across 64 experts!
+                let mut h_prs: Vec<Vec<f32>> = (0..clen).map(|_| Vec::new()).collect();
+                let h_acts_ptr = h_acts.as_mut_ptr() as usize;
+                let h_prs_ptr = h_prs.as_mut_ptr() as usize;
+                let pm_ref = &prune_masks;
+                crate::glimmer::body::par_for(clen, |ci| {
+                    let e = e0 + ci;
+                    let bkt = &buckets_ref[e];
+                    let m_e = bkt.len();
+                    if m_e == 0 {
+                        return;
+                    }
+                    let h_act = unsafe { &mut *(h_acts_ptr as *mut Vec<f32>).add(ci) };
+                    for v in h_act.iter_mut() {
+                        *v = clamped_relu2_f32(*v, cs);
+                    }
+                    if do_cut {
+                        let (live_idx, pi) = &pm_ref[e];
+                        let pi = *pi;
+                        let mut h_pr = vec![0.0f32; m_e * pi];
+                        for (i, &(_, wk)) in bkt.iter().enumerate() {
+                            let src = &h_act[i * orig_inter..(i + 1) * orig_inter];
+                            let dst = &mut h_pr[i * pi..(i + 1) * pi];
+                            for (nj, &oj) in live_idx.iter().enumerate() {
+                                dst[nj] = src[oj as usize] * wk;
+                            }
+                        }
+                        unsafe {
+                            *(h_prs_ptr as *mut Vec<f32>).add(ci) = h_pr;
                         }
                     }
-                    let nb = c_broad[e];
-                    let wf = if nf > 0 && nb > 0 && sum_wk2_f > 0.0 {
-                        0.5 / sum_wk2_f
-                    } else if nf > 0 && sum_wk2_f > 0.0 {
-                        1.0 / sum_wk2_f
-                    } else {
-                        0.0
-                    };
-                    let wb = if nf > 0 && nb > 0 && sum_wk2_b > 0.0 {
-                        0.5 / sum_wk2_b
-                    } else if nb > 0 && sum_wk2_b > 0.0 {
-                        1.0 / sum_wk2_b
-                    } else {
-                        0.0
-                    };
-                    let mut h2 = vec![0.0f64; (pi / 128) * 16384];
-                    if nf > 0 && wf > 0.0 {
-                        let hf = ops.xtx_blk128_f32(&h_pr[..nf * pi], nf, pi)?;
-                        for (dst, &v) in h2.iter_mut().zip(hf.iter()) {
-                            *dst += (v as f64) * wf;
+                });
+
+                // 6. Batched Metal `xtx_blk128_f32` for w2 Hessians across 64 experts (1 commit!).
+                if do_cut {
+                    let mut h2_chunk: Vec<Vec<f64>> = (0..clen)
+                        .map(|ci| vec![0.0f64; (prune_masks[e0 + ci].1 / 128) * 16384])
+                        .collect();
+                    let mut blk_items: Vec<(&[f32], usize, usize)> = Vec::with_capacity(clen * 2);
+                    let mut blk_meta: Vec<(usize, f64)> = Vec::with_capacity(clen * 2);
+                    for ci in 0..clen {
+                        let e = e0 + ci;
+                        if buckets[e].is_empty() {
+                            continue;
+                        }
+                        let pi = prune_masks[e].1;
+                        let nf = c_fresh[e];
+                        let nb = c_broad[e];
+                        let sf = chunk_preps[ci].sum_wk2_f;
+                        let sb = chunk_preps[ci].sum_wk2_b;
+                        let wf = if nf > 0 && nb > 0 && sf > 0.0 { 0.5 / sf } else if nf > 0 && sf > 0.0 { 1.0 / sf } else { 0.0 };
+                        let wb = if nf > 0 && nb > 0 && sb > 0.0 { 0.5 / sb } else if nb > 0 && sb > 0.0 { 1.0 / sb } else { 0.0 };
+                        if nf > 0 && wf > 0.0 {
+                            blk_items.push((&h_prs[ci][..nf * pi], nf, pi));
+                            blk_meta.push((ci, wf));
+                        }
+                        if nb > 0 && wb > 0.0 {
+                            blk_items.push((&h_prs[ci][nf * pi..], nb, pi));
+                            blk_meta.push((ci, wb));
                         }
                     }
-                    if nb > 0 && wb > 0.0 {
-                        let hb = ops.xtx_blk128_f32(&h_pr[nf * pi..], nb, pi)?;
-                        for (dst, &v) in h2.iter_mut().zip(hb.iter()) {
-                            *dst += (v as f64) * wb;
+                    let blk_res = ops.batch_xtx_blk128_f32(&blk_items)?;
+                    for ((ci, w_fac), h_mat) in blk_meta.into_iter().zip(blk_res.into_iter()) {
+                        for (dst, &v) in h2_chunk[ci].iter_mut().zip(h_mat.iter()) {
+                            *dst += (v as f64) * w_fac;
                         }
                     }
-                    h_w2_blk_all.push(h2);
+                    h_w2_blk_all.extend(h2_chunk);
                 }
 
-                let y_e = ops.mm_mxfp4_t(&h_act, &w2_raw, &s2_raw, m_e, latent, orig_inter)?;
-                for (i, &(tok_m, wk)) in bkt.iter().enumerate() {
-                    let src = &y_e[i * latent..(i + 1) * latent];
-                    let dst = &mut lout[tok_m * latent..(tok_m + 1) * latent];
-                    for c in 0..latent {
-                        dst[c] += wk * src[c];
+                // 7. Batched Metal `mm_mxfp4_t` for w2 across all 64 experts (1 commit!) + scatter to `lout`.
+                let w2_items: Vec<(&[f32], &[u8], &[u8], usize, usize, usize)> = (0..clen)
+                    .map(|ci| {
+                        let e = e0 + ci;
+                        (
+                            h_acts[ci].as_slice(),
+                            raw_chunk[ci].2.as_slice(),
+                            raw_chunk[ci].3.as_slice(),
+                            buckets[e].len(),
+                            latent,
+                            orig_inter,
+                        )
+                    })
+                    .collect();
+                let y_es = ops.batch_mxfp4_mm_t(&w2_items)?;
+                for ci in 0..clen {
+                    let e = e0 + ci;
+                    let bkt = &buckets[e];
+                    if bkt.is_empty() {
+                        continue;
+                    }
+                    let y_e = &y_es[ci];
+                    for (i, &(tok_m, wk)) in bkt.iter().enumerate() {
+                        let src = &y_e[i * latent..(i + 1) * latent];
+                        let dst = &mut lout[tok_m * latent..(tok_m + 1) * latent];
+                        for c in 0..latent {
+                            dst[c] += wk * src[c];
+                        }
                     }
                 }
+                e0 = e1;
             }
 
             // Finish MoE block residual write (skip if MTP block 40 since it's the final block!)

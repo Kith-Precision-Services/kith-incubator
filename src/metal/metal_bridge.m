@@ -335,12 +335,81 @@ int32_t mtl_dispatch_slots(
     }
 }
 
+int32_t mtl_batch_dispatch_slots(
+    MtlCtx *ctx,
+    MtlBatch *batch,
+    const char *fn_name,
+    const MtlSlot *slots,
+    uint32_t nslots,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t tx, uint32_t ty, uint32_t tz,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!ctx || !batch || !fn_name) return -1;
+    if (gx == 0 || gy == 0 || gz == 0) return 0;
+    @autoreleasepool {
+        id<MTLComputePipelineState> pso = mtl_get_pipeline(ctx, fn_name, err_buf, err_cap);
+        if (!pso) return -2;
+        if (batch->dispatches > 0) {
+            [batch->enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        [batch->enc setComputePipelineState:pso];
+        for (uint32_t i = 0; i < nslots; i++) {
+            if (slots[i].buf) {
+                [batch->enc setBuffer:slots[i].buf->buffer offset:0 atIndex:slots[i].index];
+            } else if (slots[i].bytes && slots[i].len > 0) {
+                [batch->enc setBytes:slots[i].bytes length:slots[i].len atIndex:slots[i].index];
+            }
+        }
+        [batch->enc dispatchThreadgroups:MTLSizeMake(gx, gy, gz)
+                   threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+        batch->dispatches++;
+        return 0;
+    }
+}
+
+int32_t mtl_batch_commit_async(MtlBatch *batch) {
+    if (!batch) return -1;
+    @autoreleasepool {
+        if (batch->enc) {
+            [batch->enc endEncoding];
+            batch->enc = nil;
+        }
+        [batch->cmd commit];
+        return 0;
+    }
+}
+
+int32_t mtl_batch_wait(MtlBatch *batch, char *err_buf, size_t err_cap) {
+    if (!batch) return -1;
+    int32_t rc = 0;
+    @autoreleasepool {
+        [batch->cmd waitUntilCompleted];
+        if ([batch->cmd status] == MTLCommandBufferStatusError) {
+            if (err_buf && err_cap > 0) {
+                NSError *e = [batch->cmd error];
+                const char *msg = e ? [[e localizedDescription] UTF8String] : "MTLCommandBufferStatusError";
+                snprintf(err_buf, err_cap, "batch: %s", msg ? msg : "error");
+            }
+            rc = -4;
+        }
+        batch->cmd = nil;
+        free(batch);
+    }
+    return rc;
+}
+
 void mtl_batch_abort(MtlBatch *batch) {
     if (!batch) return;
     @autoreleasepool {
         if (batch->enc) {
             [batch->enc endEncoding];
             batch->enc = nil;
+        }
+        if (batch->cmd && [batch->cmd status] >= MTLCommandBufferStatusCommitted &&
+            [batch->cmd status] < MTLCommandBufferStatusCompleted) {
+            [batch->cmd waitUntilCompleted];
         }
         batch->cmd = nil;
         free(batch);

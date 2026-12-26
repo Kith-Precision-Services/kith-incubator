@@ -47,7 +47,8 @@ use sha2::{Digest, Sha256};
 use crate::glimmer::metal_mm::GlimmerMetal;
 #[cfg(target_os = "macos")]
 use crate::nemochonk::fitq2_metal::{
-    make_suh_signs, quantize_matrix_fitq2_with_prepped_ldlq, CachedLdlqPlanF32, MetalFitq2Encoder,
+    make_suh_signs, quantize_matrix_fitq2_with_prepped_ldlq,
+    quantize_paired_matrices_fitq2_with_prepped_ldlq, CachedLdlqPlanF32, MetalFitq2Encoder,
     PreppedDenseMatrixF32,
 };
 #[cfg(target_os = "macos")]
@@ -1141,8 +1142,7 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                 let pfx = format!("model.language_model.layers.{l}");
                 let h = cfg.hidden_size;
                 let inter = cfg.intermediate_size;
-                let d_raw = st.read_bf16(&format!("{pfx}.mlp.down_proj.weight"), &[h, inter])?;
-                let d_f32: Vec<f32> = d_raw.iter().map(|&x| bf16::from_bits(x).to_f32()).collect();
+                let d_f32 = st.read_f32_with_shift(&format!("{pfx}.mlp.down_proj.weight"), &[h, inter], false)?;
                 let d_diag = read_layer_hessian_diag_f64(&a.hessian_dir, l, "down_in", inter)?;
                 let perm = lpt_stratify_muse_ffn_perm_only(&d_f32, h, inter, lpt_tp_ways, Some(&d_diag))?;
                 std::fs::write(&pp, serde_json::to_string(&perm)?)?;
@@ -1158,11 +1158,226 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
         let mut suh_cache: BTreeMap<u64, (Vec<f32>, Vec<u8>)> = BTreeMap::new();
         let mut loaded_rhs_key: Option<(String, u64)> = None;
 
-        for proj in &projs {
-            let (hf_suf, _gg_suf, h_key, seed_off, rows, cols) = proj_meta(proj, &cfg)?;
+        // T2.5: Asynchronous background atomic disk writer so `.ftq2` writes overlap with GPU Viterbi!
+        struct WriteJob {
+            blob_path: PathBuf,
+            blob: Vec<u8>,
+            meta_path: PathBuf,
+            meta_json: String,
+        }
+        let (tx_io, rx_io) = std::sync::mpsc::sync_channel::<WriteJob>(4);
+        let io_handle = std::thread::spawn(move || -> Result<()> {
+            for job in rx_io {
+                let tmp = job.blob_path.with_extension("ftq2.tmp");
+                std::fs::write(&tmp, &job.blob)?;
+                std::fs::rename(&tmp, &job.blob_path)?;
+                std::fs::write(&job.meta_path, &job.meta_json)?;
+            }
+            Ok(())
+        });
+
+        let mut handled: BTreeSet<String> = BTreeSet::new();
+        let mut pi = 0usize;
+        let loop_res: Result<()> = (|| -> Result<()> {
+        while pi < projs.len() {
+            let proj = projs[pi].clone();
+            pi += 1;
+            if handled.contains(&proj) {
+                continue;
+            }
+            let (hf_suf, _gg_suf, h_key, seed_off, rows, cols) = proj_meta(&proj, &cfg)?;
+
+            // T2.2: Check if this projection has a paired sibling sharing `(h_key, seed_off, cols)`
+            // (`q_proj`+`attn_gate_proj` or `mlp_gate_proj`+`up_proj`) also requested in `projs`!
+            let pair_partner: Option<&str> = match proj.as_str() {
+                "q_proj" if projs.iter().any(|p| p == "attn_gate_proj") && !handled.contains("attn_gate_proj") => {
+                    Some("attn_gate_proj")
+                }
+                "mlp_gate_proj" if projs.iter().any(|p| p == "up_proj") && !handled.contains("up_proj") => {
+                    Some("up_proj")
+                }
+                _ => None,
+            };
+
+            if let Some(proj_b) = pair_partner {
+                handled.insert(proj.clone());
+                handled.insert(proj_b.to_string());
+                let (hf_suf_b, _, _, _, rows_b, cols_b) = proj_meta(proj_b, &cfg)?;
+                assert_eq!(cols_b, cols);
+                let mut need_any_pair = false;
+                for &code in &codes {
+                    if !bank_blob_path(&a.out_dir, l, &proj, code).is_file()
+                        || !bank_blob_path(&a.out_dir, l, proj_b, code).is_file()
+                    {
+                        need_any_pair = true;
+                        break;
+                    }
+                }
+                if !need_any_pair {
+                    skipped_count += codes.len() * 2;
+                    continue;
+                }
+
+                let seed = 20261224u64 + (l as u64) * 17 + seed_off;
+                let (suh_signs, suh_bits) = suh_cache
+                    .entry(seed)
+                    .or_insert_with(|| make_suh_signs(cols, seed));
+                let cache_key = (h_key.to_string(), seed);
+                if !plan_cache.contains_key(&cache_key) {
+                    let ft0 = std::time::Instant::now();
+                    let h_f32 = read_layer_hessian_f32(&a.hessian_dir, l, h_key, cols)?;
+                    let plan_f32 = CachedLdlqPlanF32::build(&h_f32, cols, suh_signs, a.damp);
+                    eprintln!(
+                        "  L{l:02} factored {h_key} ({cols}x{cols}) in {:.2}s",
+                        ft0.elapsed().as_secs_f64()
+                    );
+                    plan_cache.insert(cache_key.clone(), plan_f32);
+                }
+                let cached_plan = plan_cache.get(&cache_key).unwrap();
+                if loaded_rhs_key.as_ref() != Some(&cache_key) {
+                    ops.load_rhs_f32(&cached_plan.h_damped_orig_f32)?;
+                    loaded_rhs_key = Some(cache_key.clone());
+                }
+
+                let load_w = |st_ref: &mut ShardedSafetensors, suf: &str, p_name: &str, r: usize| -> Result<(Vec<f32>, Option<Vec<f64>>)> {
+                    let mut wf = st_ref.read_f32_with_shift(
+                        &format!("model.language_model.layers.{l}.{suf}"),
+                        &[r, cols],
+                        false,
+                    )?;
+                    if let Some(ref perm) = ffn_perm_opt {
+                        if matches!(p_name, "mlp_gate_proj" | "up_proj") {
+                            wf = permute_rows_f32(&wf, r, cols, perm);
+                        }
+                    }
+                    let ho = if a.two_sided_eval {
+                        let mut h_diag = load_analytic_h_out_diag(&cfg, st_ref, &a.hessian_dir, l, p_name, r)?;
+                        if let Some(ref perm) = ffn_perm_opt {
+                            if matches!(p_name, "mlp_gate_proj" | "up_proj") {
+                                h_diag = perm.iter().map(|&oj| h_diag[oj]).collect();
+                            }
+                        }
+                        Some(h_diag)
+                    } else {
+                        None
+                    };
+                    Ok((wf, ho))
+                };
+                let (w_a, h_out_a) = load_w(&mut st, hf_suf, &proj, rows)?;
+                let (w_b, h_out_b) = load_w(&mut st, hf_suf_b, proj_b, rows_b)?;
+                let prepped_a = PreppedDenseMatrixF32::build(Some(&mut ops), &w_a, rows, cols, cached_plan, suh_signs, true)?;
+                let prepped_b = PreppedDenseMatrixF32::build(Some(&mut ops), &w_b, rows_b, cols, cached_plan, suh_signs, true)?;
+
+                for &code in &codes {
+                    let bp_a = bank_blob_path(&a.out_dir, l, &proj, code);
+                    let bp_b = bank_blob_path(&a.out_dir, l, proj_b, code);
+                    let need_a = !bp_a.is_file();
+                    let need_b = !bp_b.is_file();
+                    let keep_ov = match code {
+                        Fitq2Code::T1p5 => a.keep_t1p5,
+                        Fitq2Code::T2 => a.keep_t2,
+                        Fitq2Code::T2p5 => a.keep_t2p5,
+                        Fitq2Code::T3 => a.keep_t3,
+                        Fitq2Code::T3p5 => a.keep_t3p5,
+                    };
+                    if need_a && need_b {
+                        let pt0 = std::time::Instant::now();
+                        let ((res_a, abs_a, rel_a, snr_a), (res_b, abs_b, rel_b, snr_b)) =
+                            quantize_paired_matrices_fitq2_with_prepped_ldlq(
+                                &mut enc,
+                                Some(&mut ops),
+                                &prepped_a,
+                                &w_a,
+                                h_out_a.as_deref(),
+                                &prepped_b,
+                                &w_b,
+                                h_out_b.as_deref(),
+                                code,
+                                cached_plan,
+                                suh_signs,
+                                suh_bits,
+                                keep_ov,
+                                None,
+                                true,
+                            )?;
+                        let dt_half = pt0.elapsed().as_secs_f64() * 0.5;
+                        for (p_name, r_cnt, bp, res, abs_c, rel_c, snr_c) in [
+                            (proj.as_str(), rows, bp_a, res_a, abs_a, rel_a, snr_a),
+                            (proj_b, rows_b, bp_b, res_b, abs_b, rel_b, snr_b),
+                        ] {
+                            let blen = res.blob.len();
+                            let meta = json!({
+                                "layer": l,
+                                "proj": p_name,
+                                "code": code.as_str(),
+                                "rows": r_cnt,
+                                "cols": cols,
+                                "bytes": blen,
+                                "lpt_stratified": ffn_perm_opt.is_some() && matches!(p_name, "mlp_gate_proj" | "up_proj" | "down_proj"),
+                                "snr_fitq1_db": res.snr_fitq1_db,
+                                "snr_fitq2_db": res.snr_fitq2_db,
+                                "rel_err_fitq2": res.rel_err_fitq2,
+                                "two_sided_abs_cost": abs_c,
+                                "two_sided_rel_err": rel_c,
+                                "two_sided_snr_db": snr_c,
+                                "elapsed_secs": dt_half,
+                            });
+                            eprintln!(
+                                "  L{l:02} {:<15} {:4} done in {:5.1}s | H_in={:5.2} dB H_2s={:5.2} dB (err2s={:.5}) ({:.1} MiB) [paired]",
+                                p_name, code.as_str(), dt_half, res.snr_fitq2_db, snr_c, rel_c, (blen as f64) / (1024.0 * 1024.0),
+                            );
+                            tx_io.send(WriteJob {
+                                blob_path: bp,
+                                blob: res.blob,
+                                meta_path: bank_meta_path(&a.out_dir, l, p_name, code),
+                                meta_json: serde_json::to_string_pretty(&meta)?,
+                            }).map_err(|e| anyhow::anyhow!("io writer channel closed: {e}"))?;
+                            cut_count += 1;
+                            total_bytes += blen as u64;
+                        }
+                    } else {
+                        for (need, p_name, r_cnt, bp, prep, wf, ho) in [
+                            (need_a, proj.as_str(), rows, bp_a, &prepped_a, &w_a, h_out_a.as_deref()),
+                            (need_b, proj_b, rows_b, bp_b, &prepped_b, &w_b, h_out_b.as_deref()),
+                        ] {
+                            if !need {
+                                skipped_count += 1;
+                                continue;
+                            }
+                            let pt0 = std::time::Instant::now();
+                            let (res, abs_c, rel_c, snr_c) = quantize_matrix_fitq2_with_prepped_ldlq(
+                                &mut enc, Some(&mut ops), prep, wf, code, cached_plan, suh_signs, suh_bits, keep_ov, None, ho, true,
+                            )?;
+                            let dt = pt0.elapsed().as_secs_f64();
+                            let blen = res.blob.len();
+                            let meta = json!({
+                                "layer": l, "proj": p_name, "code": code.as_str(), "rows": r_cnt, "cols": cols, "bytes": blen,
+                                "lpt_stratified": ffn_perm_opt.is_some() && matches!(p_name, "mlp_gate_proj" | "up_proj" | "down_proj"),
+                                "snr_fitq1_db": res.snr_fitq1_db, "snr_fitq2_db": res.snr_fitq2_db, "rel_err_fitq2": res.rel_err_fitq2,
+                                "two_sided_abs_cost": abs_c, "two_sided_rel_err": rel_c, "two_sided_snr_db": snr_c, "elapsed_secs": dt,
+                            });
+                            eprintln!(
+                                "  L{l:02} {:<15} {:4} done in {:5.1}s | H_in={:5.2} dB H_2s={:5.2} dB (err2s={:.5}) ({:.1} MiB)",
+                                p_name, code.as_str(), dt, res.snr_fitq2_db, snr_c, rel_c, (blen as f64) / (1024.0 * 1024.0),
+                            );
+                            tx_io.send(WriteJob {
+                                blob_path: bp,
+                                blob: res.blob,
+                                meta_path: bank_meta_path(&a.out_dir, l, p_name, code),
+                                meta_json: serde_json::to_string_pretty(&meta)?,
+                            }).map_err(|e| anyhow::anyhow!("io writer channel closed: {e}"))?;
+                            cut_count += 1;
+                            total_bytes += blen as u64;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            handled.insert(proj.clone());
             let mut need_proj = false;
             for &code in &codes {
-                if !bank_blob_path(&a.out_dir, l, proj, code).is_file() {
+                if !bank_blob_path(&a.out_dir, l, &proj, code).is_file() {
                     need_proj = true;
                     break;
                 }
@@ -1201,11 +1416,7 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
             }
 
             let hf_name = format!("model.language_model.layers.{l}.{hf_suf}");
-            let bf16_raw = st.read_bf16(&hf_name, &[rows, cols])?;
-            let mut w_f32: Vec<f32> = bf16_raw
-                .iter()
-                .map(|&u| bf16::from_bits(u).to_f32())
-                .collect();
+            let mut w_f32 = st.read_f32_with_shift(&hf_name, &[rows, cols], false)?;
             if let Some(ref perm) = ffn_perm_opt {
                 match proj.as_str() {
                     "mlp_gate_proj" | "up_proj" => w_f32 = permute_rows_f32(&w_f32, rows, cols, perm),
@@ -1215,7 +1426,7 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
             }
 
             let mut h_out_opt = if a.two_sided_eval {
-                let mut ho = load_analytic_h_out_diag(&cfg, &mut st, &a.hessian_dir, l, proj, rows)?;
+                let mut ho = load_analytic_h_out_diag(&cfg, &mut st, &a.hessian_dir, l, &proj, rows)?;
                 if let Some(ref perm) = ffn_perm_opt {
                     if matches!(proj.as_str(), "mlp_gate_proj" | "up_proj") {
                         ho = perm.iter().map(|&oj| ho[oj]).collect();
@@ -1238,7 +1449,7 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
             )?;
 
             for &code in &codes {
-                let bp = bank_blob_path(&a.out_dir, l, proj, code);
+                let bp = bank_blob_path(&a.out_dir, l, &proj, code);
                 if bp.is_file() {
                     skipped_count += 1;
                     continue;
@@ -1265,17 +1476,15 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                     h_out_opt.as_deref(),
                     true,
                 )?;
-                let tmp = bp.with_extension("ftq2.tmp");
-                std::fs::write(&tmp, &res.blob)?;
-                std::fs::rename(&tmp, &bp)?;
                 let dt = pt0.elapsed().as_secs_f64();
+                let blen = res.blob.len();
                 let meta = json!({
                     "layer": l,
                     "proj": proj,
                     "code": code.as_str(),
                     "rows": rows,
                     "cols": cols,
-                    "bytes": res.blob.len(),
+                    "bytes": blen,
                     "lpt_stratified": ffn_perm_opt.is_some() && matches!(proj.as_str(), "mlp_gate_proj" | "up_proj" | "down_proj"),
                     "snr_fitq1_db": res.snr_fitq1_db,
                     "snr_fitq2_db": res.snr_fitq2_db,
@@ -1285,10 +1494,6 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                     "two_sided_snr_db": snr_2s_db,
                     "elapsed_secs": dt,
                 });
-                std::fs::write(
-                    bank_meta_path(&a.out_dir, l, proj, code),
-                    serde_json::to_string_pretty(&meta)?,
-                )?;
                 eprintln!(
                     "  L{l:02} {:<15} {:4} done in {:5.1}s | H_in={:5.2} dB H_2s={:5.2} dB (err2s={:.5}) ({:.1} MiB)",
                     proj,
@@ -1297,13 +1502,27 @@ pub fn run_glimmer_fitq2_bank_cli(a: GlimmerFitq2BankCli) -> Result<Value> {
                     res.snr_fitq2_db,
                     snr_2s_db,
                     rel_err_2s,
-                    (res.blob.len() as f64) / (1024.0 * 1024.0),
+                    (blen as f64) / (1024.0 * 1024.0),
                 );
+                tx_io.send(WriteJob {
+                    blob_path: bp,
+                    blob: res.blob,
+                    meta_path: bank_meta_path(&a.out_dir, l, &proj, code),
+                    meta_json: serde_json::to_string_pretty(&meta)?,
+                }).map_err(|e| anyhow::anyhow!("io writer channel closed: {e}"))?;
                 cut_count += 1;
-                total_bytes += res.blob.len() as u64;
+                total_bytes += blen as u64;
             }
             let _ = h_out_opt.take();
         }
+        Ok(())
+        })();
+        drop(tx_io);
+        let io_res = io_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("background disk writer thread panicked"))?;
+        io_res?;
+        loop_res?;
     }
 
     Ok(json!({

@@ -24,6 +24,7 @@ struct SplitParams {
     float centre, unit;
     int has_cend;
     int skip_fine;
+    int step_shift;
 };
 
 
@@ -461,7 +462,7 @@ inline void pmsplit_fast_impl(
     constexpr mem_flags BUF_BAR = ONCHIP_BUF ? mem_flags::mem_threadgroup : mem_flags::mem_device;
     constexpr mem_flags BUF_TG_BAR = ONCHIP_BUF ? mem_flags::mem_threadgroup : (mem_flags::mem_device | mem_flags::mem_threadgroup);
     device uint* bt_tbl = bt_all;
-    device const float* xs = X + ulong(b) * ulong(n) * 4ul;
+    device const float* xs = X + ulong(b) * ulong(p.step_shift > 0 ? 64 : n) * 4ul;
 
     const int st = cstart[b];
     const int en = p.has_cend ? cend[b] : -1;
@@ -469,7 +470,7 @@ inline void pmsplit_fast_impl(
     const int T_main = fused_close ? (n - 4) : n;
 
     if (tid == 0) {
-        status_out[b] = 0;
+        // Host zero-initializes status_out before dispatch so non-zero errors stay sticky across multi-step LDLQ.
         bG[0] = uint(st) & p.maskG;
         bM[0] = 0.0f;
         atomic_store_explicit(&sci[0], 1u, memory_order_relaxed);
@@ -494,7 +495,8 @@ inline void pmsplit_fast_impl(
                 const int cv = tid & 31;
                 float best_e = QINF;
                 if (cv <= cmax) {
-                    const float xv = xs[4 * t + v];
+                    const int xt = (p.step_shift > 0) ? ((t + p.step_shift) & 63) : t;
+                    const float xv = xs[4 * xt + v];
                     const int base_q = p.sc * cv;
                     for (int f = 0; f < nf; f++) {
                         const float e = lane_err_q(xv, base_q + p.delta * f, p.centre, p.unit);
@@ -519,7 +521,8 @@ inline void pmsplit_fast_impl(
             const int cv = tid & 63;
             float best_e = QINF;
             if (cv <= cmax) {
-                const float xv = xs[4 * t + v];
+                const int xt = (p.step_shift > 0) ? ((t + p.step_shift) & 63) : t;
+                const float xv = xs[4 * xt + v];
                 const int base_q = p.sc * cv;
                 for (int f = 0; f < nf; f++) {
                     const float e = lane_err_q(xv, base_q + p.delta * f, p.centre, p.unit);
@@ -1578,7 +1581,8 @@ inline void pmsplit_fast_impl(
                 const int cv = idx & 31;
                 float best_e = QINF;
                 if (cv <= cmax) {
-                    const float xv = xs[4 * (t0 + r) + v];
+                    const int xt = (p.step_shift > 0) ? ((t0 + r + p.step_shift) & 63) : (t0 + r);
+                    const float xv = xs[4 * xt + v];
                     const int base_q = p.sc * cv;
                     for (int f = 0; f < nf; f++) {
                         const float e = lane_err_q(xv, base_q + p.delta * f, p.centre, p.unit);
@@ -1598,7 +1602,8 @@ inline void pmsplit_fast_impl(
                 const int cv = idx & 63;
                 float best_e = QINF;
                 if (cv <= cmax) {
-                    const float xv = xs[4 * (t0 + r) + v];
+                    const int xt = (p.step_shift > 0) ? ((t0 + r + p.step_shift) & 63) : (t0 + r);
+                    const float xv = xs[4 * xt + v];
                     const int base_q = p.sc * cv;
                     for (int f = 0; f < nf; f++) {
                         const float e = lane_err_q(xv, base_q + p.delta * f, p.centre, p.unit);
@@ -1674,7 +1679,6 @@ inline void pmsplit_fast_impl(
                         g = ((g << KSC) | uint(syms_out[t])) & p.maskG;
                         us_out[t] = g;
                     }
-                    status_out[b] = 0;
                     atomic_store_explicit(&sci[4], 0u, memory_order_relaxed);
                 }
             }
@@ -1694,7 +1698,6 @@ inline void pmsplit_fast_impl(
                 g = ((g << KSC) | uint(syms_out[t])) & p.maskG;
                 us_out[t] = g;
             }
-            status_out[b] = 0;
         }
         threadgroup_barrier(BUF_BAR);
     }
@@ -1716,7 +1719,8 @@ inline void pmsplit_fast_impl(
         uint f_pack = 0u;
         for (int v = 0; v < 4; v++) {
             const int cv = int((c >> (8 * v)) & 0xFFu);
-            const float xv = xs[4 * t + v];
+            const int xt = (p.step_shift > 0) ? ((t + p.step_shift) & 63) : t;
+            const float xv = xs[4 * xt + v];
             const int base_q = p.sc * cv;
             float best_e = QINF;
             int best_f = 0;
@@ -1901,5 +1905,216 @@ kernel void pmsplit_fast_q2_k6_128(
         if (cur_b >= p.B) break;
         pmsplit_fast_impl<true, 6, true, 128u, FastSmemQ2_128, threadgroup ulong*, threadgroup uint*, threadgroup uchar*>(sm, sm.buf, spill, X, cstart, cend, bt_my, states_out, status_out, p, cur_b, int(tid_u), wid, lane);
         threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    }
+}
+
+struct SplitExtractOvParams {
+    uint n_tiles;
+    uint n_steps;
+    uint warm_step;
+    uint k_s_c;
+    uint mask_g;
+};
+
+kernel void fitq2_extract_ov_split(
+    device const long* states_p1      [[buffer(0)]],
+    device int* ov_out                [[buffer(1)]],
+    device int* wq                    [[buffer(2)]],
+    device int* status_p2             [[buffer(3)]],
+    constant SplitExtractOvParams& p  [[buffer(4)]],
+    uint tid                          [[thread_position_in_grid]]
+) {
+    if (tid == 0u) {
+        wq[0] = 0;
+    }
+    if (tid < p.n_tiles) {
+        uint s = uint(ulong(states_p1[ulong(tid) * ulong(p.n_steps) + ulong(p.warm_step)]));
+        ov_out[tid] = int((s >> p.k_s_c) & p.mask_g);
+    }
+}
+
+struct PackSplitParams {
+    uint n_tiles;
+    uint tw;
+    uint is_t3p5;
+    uint K0[4];
+    float centre;
+    float unit;
+};
+
+// GPU MSB-ring coarse packing + planar f2 fine packing + Zero-LDS SWAR decode (T1p5 & T3p5).
+kernel void fitq2_pack_and_decode_split(
+    device const long* states_p2 [[buffer(0)]],
+    device uint* out_words       [[buffer(1)]],
+    device float* out_dec        [[buffer(2)]],
+    constant PackSplitParams& p  [[buffer(3)]],
+    uint b                       [[thread_position_in_grid]]
+) {
+    if (b >= p.n_tiles) return;
+    device const long* st_tile = states_p2 + ulong(b) * 64ul;
+    device uint* dst_w = out_words + ulong(b) * ulong(p.tw);
+    device float* dst_d = out_dec + ulong(b) * 256ul;
+
+    uint syms_c[64];
+    uint x_c_arr[64];
+    uint f_pack[64];
+    for (uint t = 0u; t < 64u; ++t) {
+        ulong raw = ulong(st_tile[t]);
+        uint xc = uint(raw & 0x00FFFFFFul);
+        x_c_arr[t] = xc;
+        syms_c[t] = xc & 63u;
+        f_pack[t] = uint((raw >> 32) & 0xFFFFul);
+    }
+
+    // Pack 12 coarse MSB-first ring u32 words (k_s = 6).
+    for (uint w = 0u; w < 12u; ++w) {
+        ulong acc = 0ul;
+        int t0 = int((32u * w) / 6u);
+        int t1 = min(int((32u * w + 31u) / 6u + 1u), 64);
+        for (int t = t0; t < t1; ++t) {
+            ulong sym = ulong(syms_c[t]) & 63ul;
+            int sh = int(32u * (w + 1u)) - int((uint(t) + 1u) * 6u);
+            if (sh >= 0) {
+                acc |= (sym << uint(sh));
+            } else {
+                acc |= (sym >> uint(-sh));
+            }
+        }
+        dst_w[w] = uint(acc & 0xFFFFFFFFul);
+    }
+
+    if (p.is_t3p5 != 0u) {
+        uint wf[16];
+        for (uint g = 0u; g < 16u; ++g) {
+            uint word = 0u;
+            for (uint s = 0u; s < 4u; ++s) {
+                uint fp = f_pack[g * 4u + s];
+                uint lanes = (fp & 0x3u)
+                    | (((fp >> 4u) & 0x3u) << 8u)
+                    | (((fp >> 8u) & 0x3u) << 16u)
+                    | (((fp >> 12u) & 0x3u) << 24u);
+                word |= (lanes << (2u * s));
+            }
+            wf[g] = word;
+            dst_w[12u + g] = word;
+        }
+        for (uint t = 0u; t < 64u; ++t) {
+            uint a = x_c_arr[t] * p.K0[t & 3u];
+            uint c = (a & 0x0F0F0F0Fu) + ((a >> 4u) & 0x0F0F0F0Fu);
+            uint f = (wf[t >> 2u] >> (2u * (t & 3u))) & 0x03030303u;
+            uint packed = c + (f << 2u);
+            for (uint v = 0u; v < 4u; ++v) {
+                float q = float((packed >> (8u * v)) & 0xFFu);
+                dst_d[t * 4u + v] = (q - p.centre) * p.unit;
+            }
+        }
+    } else {
+        for (uint t = 0u; t < 64u; ++t) {
+            uint a = x_c_arr[t] * p.K0[t & 3u];
+            uint packed = (a & 0x0F0F0F0Fu) + ((a >> 4u) & 0x0F0F0F0Fu);
+            for (uint v = 0u; v < 4u; ++v) {
+                float q = float((packed >> (8u * v)) & 0xFFu);
+                dst_d[t * 4u + v] = (q - p.centre) * p.unit;
+            }
+        }
+    }
+}
+
+struct ExpTileMeta {
+    uint exp_id;
+    uint r_tile_in_exp;
+    uint row0_global;
+    uint blk_idx;
+    uint tw_exp_base;
+    uint m_exp_base;
+};
+
+struct ExpPackParams {
+    uint total_tiles;
+    uint cols;
+    uint step;
+    uint is_blk128;
+};
+
+// T2.3 GPU-resident expert LDLQ step pack for split-trellis (T1p5 / T3p5).
+kernel void fitq2_exp_pack_16col(
+    device const float* w_cur       [[buffer(0)]],
+    device const float* inv_s_row   [[buffer(1)]],
+    device const ExpTileMeta* meta  [[buffer(2)]],
+    device float* x_out             [[buffer(3)]],
+    device int* wq                  [[buffer(4)]],
+    device int* status_p1           [[buffer(5)]],
+    constant ExpPackParams& p       [[buffer(6)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]]
+) {
+    if (tgid == 0u && tid == 0u) wq[0] = 0;
+    if (tgid >= p.total_tiles) return;
+    ExpTileMeta m = meta[tgid];
+    uint c0 = p.is_blk128 ? (m.blk_idx * 128u + p.step * 16u) : (p.step * 16u);
+    uint lr = tid >> 4u;
+    uint lc = tid & 15u;
+    uint row = m.row0_global + lr;
+    x_out[ulong(tgid) * 256ul + ulong(tid)] =
+        w_cur[ulong(row) * ulong(p.cols) + ulong(c0 + lc)] * inv_s_row[row];
+}
+
+struct ExpObsParams {
+    uint total_tiles;
+    uint cols;
+    uint tc;
+    uint tw;
+    uint step;
+    uint is_blk128;
+    uint m_rel_off;
+    uint m_blk_stride;
+    uint rest;
+};
+
+// T2.3 GPU-resident expert LDLQ scatter + OBS rank-16 update for split-trellis (T1p5 / T3p5).
+kernel void fitq2_exp_scatter_obs(
+    device const uint* words_in     [[buffer(0)]],
+    device const float* dec_in      [[buffer(1)]],
+    device const float* s_row       [[buffer(2)]],
+    device const ExpTileMeta* meta  [[buffer(3)]],
+    device const float* m_all       [[buffer(4)]],
+    device uint* tile_words_all     [[buffer(5)]],
+    device float* q_rot             [[buffer(6)]],
+    device float* w_cur             [[buffer(7)]],
+    constant ExpObsParams& p        [[buffer(8)]],
+    uint tgid                       [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]]
+) {
+    if (tgid >= p.total_tiles) return;
+    ExpTileMeta m = meta[tgid];
+    uint c_tile = p.is_blk128 ? (m.blk_idx * 8u + p.step) : p.step;
+    uint c0 = c_tile * 16u;
+    if (tid < p.tw) {
+        ulong dst_w = ulong(m.tw_exp_base)
+            + ulong(m.r_tile_in_exp * p.tc + c_tile) * ulong(p.tw)
+            + ulong(tid);
+        tile_words_all[dst_w] = words_in[ulong(tgid) * ulong(p.tw) + ulong(tid)];
+    }
+    threadgroup float err16[16][16];
+    uint lr = tid >> 4u;
+    uint lc = tid & 15u;
+    uint row = m.row0_global + lr;
+    float qv = dec_in[ulong(tgid) * 256ul + ulong(tid)] * s_row[row];
+    ulong w_idx = ulong(row) * ulong(p.cols) + ulong(c0 + lc);
+    q_rot[w_idx] = qv;
+    err16[lr][lc] = w_cur[w_idx] - qv;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (p.rest > 0u) {
+        ulong m_base = ulong(m.m_exp_base)
+            + (p.is_blk128 ? ulong(m.blk_idx) * ulong(p.m_blk_stride) : 0ul)
+            + ulong(p.m_rel_off);
+        ulong row_off = ulong(row) * ulong(p.cols) + ulong(c0 + 16u);
+        for (uint j = lc; j < p.rest; j += 16u) {
+            float acc = 0.0f;
+            for (uint k = 0u; k < 16u; ++k) {
+                acc = fma(err16[lr][k], m_all[m_base + ulong(k) * ulong(p.rest) + ulong(j)], acc);
+            }
+            w_cur[row_off + ulong(j)] -= acc;
+        }
     }
 }
