@@ -101,6 +101,9 @@ pub struct Dflash2SitCli {
     /// Freeze the entire transformer trunk bit-identically and train only CandidateSelector (hidden_projection + pred/succ codebooks)
     #[arg(long, default_value_t = false)]
     pub train_selector_only: bool,
+    /// With `--train-selector-only`, keep both 262K codebooks frozen in BF16 and train only `hidden_projection.weight` (zero OOV basis drift)
+    #[arg(long, default_value_t = false)]
+    pub freeze_codebooks: bool,
     /// The rows to learn from
     #[arg(long, default_value = "train")]
     pub train_split: String,
@@ -131,9 +134,15 @@ pub struct Dflash2SitCli {
     pub crowd: f32,
     #[arg(long, default_value_t = 2e-4)]
     pub lr: f32,
-    /// AdamW weight decay (default 0.0 for LoRA; e.g. 0.01 for `--train-full`)
+    /// AdamW weight decay toward 0 on dense matrices (default 0.0 for LoRA; e.g. 0.01 for `--train-full`)
     #[arg(long, default_value_t = 0.0)]
     pub weight_decay: f32,
+    /// L2-SP prior anchor `l2_sp * (w - w0)` toward initial pretrained weights (prevents basis drift vs cold codebook rows)
+    #[arg(long, default_value_t = 0.0)]
+    pub l2_sp: f32,
+    /// Relative learning-rate scale `(0..=1]` applied to sparse codebooks when unfrozen under `--train-selector-only`
+    #[arg(long, default_value_t = 1.0)]
+    pub cb_lr_scale: f32,
     #[arg(long, default_value_t = 50)]
     pub warmup: usize,
     #[arg(long, default_value_t = 1.0)]
@@ -250,19 +259,28 @@ fn is_train_full_checkpoint(path: &Path) -> Result<bool> {
     Ok(!has_lora && has_full)
 }
 
-fn is_selector_only_checkpoint(path: &Path) -> Result<bool> {
+fn selector_only_checkpoint_flags(path: &Path) -> Result<(bool, bool)> {
     let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let (_, md) = SafeTensors::read_metadata(&raw)?;
-    if let Some(meta) = md.metadata() {
-        if let Some(v) = meta.get("train_selector_only") {
-            return Ok(v == "true");
-        }
-    }
     let st = SafeTensors::deserialize(&raw)?;
     let has_lora = st.names().iter().any(|n| n.ends_with(".lora_A"));
     let has_full = st.names().iter().any(|n| n.ends_with(".self_attn.q_proj.weight"));
+    let has_hp = st.names().iter().any(|n| *n == "candidate_selector.hidden_projection.weight");
     let has_cb = st.names().iter().any(|n| *n == "candidate_selector.predecessor_codebook");
-    Ok(!has_lora && !has_full && has_cb)
+    if let Some(meta) = md.metadata() {
+        if let Some(v) = meta.get("train_selector_only") {
+            let sel = v == "true";
+            let freeze_cb = meta
+                .get("freeze_codebooks")
+                .map(|f| f == "true")
+                .unwrap_or(sel && !has_cb);
+            return Ok((sel, freeze_cb));
+        }
+    }
+    if !has_lora && !has_full && (has_cb || has_hp) {
+        return Ok((true, !has_cb));
+    }
+    Ok((false, false))
 }
 
 fn open(
@@ -270,6 +288,7 @@ fn open(
     rank: usize,
     train_full: bool,
     train_selector_only: bool,
+    freeze_codebooks: bool,
     seed: u64,
     span: usize,
     blocks: usize,
@@ -309,6 +328,7 @@ fn open(
         rank: if train_full || train_selector_only { 0 } else { rank },
         train_full,
         train_selector_only,
+        freeze_codebooks,
         orig_config_json,
         max_l,
         max_m: blocks.max(EVAL_BLOCKS),
@@ -346,7 +366,9 @@ fn open(
     eprintln!(
         "dflash2: {} | mode {} | head_vocab {}/{} | cooperative matrices {} | {:.1} GiB held | loaded in {:.0}s | {} rows",
         rt.device_name(),
-        if train_selector_only {
+        if train_selector_only && freeze_codebooks {
+            "train-selector-only(freeze-cb)"
+        } else if train_selector_only {
             "train-selector-only"
         } else if train_full {
             "train-full"
@@ -428,7 +450,7 @@ fn replay(b: &Bench, o: &EvalOpts, trees: &[(String, TreeOpts)], dump: Option<&P
 
 /// Draft from every position of the split's turns, then walk each turn as decode does: anchor, land, move on.
 fn replay_one(b: &Bench, o: &EvalOpts, trees: &[(String, TreeOpts)], dump: Option<&Path>, every: Option<&Path>) -> Result<Value> {
-    let live_books = if b.model.train_selector_only {
+    let live_books = if b.model.train_selector_only && !b.model.freeze_codebooks {
         Some(b.model.live_codebooks(&b.rt)?)
     } else {
         None
@@ -550,17 +572,22 @@ fn tally(w: &Window, st: &Stats, slots: &mut [[f64; 8]]) {
 
 pub fn run_dflash2_eval_cli(a: Dflash2EvalCli) -> Result<Value> {
     let train_full = a.common.adapter.as_deref().map(is_train_full_checkpoint).transpose()?.unwrap_or(false);
-    let train_selector_only = if train_full {
-        false
+    let (train_selector_only, freeze_codebooks) = if train_full {
+        (false, false)
     } else {
-        a.common.adapter.as_deref().map(is_selector_only_checkpoint).transpose()?.unwrap_or(false)
+        a.common
+            .adapter
+            .as_deref()
+            .map(selector_only_checkpoint_flags)
+            .transpose()?
+            .unwrap_or((false, false))
     };
     let rank = if train_full || train_selector_only {
         0
     } else {
         a.common.adapter.as_deref().map(rank_of).transpose()?.unwrap_or(0)
     };
-    let b = open(&a.common, rank, train_full, train_selector_only, 1, EVAL_BLOCKS, EVAL_BLOCKS)?;
+    let b = open(&a.common, rank, train_full, train_selector_only, freeze_codebooks, 1, EVAL_BLOCKS, EVAL_BLOCKS)?;
     if let Some(p) = &a.common.adapter {
         b.model.set_params(&b.rt, &flat_from(&b.model, p)?.0)?;
     }
@@ -612,6 +639,7 @@ fn save(b: &Bench, dir: &Path, step: usize) -> Result<PathBuf> {
         ("rank".to_string(), b.model.rank.to_string()),
         ("train_full".to_string(), b.model.train_full.to_string()),
         ("train_selector_only".to_string(), b.model.train_selector_only.to_string()),
+        ("freeze_codebooks".to_string(), b.model.freeze_codebooks.to_string()),
     ]);
     let prefix = if b.model.train_selector_only {
         "selector"
@@ -638,6 +666,7 @@ fn save(b: &Bench, dir: &Path, step: usize) -> Result<PathBuf> {
             "adapter": p.file_name().unwrap().to_string_lossy(),
             "train_full": b.model.train_full,
             "train_selector_only": b.model.train_selector_only,
+            "freeze_codebooks": b.model.freeze_codebooks,
         })
         .to_string(),
     )?;
@@ -651,12 +680,21 @@ pub fn run_dflash2_sit_cli(a: Dflash2SitCli) -> Result<Value> {
     if a.train_full && a.train_selector_only {
         bail!("--train-full and --train-selector-only are mutually exclusive");
     }
+    if a.freeze_codebooks && !a.train_selector_only {
+        bail!("--freeze-codebooks requires --train-selector-only");
+    }
+    if !(0.0..).contains(&a.l2_sp) || !a.l2_sp.is_finite() {
+        bail!("--l2-sp must be finite and >= 0.0");
+    }
+    if !(a.cb_lr_scale > 0.0 && a.cb_lr_scale <= 1.0 && a.cb_lr_scale.is_finite()) {
+        bail!("--cb-lr-scale must be in (0.0, 1.0]");
+    }
     if a.train_selector_only && a.sel_ce == 0.0 && a.sel_tv == 0.0 && a.edge == 0.0 {
         bail!("--train-selector-only requires at least one of --sel-ce, --sel-tv, or --edge > 0");
     }
     std::fs::create_dir_all(&a.out)?;
     let eff_rank = if a.train_full || a.train_selector_only { 0 } else { a.rank };
-    let b = open(&a.common, eff_rank, a.train_full, a.train_selector_only, a.seed, a.span, a.anchors)?;
+    let b = open(&a.common, eff_rank, a.train_full, a.train_selector_only, a.freeze_codebooks, a.seed, a.span, a.anchors)?;
     let mut first = 0;
     if a.resume {
         let last: Value = serde_json::from_str(&std::fs::read_to_string(a.out.join("last.json"))?)?;
@@ -706,6 +744,9 @@ pub fn run_dflash2_sit_cli(a: Dflash2SitCli) -> Result<Value> {
         "step": first,
         "train_full": a.train_full,
         "train_selector_only": a.train_selector_only,
+        "freeze_codebooks": a.freeze_codebooks,
+        "l2_sp": a.l2_sp,
+        "cb_lr_scale": a.cb_lr_scale,
         "head_vocab": b.model.head_vocab,
         "train_rows": sampler.rows.len(),
         "train_tokens": sampler.len(),
@@ -773,7 +814,15 @@ pub fn run_dflash2_sit_cli(a: Dflash2SitCli) -> Result<Value> {
             gn_sum += gn;
             logged_steps += 1;
             let scale = (a.clip / gn.max(1e-12)).min(1.0) / a.accum as f64;
-            b.model.adamw(&b.rt, step, lr_at(&a, step), a.weight_decay, scale as f32)?;
+            b.model.adamw_anchored(
+                &b.rt,
+                step,
+                lr_at(&a, step),
+                a.weight_decay,
+                a.l2_sp,
+                a.cb_lr_scale,
+                scale as f32,
+            )?;
             let n = step + 1;
             b.model.average(&b.rt, a.average.min((n - first) as f32 / ((n - first) as f32 + 10.0)))?;
             if (a.log_every > 0 && n % a.log_every == 0) || n == a.steps {

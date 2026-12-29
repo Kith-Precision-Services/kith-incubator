@@ -443,12 +443,32 @@ impl Row {
                 bail!("{}: topk_ids[{idx}] = {tid} >= vocab {vocab}", p.display());
             }
         }
-        for (ti, t) in m.turns.iter().enumerate() {
+        let mut turns = m.turns;
+        if turns.is_empty() {
+            let scan_end = ids.len().min(cap + 1);
+            let mut idx = m.p0.min(scan_end);
+            while idx < scan_end {
+                while idx < scan_end && !mask[idx] {
+                    idx += 1;
+                }
+                if idx >= cap {
+                    break;
+                }
+                let start = idx;
+                while idx < scan_end && mask[idx] {
+                    idx += 1;
+                }
+                if idx > start + 1 {
+                    turns.push(Turn { start, end: idx, seed: None });
+                }
+            }
+        }
+        for (ti, t) in turns.iter().enumerate() {
             if t.start > t.end {
                 bail!("{}: turn[{ti}] has start {} > end {}", p.display(), t.start, t.end);
             }
         }
-        Ok(Row { taps, ctx, ids, mask, top_ids, top_p, p0: m.p0, cap, tap_start: m.tap_start, turns: m.turns, walk: m.walk, split: m.split, batch, k, map })
+        Ok(Row { taps, ctx, ids, mask, top_ids, top_p, p0: m.p0, cap, tap_start: m.tap_start, turns, walk: m.walk, split: m.split, batch, k, map })
     }
 
     /// Target distribution for the token at `pos` (after `pos - 1`): top-k ids and nucleus-cut, renormalised mass.

@@ -667,6 +667,7 @@ fn train_full_with_d2t_and_norms_matches_finite_diff_and_lowers_loss() -> Result
             rank: 0,
             train_full: true,
             train_selector_only: false,
+            freeze_codebooks: false,
             orig_config_json: None,
             max_l: 32,
             max_m: 4,
@@ -846,6 +847,7 @@ fn train_full_excludes_1d_rmsnorms_from_weight_decay_and_caps_max_k() -> Result<
             rank: 0,
             train_full: true,
             train_selector_only: false,
+            freeze_codebooks: false,
             orig_config_json: None,
             max_l: 16,
             max_m: 2,
@@ -863,6 +865,7 @@ fn train_full_excludes_1d_rmsnorms_from_weight_decay_and_caps_max_k() -> Result<
             rank: 0,
             train_full: true,
             train_selector_only: false,
+            freeze_codebooks: false,
             orig_config_json: None,
             max_l: 16,
             max_m: 2,
@@ -881,6 +884,7 @@ fn train_full_excludes_1d_rmsnorms_from_weight_decay_and_caps_max_k() -> Result<
             rank: 0,
             train_full: true,
             train_selector_only: false,
+            freeze_codebooks: false,
             orig_config_json: None,
             max_l: 16,
             max_m: 2,
@@ -1122,7 +1126,7 @@ fn fp16_loss_scale_eliminates_32k_vocab_backward_underflow_and_preserves_nan() -
                 &rt,
                 sh.clone(),
                 &mut src,
-                DrafterOpts { rank: 0, train_full: true, train_selector_only: false, orig_config_json: None, max_l: 32, max_m: 4, max_k: 6, projected: false, d2t: None },
+                DrafterOpts { rank: 0, train_full: true, train_selector_only: false, freeze_codebooks: false, orig_config_json: None, max_l: 32, max_m: 4, max_k: 6, projected: false, d2t: None },
             )?;
             let mut w = made_window(&sh, 101);
             for x in &mut w.wt {
@@ -1179,6 +1183,7 @@ fn gpu_matches_cpu_and_finite_diff_causal() -> Result<()> {
             rank: 0,
             train_full: true,
             train_selector_only: false,
+            freeze_codebooks: false,
             orig_config_json: None,
             max_l: 32,
             max_m: 4,
@@ -1250,6 +1255,7 @@ fn gpu_matches_cpu_and_finite_diff_selector_only() -> Result<()> {
                 rank: 0,
                 train_full: false,
                 train_selector_only: true,
+                freeze_codebooks: false,
                 orig_config_json: Some(custom_cfg.clone()),
                 max_l: 32,
                 max_m: 4,
@@ -1412,5 +1418,65 @@ fn gpu_matches_cpu_and_finite_diff_selector_only() -> Result<()> {
         assert_eq!(exp_pred, live_cb.pred, "exported pred codebook != live_codebooks");
         assert_eq!(exp_succ, live_cb.succ, "exported succ codebook != live_codebooks");
     }
+    Ok(())
+}
+
+#[test]
+fn selector_only_freeze_codebooks_and_l2_sp_anchor() -> Result<()> {
+    let Some(mut rt) = device() else { return Ok(()) };
+    rt.cm = false;
+    rt.cm_f16 = false;
+    let mut shape = tiny();
+    shape.is_causal = true;
+    let mut src = Made::new(173);
+    let m = Drafter::new_with_opts(
+        &rt,
+        shape.clone(),
+        &mut src,
+        DrafterOpts {
+            rank: 0,
+            train_full: false,
+            train_selector_only: true,
+            freeze_codebooks: true,
+            orig_config_json: None,
+            max_l: 32,
+            max_m: 4,
+            max_k: 6,
+            projected: false,
+            d2t: None,
+        },
+    )?;
+    assert_eq!(
+        m.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        vec!["candidate_selector.hidden_projection.weight"]
+    );
+    let w0 = m.get_params(&rt)?;
+    // Zero gradient with l2_sp > 0 and wd == 0 keeps w == w0 bit-identically (unlike zero-origin wd).
+    m.zero_grad(&rt)?;
+    m.adamw_anchored(&rt, 0, 1e-2, 0.0, 0.5, 0.1, 1.0)?;
+    assert_eq!(m.get_params(&rt)?, w0);
+
+    // Perturb w away from w0; with zero gradient and l2_sp > 0, AdamW pulls w strictly back toward w0.
+    let perturbed: Vec<f32> = w0.iter().map(|x| x + 0.25).collect();
+    m.set_params(&rt, &perturbed)?;
+    m.zero_grad(&rt)?;
+    m.adamw_anchored(&rt, 1, 1e-2, 0.0, 0.5, 0.1, 1.0)?;
+    let pulled = m.get_params(&rt)?;
+    let n_hp = m.params[0].rows * m.params[0].cols;
+    for i in 0..n_hp {
+        assert!(pulled[i] < perturbed[i] && pulled[i] > w0[i]);
+    }
+
+    // One supervised step lowers selector loss while keeping frozen BF16 codebooks bit-identical on export.
+    let w = made_window(&shape, 179);
+    let mix = LossMix { ce: 0.0, tv: 0.0, sel_ce: 1.0, sel_tv: 0.0, edge: 0.5, sigma: 1.25, reach: 0.0 };
+    m.set_params(&rt, &w0)?;
+    m.zero_grad(&rt)?;
+    let st0 = m.learn(&rt, &w, mix, 31)?;
+    m.adamw_anchored(&rt, 2, 5e-3, 0.0, 0.05, 1.0, 1.0)?;
+    let st1 = m.learn(&rt, &w, mix, 31)?;
+    let ce0: f32 = st0.sel.iter().zip(&w.wt).map(|(s, wt)| s[0] * wt).sum();
+    let ce1: f32 = st1.sel.iter().zip(&w.wt).map(|(s, wt)| s[0] * wt).sum();
+    assert!(ce1 < ce0, "freeze_codebooks selector CE did not drop: {ce0} -> {ce1}");
     Ok(())
 }

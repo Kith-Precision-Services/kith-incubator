@@ -415,6 +415,7 @@ pub struct DrafterOpts {
     pub rank: usize,
     pub train_full: bool,
     pub train_selector_only: bool,
+    pub freeze_codebooks: bool,
     pub orig_config_json: Option<String>,
     pub max_l: usize,
     pub max_m: usize,
@@ -634,12 +635,15 @@ pub struct Drafter {
     pub rank: usize,
     pub train_full: bool,
     pub train_selector_only: bool,
+    pub freeze_codebooks: bool,
     pub d2t: Option<D2tMap>,
     pub head_vocab: usize,
     pub params: Vec<Param>,
     pub n_params: usize,
     pub n_wd_params: usize,
+    pub n_anchor_params: usize,
     pub p: T,
+    p0: T,
     g: T,
     am: T,
     av: T,
@@ -738,6 +742,7 @@ impl Drafter {
                 rank,
                 train_full: false,
                 train_selector_only: false,
+                freeze_codebooks: false,
                 orig_config_json: None,
                 max_l,
                 max_m,
@@ -761,8 +766,13 @@ impl Drafter {
         if opts.train_selector_only && shape.sel_rank == 0 {
             bail!("train_selector_only requires selector_rank > 0 in model config");
         }
+        if opts.freeze_codebooks && !opts.train_selector_only {
+            bail!("freeze_codebooks requires --train-selector-only");
+        }
         let train_full = opts.train_full;
         let train_selector_only = opts.train_selector_only;
+        let freeze_codebooks = opts.freeze_codebooks;
+        let train_codebooks = train_selector_only && !freeze_codebooks;
         let rank = if train_full || train_selector_only { 0 } else { opts.rank };
         let (max_l, max_m, max_k, projected) = (opts.max_l, opts.max_m, opts.max_k, opts.projected);
         if max_k == 0 || max_k > 256 {
@@ -805,10 +815,11 @@ impl Drafter {
             push_param(&mut params, &mut off, "candidate_selector.hidden_projection.weight".into(), shape.sel_rank, d);
         }
         let n_wd_params = off;
-        if train_selector_only {
+        if train_codebooks {
             push_param(&mut params, &mut off, "candidate_selector.predecessor_codebook".into(), shape.v, shape.sel_rank);
             push_param(&mut params, &mut off, "candidate_selector.successor_codebook".into(), head_vocab, shape.sel_rank);
         }
+        let n_anchor_params = off;
         if train_full {
             if !projected {
                 push_param(&mut params, &mut off, "hidden_norm.weight".into(), 1, d);
@@ -821,6 +832,7 @@ impl Drafter {
         }
         let n_params = off.max(64);
         let p = rt.zeros(n_params)?;
+        let p0 = rt.zeros(n_params)?;
         let g = rt.zeros(n_params)?;
         let am = rt.zeros(n_params)?;
         let av = rt.zeros(n_params)?;
@@ -960,7 +972,7 @@ impl Drafter {
         let fnorm = norm_param(src, &mut export_extras, "norm.weight", train_full)?;
         let mut succ_base_bf16: Option<Vec<u16>> = None;
         let (pred, succ, d_pred, d_succ) = if has_sel {
-            if train_selector_only {
+            if train_codebooks {
                 let pred_f32 = src.f32("candidate_selector.predecessor_codebook", &[shape.v, shape.sel_rank])?;
                 let pq = find("candidate_selector.predecessor_codebook");
                 let (pw, pg) = (view(&p, pq), view(&g, pq));
@@ -984,7 +996,7 @@ impl Drafter {
             } else {
                 let pred_raw = src.bf16("candidate_selector.predecessor_codebook", &[shape.v, shape.sel_rank])?;
                 let succ_full = src.bf16("candidate_selector.successor_codebook", &[shape.v, shape.sel_rank])?;
-                if train_full {
+                if train_full || (train_selector_only && freeze_codebooks) {
                     export_extras.push(("candidate_selector.predecessor_codebook".into(), vec![shape.v, shape.sel_rank], pred_raw.clone()));
                     export_extras.push(("candidate_selector.successor_codebook".into(), vec![shape.v, shape.sel_rank], succ_full.clone()));
                 }
@@ -1077,9 +1089,9 @@ impl Drafter {
             st: rt.f32s(t * 4)?,
             st2: rt.f32s(t * 4)?,
             dhp: rt.f32s(t * sel_r.max(shape.sel_k))?,
-            sd_out: rt.f32s(if train_selector_only { t * shape.sel_k } else { 1 })?,
-            dpred_row: rt.f32s(if train_selector_only { t * sel_r } else { 1 })?,
-            gate_row: rt.f32s(if train_selector_only { t * sel_r } else { 1 })?,
+            sd_out: rt.f32s(if train_codebooks { t * shape.sel_k } else { 1 })?,
+            dpred_row: rt.f32s(if train_codebooks { t * sel_r } else { 1 })?,
+            gate_row: rt.f32s(if train_codebooks { t * sel_r } else { 1 })?,
             rinv: rt.f32s(lt)?,
             gx: rt.f32s(t * d)?,
             dhf: rt.f32s(t * d)?,
@@ -1103,18 +1115,23 @@ impl Drafter {
             u: rt.f32s(2 * (lt * rank.max(1)).next_multiple_of(64))?,
             norm: rt.f32s(4096)?,
         };
+        let init_flat: Vec<f32> = rt.download(&p, n_params)?;
+        rt.upload(&p0, &init_flat)?;
         rt.wait()?;
         Ok(Drafter {
             shape,
             rank,
             train_full,
             train_selector_only,
+            freeze_codebooks,
             d2t,
             head_vocab,
             params,
             n_params,
             n_wd_params,
+            n_anchor_params,
             p,
+            p0,
             g,
             am,
             av,
@@ -1424,9 +1441,10 @@ impl Drafter {
         let head_grad = grad && !self.train_selector_only;
         rt.run(Sh::Loss, &[head_grad as u32], &[&s.z, &s.ti, &s.tp, &s.wt, &s.st], &[self.head_vocab as u32, k as u32, f(mix.ce), f(mix.tv)], [t as u32, 1, 1])?;
         if self.has_selector() {
+            let cb_f32 = (self.train_selector_only && !self.freeze_codebooks) as u32;
             rt.run(
                 Sh::Sel,
-                &[grad as u32, self.train_selector_only as u32],
+                &[grad as u32, cb_f32],
                 &[&s.ci, &s.cv, &s.hp, &self.pred, &self.succ, &s.par, &s.ti, &s.tp, &s.wt, &s.z, &s.dhp, &s.st2, &s.sd_out, &s.dpred_row, &s.gate_row],
                 &[self.head_vocab as u32, h.sel_k as u32, h.sel_rank as u32, k as u32, f(mix.sel_ce), f(mix.sel_tv), f(mix.edge), f(mix.sigma), seed, EDGE_DRAWS],
                 [t as u32, 1, 1],
@@ -1628,6 +1646,22 @@ impl Drafter {
 
     /// One AdamW step (0-based `step`) with the gradient scaled by `scale` (automatically unscaled by `loss_scale(rt)`).
     pub fn adamw(&self, rt: &Rt, step: usize, lr: f32, wd: f32, scale: f32) -> Result<()> {
+        self.adamw_anchored(rt, step, lr, wd, 0.0, 1.0, scale)
+    }
+
+    /// One AdamW step with optional L2-SP prior anchor `l2_sp * (w - w0)` toward initial pretrained
+    /// weights `p0` and differential learning-rate multiplier `cb_lr_scale` on sparse codebooks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adamw_anchored(
+        &self,
+        rt: &Rt,
+        step: usize,
+        lr: f32,
+        wd: f32,
+        l2_sp: f32,
+        cb_lr_scale: f32,
+        scale: f32,
+    ) -> Result<()> {
         let (b1, b2) = (0.9f64, 0.99f64);
         let e = step as i32 + 1;
         let g = self.n_params.div_ceil(256);
@@ -1637,10 +1671,11 @@ impl Drafter {
         rt.run(
             Sh::AdamW,
             &[],
-            &[&self.p, &self.g, &self.am, &self.av],
+            &[&self.p, &self.g, &self.am, &self.av, &self.p0],
             &[
                 self.n_params as u32,
                 self.n_wd_params as u32,
+                self.n_anchor_params as u32,
                 f(eff_scale),
                 f(lr),
                 f(b1 as f32),
@@ -1649,6 +1684,8 @@ impl Drafter {
                 f((1.0 / (1.0 - b2.powi(e))) as f32),
                 f(1e-8),
                 f(wd),
+                f(l2_sp),
+                f(cb_lr_scale),
             ],
             [gx as u32, g.div_ceil(gx) as u32, 1],
         )
@@ -1678,8 +1715,8 @@ impl Drafter {
         if r == 0 {
             return Ok(super::tree::Codebooks { pred: Vec::new(), succ: Vec::new(), rank: 0 });
         }
-        if !self.train_selector_only {
-            bail!("live_codebooks requires train_selector_only mode");
+        if !self.train_selector_only || self.freeze_codebooks {
+            bail!("live_codebooks requires train_selector_only with trainable codebooks");
         }
         let pred_f32: Vec<f32> = rt.download(&self.pred, self.shape.v * r)?;
         let pred: Vec<u16> = pred_f32.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
