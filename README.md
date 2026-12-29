@@ -47,6 +47,11 @@ Incubator v0.1 ships clean, verified training pipelines for:
 
 Additional open-weight dense and MoE architectures are on the roadmap for subsequent releases.
 
+## Boards
+
+- [`boards/plays-904`](boards/plays-904): the 904 questions we run on every chat and coding model we make, with the grader and a runner for any
+  OpenAI-compatible endpoint.
+
 ## Quickstart
 
 ### Prerequisites
