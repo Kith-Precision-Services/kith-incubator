@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // tanh in f32 that keeps its digits near zero (the device tape's softcaps: elt.comp SOFTCAP, head.comp's capped logits).
 // GLSL's tanh is (e^2u - 1) / (e^2u + 1) on RADV, whose numerator cancels for a small u: the red team's "softcap small end"
 // (cap 30, |x| <= 1e-3) read 1.1e-3 from the f64 truth where the CPU's f32 reads 9e-8. Under |u| < 0.1 the odd series to u^7

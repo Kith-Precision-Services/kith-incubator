@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Device buffers drawn from one block, every life kept by `core::Arena` (I1: "the trainer owns every buffer's life").
 //!
 //! The core arena is the accounting of record: a buffer is allocated and freed there by name, its bytes counted, the

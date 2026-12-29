@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // E3's L3, Nano's form: causal attention by tiles (core::Op::Attention, no sink, no bias, every head its own keys), so its long
 // briefs never hold [H, T, T]. q, k, v, o are [H, T, D] row-major, D <= MAXD. A workgroup owns 64 query rows of one head

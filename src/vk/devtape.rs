@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The tape on the device: `VkDevice` implements `core::Device`, so the
 //! tape runs unchanged over Vulkan. Every op goes to a kernel through one map (`forward` / `backward` below); an op with no
 //! kernel, or a tensor the device does not hold (f32 only, today), is refused by name — never run on the host instead

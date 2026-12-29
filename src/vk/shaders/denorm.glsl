@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // f32 subnormals kept, in the _dp variant of a device tape kernel (build.rs compiles each twice; -DDENORM_PRESERVE here).
 // A shader that names no float mode gets the driver's: RADV flushes f32 subnormals to zero there, where torch (HIP on the same
 // discrete GPU, and the CPU) keeps them. A hidden unit deep in GELU's tail has a grad of subnormals in torch and of exact zeros on a

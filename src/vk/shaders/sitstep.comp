@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // A sit's step on the device (nano::pair's device step, vk/devtape.rs): the sit mask keep_unless_new with torch's recorded
 // decisions at its cut adopted, AdamW in torch's order, and the replay's fingerprints, so a step's grads never cross the bus.

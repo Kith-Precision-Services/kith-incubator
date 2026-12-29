@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // E3's L3 on L4 (attn_cm.comp, attn_cm_bwd.comp): Nano's attention by tiles with its two matmul kinds on bf16 cooperative
 // matrices (16 x 16 x 16, f32 accumulate) and every softmax, lse and ds in f32. Defined once here.
 // A workgroup is 4 subgroups (local size 4 SG, SG the device's subgroup); subgroup g owns rows 16 g .. 16 g + 15 of the block's 64

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The red team behind the device tape's proof.
 //! Each test is an attack on devtape_tests.rs's proof: a place its shapes, data or counts could not tell a wrong map from the
 //! right one. A test here that reads red names a hole the executor's owner heals; it is never weakened to green.

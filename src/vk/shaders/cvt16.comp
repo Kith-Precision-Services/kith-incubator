@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 // f32 -> bf16 for E3's L4 (the frozen body's bf16 cooperative matmuls): round to nearest even, as torch's .to(torch.bfloat16)
 // rounds (a NaN stays a quiet NaN), two halves packed in a word (the low half first, as a little-endian u16 array reads).
 //   mode 0  dst[i] = bf16(src[i])                     n elements (a row-major [R, C] read as is)

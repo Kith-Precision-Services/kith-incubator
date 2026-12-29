@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // E3's L3 on L4, the backward (core::Op::Attention, Nano's form): every matmul on bf16 cooperative matrices, p and ds in f32
 // (attn_cm_common.glsl), the row stats (lse, delta) read from st as attn_tile.comp's FWD and DELTA (or STATS) wrote them:

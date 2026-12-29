@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! M0's read: what the device says it can do, before any claim.
 //!
 //! VK_KHR_cooperative_matrix (its types and sizes), VK_KHR_shader_bfloat16, shaderFloat16, maxStorageBufferRange and

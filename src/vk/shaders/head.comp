@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 #include "tanh.glsl"
 // Its lean head on the device (core::Op::LeanHead; L2): lp[t] = log_softmax(cap tanh(h[t] . W^T / cap))[tgt[t]]

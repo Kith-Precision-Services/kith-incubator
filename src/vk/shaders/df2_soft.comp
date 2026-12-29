@@ -7,6 +7,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint CAUSAL = 0u;
 layout(push_constant) uniform Push { uint t, hpg, hd, l, b, window; float scale; } p;
 layout(binding = 0) buffer S { float s[]; };
 layout(binding = 1) readonly buffer Q { float q[]; };       // [g, r, hd]
@@ -21,6 +22,10 @@ void main() {
     const uint lo = a + i + 1u > p.window ? a + i + 1u - p.window : 0u;
     float mx = -1e30;
     for (uint c = tid; c < p.b; c += 128u) {
+        if (CAUSAL == 1u && c > i) {
+            s[row + p.l + c] = 0.0;
+            continue;
+        }
         float d = 0.0;
         for (uint k = 0u; k < p.hd; ++k) d += q[(g * R + r) * p.hd + k] * kb[(g * p.t + m * p.b + c) * p.hd + k];
         d *= p.scale;
@@ -35,7 +40,7 @@ void main() {
     for (uint k = 0u; k < gl_NumSubgroups; ++k) mx = max(mx, s_mx[k]);
     float z = 0.0;
     for (uint c = tid; c < N; c += 128u) {
-        const bool ok = c >= p.l || (c >= lo && c < a);
+        const bool ok = (c >= p.l && (CAUSAL == 0u || c <= p.l + i)) || (c >= lo && c < a);
         const float e = ok ? exp(s[row + c] - mx) : 0.0;
         s[row + c] = e;
         z += e;

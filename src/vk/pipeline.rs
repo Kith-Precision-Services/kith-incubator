@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Compute pipelines from SPIR-V: one shader module, storage buffers at set 0 bindings 0..n, one push-constant range,
 //! the op's specialization constants, and the subgroup the op requires. The SPIR-V is the crate's own, compiled
 //! by build.rs from src/vk/shaders; this module builds whatever `KernelSpec` it is handed, so the op table,

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // E3's L3 (attn_tile.comp, attn_tile_bwd.comp): the tiles' shape, defined once. mm-style: a workgroup owns 64 rows of one head
 // and walks the other side in tiles of 64; lane (lr, lc) = (l >> 4, l & 15) holds a 4 x 4 register block of the 64 x 64 scores,
 // rows lr + 16 a and columns lc + 16 b (a, b < 4). A dot over the head is a matmul over D taken in chunks of DC (8 or 16) through

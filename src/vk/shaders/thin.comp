@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // The thin matmul (lora_well, nano/lora.rs): C[m, n] = sum_k A[m, k] op(B)(k, n) for a thin C (2 <= N <= 16 columns, rank 16)
 // and a long K (its widths, 1536..4608). mm.comp tiles C in 64 x 64, so at N = 16 one column of tiles walks all of K alone:

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! E3's L3 on the device (Op::Attention by tiles, Nano's form), microbenchmark first: the op alone at its heads (12 x 128), forward and
 //! every input's grad, the tiles against the composed ops (Bmm, Scale, Mask, SoftmaxSink, Bmm) on the same device and against
 //! the CPU tape in f32 where the CPU can hold [H, T, T]; each timed (the median of 5 after 1 unread) and its step's footprint read.

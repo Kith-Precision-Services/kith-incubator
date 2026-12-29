@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // L5: its routed experts' LoRA folded into
 // the grouped matmul, Y = [X | s T] . [W ; B] with T = X A^T (the rank as a second K segment, rounded once), and its backward,

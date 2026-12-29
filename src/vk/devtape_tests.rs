@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The device tape held to the CPU tape: every op the map routes, forward and every input's grad, the
 //! same tape calls on CpuDevice<f32> and on VkDevice, at tile seams and at Nano's widths; and the refusals (an op with no
 //! kernel, a tensor the device does not hold) said by name, never run on the host. The red team's devtape_red.rs holds what

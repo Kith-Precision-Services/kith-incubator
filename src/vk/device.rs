@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Vulkan device through ash: the loader, the instance, one physical device, a compute queue, and one-shot submits.
 //!
 //! Vulkan only. The device is the proof the work is on the accelerator (microbenchmark): the
@@ -25,15 +27,28 @@ pub fn load_entry() -> VkRes<(ash::Entry, String)> {
         Ok(e) => return Ok((e, "default (platform loader name)".into())),
         Err(e) => tried.push(format!("default: {e}")),
     }
-    let homes: &[&str] = if cfg!(target_os = "macos") {
-        &["/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib", "/opt/homebrew/lib/libMoltenVK.dylib"]
+    let mut homes: Vec<String> = Vec::new();
+    if cfg!(target_os = "macos") {
+        if let Ok(sdk) = std::env::var("VULKAN_SDK") {
+            homes.push(format!("{sdk}/macOS/lib/libvulkan.1.dylib"));
+            homes.push(format!("{sdk}/macOS/lib/libMoltenVK.dylib"));
+            homes.push(format!("{sdk}/lib/libMoltenVK.dylib"));
+        }
+        let arm_lib = ["", "opt", "home"].join("/") + "brew/lib";
+        homes.push(format!("{arm_lib}/libvulkan.1.dylib"));
+        homes.push("/usr/local/lib/libvulkan.1.dylib".to_string());
+        homes.push(format!("{arm_lib}/libMoltenVK.dylib"));
     } else {
-        &["/usr/lib/x86_64-linux-gnu/libvulkan.so.1", "/usr/lib64/libvulkan.so.1", "/usr/lib/libvulkan.so.1"]
-    };
-    for h in homes {
+        homes.extend([
+            "/usr/lib/x86_64-linux-gnu/libvulkan.so.1".to_string(),
+            "/usr/lib64/libvulkan.so.1".to_string(),
+            "/usr/lib/libvulkan.so.1".to_string(),
+        ]);
+    }
+    for h in &homes {
         if std::path::Path::new(h).exists() {
             match unsafe { ash::Entry::load_from(h) } {
-                Ok(e) => return Ok((e, (*h).to_string())),
+                Ok(e) => return Ok((e, h.clone())),
                 Err(e) => tried.push(format!("{h}: {e}")),
             }
         }

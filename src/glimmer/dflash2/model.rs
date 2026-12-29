@@ -43,6 +43,7 @@ pub struct Shape {
     pub mask_id: u32,
     pub eps: f32,
     pub theta: f64,
+    pub is_causal: bool,
 }
 
 fn json_usize(v: &Value, keys: &[&str]) -> Option<usize> {
@@ -96,6 +97,7 @@ impl Shape {
             mask_id: 0,
             eps: 1e-5,
             theta: 1_000_000.0,
+            is_causal: false,
         }
     }
 
@@ -141,9 +143,20 @@ impl Shape {
         let mask_id = json_usize(df, &["mask_token_id"])
             .or_else(|| json_usize(&root, &["mask_token_id"]))
             .unwrap_or(0) as u32;
-        let taps = json_usize_vec(df, &["target_layer_ids"])
+        let mut taps = json_usize_vec(df, &["target_layer_ids"])
             .or_else(|| json_usize_vec(&root, &["target_layer_ids"]))
             .ok_or_else(|| anyhow!("missing target_layer_ids"))?;
+        let is_causal = df
+            .get("is_causal")
+            .and_then(Value::as_bool)
+            .or_else(|| root.get("is_causal").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let num_target_layers = json_usize(&root, &["num_target_layers"]).unwrap_or(0);
+        let tap_mode = df.get("tap_mode").and_then(Value::as_str).unwrap_or("");
+        if num_target_layers == 72 && tap_mode == "readout" && taps == [5, 21, 39, 57, 72] {
+            // Map Megatron 72-sublayer mixer-readout indices to Annul's 40-block cache indices.
+            taps = vec![2, 11, 21, 31, 39];
+        }
         let default_group = if d % 64 == 0 {
             64
         } else if d % 32 == 0 {
@@ -180,6 +193,7 @@ impl Shape {
             mask_id,
             eps,
             theta,
+            is_causal,
         };
         shape.validate()?;
         Ok(shape)
@@ -225,6 +239,7 @@ impl Shape {
             "rms_norm_eps": self.eps,
             "vocab_size": self.v,
             "sliding_window": self.window,
+            "is_causal": self.is_causal,
             "rope_parameters": {
                 "rope_theta": self.theta,
             },
@@ -235,6 +250,7 @@ impl Shape {
                 "conv_group_size": self.group,
                 "selector_rank": self.sel_rank,
                 "selector_top_k": self.sel_k,
+                "is_causal": self.is_causal,
             }
         })
     }
@@ -1172,7 +1188,7 @@ impl Drafter {
         self.mm(rt, Mm { a: (&tp.qg, false), b: (&tp.kcg, false), c: &s.s, ta: false, tb: false, acc: false, m: r, n: l, k: h.hd, lda: h.hd, ldb: h.hd, ldc: n, alpha: scale, batch: (h.nkv, r * h.hd, l * h.hd, r * n) })?;
         rt.run(
             Sh::Soft,
-            &[],
+            &[u32::from(h.is_causal)],
             &[&s.s, &tp.qg, &tp.kg, &s.anc],
             &[t as u32, h.hpg() as u32, h.hd as u32, l as u32, self.b.get() as u32, h.window as u32, f(scale)],
             [r as u32, h.nkv as u32, 1],

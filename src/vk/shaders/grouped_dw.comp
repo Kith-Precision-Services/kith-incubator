@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // Op::GroupedMatmul's dW as a tiled GEMM per expert (f32): dW_e = g_e^T . x_e over expert e's routed rows, a workgroup a 64 x 64
 // tile of dW_e (n, k) for the expert gl_WorkGroupID.z, 16 x 16 lanes, 4 x 4 each, the expert's rows walked in slabs of 16

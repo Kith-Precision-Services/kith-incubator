@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // The one place the sink gate is defined for the kernels, included by every kernel that writes its attention's output.
 //
 // A row's output log-magnitude ln R (R = max over d of |out_d|, computed in log space so nothing flushes on the way: the

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! microbenchmark inside the recorder (INCUBATOR_VK_PROFILE=1, or `VkDevice::profile_on`): every recorded dispatch read on the
 //! device's own clock in the command buffer it runs in, a timestamp after each (the recorder puts a full compute barrier between
 //! dispatches, so the gap between two timestamps is one dispatch and its barrier), bucketed by a label the device names from

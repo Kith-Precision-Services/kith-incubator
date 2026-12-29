@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! matmul_bf16u16_f32: the microbenchmark inner kernel matched to gpu-host's silicon.
 //!
 //! RADV on GFX1151 does not advertise VK_KHR_shader_bfloat16, so the bf16 kernel (matmul_bf16_fp32) keeps its

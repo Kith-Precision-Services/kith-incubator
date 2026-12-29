@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! Our matmul on Vulkan (shaders/mm.comp): the tape's Matmul and Bmm in all four transposes, f32, held to the CPU
 //! reference on every shape.
 //!

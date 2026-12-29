@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // The device tape's row ops (vk/devtape.rs's KernelMap routes to them), forward and backward, f32. Each mode mirrors
 // incubator/src/cpu/kernels.rs exactly (RmsNorm, SoftmaxSink without a sink, LogSoftmax, GatherTarget, GetRows, L2Clip); vk::devtape's

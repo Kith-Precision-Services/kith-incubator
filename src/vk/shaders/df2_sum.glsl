@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // One workgroup-wide sum: a subgroup add, then a pass over the subgroups' parts.
 shared float s_part[256];
 float wg_sum(float v) {

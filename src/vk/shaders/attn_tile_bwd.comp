@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // E3's L3's backward (core::Op::Attention, Nano's form: causal, no sink, no bias), by tiles and never [H, T, T]: the row stats
 // (attn_tile.comp STATS: lse, delta) are read and each 64 x 64 tile rebuilt from them (attn_tile_common.glsl's matmul over the

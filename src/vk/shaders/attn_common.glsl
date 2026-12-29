@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 // Its attention, shared by our forward and backward kernels (f32 throughout).
 //
 //   out = softmax([q k^T * s + bias + mask , sink])[:, :-1] @ v        (the Python reference)

@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // Its routed experts' grouped matmul as a tiled GEMM (Op::GroupedMatmul forward and dX, f32): mm.comp's 64 x 64 tile of C a
 // workgroup of 16 x 16 lanes, each lane 4 x 4 of it, K in slabs of 16 through shared memory, the A rows gathered through the

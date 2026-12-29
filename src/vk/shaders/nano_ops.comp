@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // Nano's five ops, forward and backward, f32 (the CPU reference is incubator/src/cpu/kernels.rs; vk/nano_ops.rs walks them).
 //   x [rows, d] (a: [rows, d], b: [rows, d2] for concat; [outer, t, d] for mean_rows) · g the output's grad · o the result

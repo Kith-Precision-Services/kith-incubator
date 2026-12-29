@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! GPU timestamps around one dispatch: `vkCmdWriteTimestamp` before and after it, the tick difference times
 //! `timestampPeriod`. The microbenchmark bench reads every shape by the device's own clock, so a sub-ms shape is not read through
 //! the host's submit and fence wait; the host wall is kept and printed beside it.

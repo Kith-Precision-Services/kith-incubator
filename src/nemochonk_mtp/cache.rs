@@ -222,13 +222,18 @@ pub fn load_mtp_teacher_cache(dir: &Path) -> Result<MtpTeacherCache> {
                 mr.ids.len()
             );
         }
-        let kv_rows = cap - mr.kv_start;
+        let kv_rows_max = cap - mr.kv_start;
+        let kv_rows_min = kv_rows_max.saturating_sub(1);
         let exp_th = mr
             .n_pos
             .checked_mul(meta.hidden_size)
             .and_then(|v| v.checked_mul(2))
             .with_context(|| format!("row {i}: trunk_h size overflow"))?;
-        let exp_kv = kv_rows
+        let exp_kv_max = kv_rows_max
+            .checked_mul(meta.kv_dim)
+            .and_then(|v| v.checked_mul(2))
+            .with_context(|| format!("row {i}: kv size overflow"))?;
+        let exp_kv_min = kv_rows_min
             .checked_mul(meta.kv_dim)
             .and_then(|v| v.checked_mul(2))
             .with_context(|| format!("row {i}: kv size overflow"))?;
@@ -248,9 +253,29 @@ pub fn load_mtp_teacher_cache(dir: &Path) -> Result<MtpTeacherCache> {
             }
             Ok(tv.data())
         };
+        let check_kv = |name: &str| -> Result<&[u8]> {
+            let tv = st.tensor(name).with_context(|| format!("missing tensor {name}"))?;
+            if tv.dtype() != safetensors::Dtype::BF16 {
+                bail!("tensor {name}: expected dtype BF16, got {:?}", tv.dtype());
+            }
+            let got = tv.data().len();
+            if got != exp_kv_max && got != exp_kv_min {
+                bail!(
+                    "tensor {name}: expected {exp_kv_min} or {exp_kv_max} bytes, got {got}"
+                );
+            }
+            Ok(tv.data())
+        };
         let th_data = check_t(&format!("r.{i}.trunk_h"), safetensors::Dtype::BF16, exp_th)?;
-        let kp_data = check_t(&format!("r.{i}.k"), safetensors::Dtype::BF16, exp_kv)?;
-        let vp_data = check_t(&format!("r.{i}.v"), safetensors::Dtype::BF16, exp_kv)?;
+        let kp_data = check_kv(&format!("r.{i}.k"))?;
+        let vp_data = check_kv(&format!("r.{i}.v"))?;
+        if kp_data.len() != vp_data.len() {
+            bail!(
+                "row {i}: k/v byte length mismatch ({} vs {})",
+                kp_data.len(),
+                vp_data.len()
+            );
+        }
         let ti_data = check_t(&format!("r.{i}.topk_ids"), safetensors::Dtype::U32, exp_tk)?;
         let tp_data = check_t(&format!("r.{i}.topk_probs"), safetensors::Dtype::F32, exp_tk)?;
         rows.push(MtpTeacherRow {

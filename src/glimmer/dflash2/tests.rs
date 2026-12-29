@@ -32,6 +32,7 @@ fn tiny() -> Shape {
         mask_id: 79,
         eps: 1e-5,
         theta: 500000.0,
+        is_causal: false,
     }
 }
 
@@ -195,8 +196,9 @@ impl Cpu<'_> {
                     (0..s.nq)
                         .flat_map(|h| {
                             let g = h / s.hpg();
+                            let blk_lim = if s.is_causal { i + 1 } else { s.b };
                             let keys: Vec<(&Vec<f64>, &Vec<f64>)> =
-                                (lo..anc).map(|p| (&kc[p][g], &vc[p][g])).chain((0..s.b).map(|j| (&k[m * s.b + j][g], &v[m * s.b + j][g]))).collect();
+                                (lo..anc).map(|p| (&kc[p][g], &vc[p][g])).chain((0..blk_lim).map(|j| (&k[m * s.b + j][g], &v[m * s.b + j][g]))).collect();
                             let sc: Vec<f64> = keys.iter().map(|(k, _)| k.iter().zip(&q[r][h]).map(|(a, b)| a * b).sum::<f64>() / (s.hd as f64).sqrt()).collect();
                             let mx = sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                             let e: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
@@ -1125,6 +1127,80 @@ fn fp16_loss_scale_eliminates_32k_vocab_backward_underflow_and_preserves_nan() -
             let c = cos(&g64_a, &g64_b);
             assert!(c > 0.999, "live GPU df2_mm_cm_f16 + LOSS_SCALE_F16 cosine {c} < 0.999");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn config_json_parses_nested_is_causal() -> Result<()> {
+    let mut s = tiny();
+    s.is_causal = true;
+    let hf = s.to_hf_config_json();
+    let parsed = Shape::from_json_str(&serde_json::to_string(&hf)?)?;
+    assert!(parsed.is_causal);
+
+    let mut nested_only = hf.clone();
+    nested_only.as_object_mut().unwrap().remove("is_causal");
+    let parsed_nested = Shape::from_json_str(&serde_json::to_string(&nested_only)?)?;
+    assert!(parsed_nested.is_causal);
+    Ok(())
+}
+
+#[test]
+fn gpu_matches_cpu_and_finite_diff_causal() -> Result<()> {
+    let Some(mut rt) = device() else { return Ok(()) };
+    rt.cm = false;
+    rt.cm_f16 = false;
+    let mut shape = tiny();
+    shape.is_causal = true;
+    shape.sel_rank = 0;
+    let mut src = Made::new(73);
+    let m = Drafter::new_with_opts(
+        &rt,
+        shape.clone(),
+        &mut src,
+        DrafterOpts {
+            rank: 0,
+            train_full: true,
+            max_l: 32,
+            max_m: 4,
+            max_k: 6,
+            projected: false,
+            d2t: None,
+        },
+    )?;
+    let flat = m.get_params(&rt)?;
+    let w = made_window(&shape, 79);
+    let mix = LossMix { ce: 1.0, tv: 0.5, sel_ce: 0.0, sel_tv: 0.0, edge: 0.0, sigma: 1.0, reach: 0.0 };
+    m.zero_grad(&rt)?;
+    m.learn(&rt, &w, mix, 21)?;
+    let g = m.get_grads(&rt)?;
+    let (_, draft) = m.read(&rt, &w)?;
+
+    let split = |flat: &[f32]| -> HashMap<String, Vec<f64>> {
+        m.params.iter().map(|p| (p.name.clone(), flat[p.off..p.off + p.rows * p.cols].iter().map(|x| f64::from(*x)).collect())).collect()
+    };
+    let mut cpu = Cpu { shape: &shape, m: &src, p: split(&flat), r: 0, train_full: true, d2t: None };
+    let (_, ids, vals, _) = cpu.run(&w, mix);
+    assert_eq!(draft.ids, ids, "causal top-k IDs mismatch");
+    for (a, b) in draft.vals.iter().zip(&vals) {
+        assert!((f64::from(*a) - b).abs() < 1e-2, "causal logit {a} vs {b}");
+    }
+
+    let mut r = ChaCha8Rng::seed_from_u64(83);
+    let eps = 1e-5f64;
+    for p in &m.params {
+        let dir: Vec<f64> = (0..p.rows * p.cols).map(|_| f64::from(unit(&mut r))).collect();
+        let keep = cpu.p[&p.name].clone();
+        let mut at = |e: f64| {
+            *cpu.p.get_mut(&p.name).unwrap() = keep.iter().zip(&dir).map(|(x, d)| x + e * d).collect();
+            cpu.run(&w, mix).0
+        };
+        let fd = (at(eps) - at(-eps)) / (2.0 * eps);
+        *cpu.p.get_mut(&p.name).unwrap() = keep;
+        let gd: f64 = g[p.off..p.off + p.rows * p.cols].iter().zip(&dir).map(|(x, d)| f64::from(*x) * d).sum();
+        let rel = (fd - gd).abs() / fd.abs().max(gd.abs()).max(1e-3);
+        assert!(rel < 2e-2, "causal grad mismatch on {}: fd={fd:.6} gd={gd:.6} rel={rel:.4}", p.name);
     }
     Ok(())
 }

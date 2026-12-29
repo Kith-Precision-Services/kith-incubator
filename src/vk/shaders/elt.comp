@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 #include "tanh.glsl"
 // The device tape's elementwise and broadcast ops (vk/devtape.rs's KernelMap routes to them), forward and backward, f32. Each mode

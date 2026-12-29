@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //! The box's memory as the kernel driver tells it: the amdgpu GTT pool (sysfs) and the host's MemAvailable.
 //!
 //! Ported from the Python door (the Python reference): `gtt_free` reads the first

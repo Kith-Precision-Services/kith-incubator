@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // The device tape's own two moves (vk/devtape.rs): a grad accumulates (dst += src, as the CPU device's `*d = (*d + v)`), and a
 // fresh buffer is zeroed (Device::alloc's contract). f32.

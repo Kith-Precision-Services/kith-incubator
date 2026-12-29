@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 // matmul_bf16u16_f32 (microbenchmark): our own kernel.
 //
 //   D[b, n, m] = sum_k A[b, m, k] * B[b, n, k]        (layout: D[N, M] = B[N, K] . A[M, K]^T)

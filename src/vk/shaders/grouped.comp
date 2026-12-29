@@ -1,4 +1,5 @@
 #version 450
+// SPDX-License-Identifier: Apache-2.0
 #include "denorm.glsl"
 // Its routed experts on the device tape: core::Op::GroupedMatmul (mul_mm_id's shape), forward and both grads, f32. Each mode
 // mirrors incubator/src/cpu/kernels.rs's GroupedMatmul (forward / backward); vk::devtape's tests hold every mode to it.
