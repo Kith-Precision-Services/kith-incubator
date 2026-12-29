@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// The block-local half of attention's products (the context half is df2_mm). S is [g, r, L + b].
+// MODE 0: OUT[g, r, d]         += scale * sum_j S[g, r, L + j] * Y[g, m b + j, d]
+// MODE 1: OUT[g, m b + j, d]   += scale * sum_{r in block m} S[g, r, L + j] * Y[g, r, d]
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(push_constant) uniform Push { uint t, hpg, hd, l, b; float scale; } p;
+layout(binding = 0) readonly buffer S { float s[]; };
+layout(binding = 1) readonly buffer Y { float y[]; };
+layout(binding = 2) buffer O { float o[]; };
+void main() {
+    const uint d = gl_LocalInvocationID.x, x = gl_WorkGroupID.x, g = gl_WorkGroupID.y;
+    if (d >= p.hd) return;
+    const uint R = p.t * p.hpg, N = p.l + p.b;
+    float v = 0.0;
+    if (MODE == 0u) {
+        const uint m = x / p.hpg / p.b;
+        for (uint j = 0u; j < p.b; ++j) v += s[(g * R + x) * N + p.l + j] * y[(g * p.t + m * p.b + j) * p.hd + d];
+        o[(g * R + x) * p.hd + d] += p.scale * v;
+    } else {
+        const uint m = x / p.b, j = x % p.b, r0 = m * p.b * p.hpg;
+        for (uint r = r0; r < r0 + p.b * p.hpg; ++r) v += s[(g * R + r) * N + p.l + j] * y[(g * R + r) * p.hd + d];
+        o[(g * p.t + x) * p.hd + d] += p.scale * v;
+    }
+}

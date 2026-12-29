@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// df2_mm_cm's portable twin, one element an invocation in F32: for numerics on any Vulkan device, never for speed.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(constant_id = 0) const uint FA = 0u;
+layout(constant_id = 1) const uint FB = 0u;
+layout(constant_id = 2) const uint TA = 0u;
+layout(constant_id = 3) const uint TB = 0u;
+layout(constant_id = 4) const uint ACC = 0u;
+
+layout(push_constant) uniform Push {
+    uint m, n, k;
+    uint lda, sa;
+    uint ldb, sb;
+    uint ldc, sc;
+    float alpha;
+} p;
+
+layout(binding = 0) readonly buffer A32 { uint a32[]; };
+layout(binding = 1) readonly buffer B32 { uint b32[]; };
+layout(binding = 2) buffer C32 { float c32[]; };
+
+float half16(uint w, uint ix) { return uintBitsToFloat(((ix & 1u) == 1u ? (w >> 16) : (w & 0xFFFFu)) << 16); }
+float rdA(uint ix) { return FA == 1u ? half16(a32[ix >> 1], ix) : uintBitsToFloat(a32[ix]); }
+float rdB(uint ix) { return FB == 1u ? half16(b32[ix >> 1], ix) : uintBitsToFloat(b32[ix]); }
+
+void main() {
+    const uint j = gl_GlobalInvocationID.x, i = gl_GlobalInvocationID.y, z = gl_GlobalInvocationID.z;
+    if (i >= p.m || j >= p.n) return;
+    float s = 0.0;
+    for (uint k = 0u; k < p.k; ++k)
+        s += rdA(z * p.sa + (TA == 1u ? k * p.lda + i : i * p.lda + k)) * rdB(z * p.sb + (TB == 1u ? k * p.ldb + j : j * p.ldb + k));
+    const uint ix = z * p.sc + i * p.ldc + j;
+    if (ACC == 1u) c32[ix] += p.alpha * s; else c32[ix] = p.alpha * s;
+}

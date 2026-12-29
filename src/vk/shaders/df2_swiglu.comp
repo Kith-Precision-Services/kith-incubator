@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// h = silu(gate) * up over [gate | up] rows of 2H. BWD: d[gate | up] from DH.
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BWD = 0u;
+layout(push_constant) uniform Push { uint t, h; } p;
+layout(binding = 0) readonly buffer GU { float gu[]; };
+layout(binding = 1) readonly buffer DH { float dh[]; };
+layout(binding = 2) writeonly buffer O { float o[]; };
+void main() {
+    const uint c = gl_GlobalInvocationID.x, t = gl_GlobalInvocationID.y;
+    if (c >= p.h || t >= p.t) return;
+    const float g = gu[t * 2u * p.h + c], u = gu[t * 2u * p.h + p.h + c];
+    const float s = 1.0 / (1.0 + exp(-g));
+    if (BWD == 1u) {
+        const float d = dh[t * p.h + c];
+        o[t * 2u * p.h + c] = d * u * s * (1.0 + g * (1.0 - s));
+        o[t * 2u * p.h + p.h + c] = d * g * s;
+    } else {
+        o[t * p.h + c] = g * s * u;
+    }
+}

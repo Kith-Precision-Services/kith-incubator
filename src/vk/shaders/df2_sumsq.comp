@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Sum of squares of a flat buffer, one partial a workgroup; the host adds the partials.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint n; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) writeonly buffer O { float o[]; };
+#include "df2_sum.glsl"
+void main() {
+    const uint parts = gl_NumWorkGroups.x * 256u;
+    float s = 0.0;
+    for (uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x; i < p.n; i += parts) s += x[i] * x[i];
+    const float total = wg_sum(s);
+    if (gl_LocalInvocationID.x == 0u) o[gl_WorkGroupID.x] = total;
+}

@@ -19,8 +19,8 @@ pub use factory::{
     build_d2t_table, compute_aggregate_prefill_metrics, encode_d2t_safetensors,
     evaluate_writer_floor, generate_stratified_prompts, render_mistral5_completion_text,
     render_mistral5_prompt_text, run_nemochonk_collect_rollouts_cli, run_nemochonk_d2t_export_cli,
-    run_nemochonk_prefill_probe_cli, AggregatePrefillMetrics, D2tBuildOutput, D2tTokenRow,
-    NemoChonkCollectRolloutsCli, NemoChonkD2tExportCli, NemoChonkPrefillProbeCli,
+    run_nemochonk_prefill_probe_cli, AggregatePrefillMetrics, D2tBuildOutput, D2tMap, D2tTokenRow,
+    NemoChonkCollectRolloutsCli, NemoChonkD2tExportCli, NemoChonkPrefillProbeCli, D2T_OOV,
 };
 #[cfg(target_os = "macos")]
 pub use fitq2_metal::{

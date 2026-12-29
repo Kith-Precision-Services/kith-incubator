@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// The softmax's gradient, one query row a workgroup. G holds dO V^T over the context; the block's part is scored here;
+// then G = P * (G - dO . O), the gradient on the scores.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push { uint t, hpg, hd, l, b; } p;
+layout(binding = 0) buffer G { float gg[]; };
+layout(binding = 1) readonly buffer P { float pr[]; };
+layout(binding = 2) readonly buffer DO { float d_o[]; };    // [g, r, hd]
+layout(binding = 3) readonly buffer O { float o[]; };       // [g, r, hd]
+layout(binding = 4) readonly buffer VB { float vb[]; };     // [g, t, hd]
+#include "df2_sum.glsl"
+void main() {
+    const uint r = gl_WorkGroupID.x, g = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint m = r / p.hpg / p.b, R = p.t * p.hpg, N = p.l + p.b;
+    const uint row = (g * R + r) * N, h = (g * R + r) * p.hd;
+    float c0 = 0.0;
+    for (uint k = tid; k < p.hd; k += 128u) c0 += d_o[h + k] * o[h + k];
+    c0 = wg_sum(c0);
+    for (uint c = tid; c < p.b; c += 128u) {
+        float d = 0.0;
+        for (uint k = 0u; k < p.hd; ++k) d += d_o[h + k] * vb[(g * p.t + m * p.b + c) * p.hd + k];
+        gg[row + p.l + c] = d;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    for (uint c = tid; c < N; c += 128u) gg[row + c] = pr[row + c] * (gg[row + c] - c0);
+}

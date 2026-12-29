@@ -38,7 +38,7 @@ use safetensors::{Dtype, SafeTensors};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::glimmer::body::par_for;
+use crate::glimmer::body::{par_for, parallel_workers, Bf16Mat};
 use crate::glimmer::config::GlimmerConfig;
 use crate::glimmer::exl3::{
     align_up_pad, fwht_in_place_f32, quant_q6_k, ALBERT_PAD_BLK, EXL3_TILE_DIM,
@@ -173,17 +173,32 @@ impl Fitq2Header {
         (self.flags & FITQ2_FLAG_HAS_SUH_HAD128) != 0
     }
 
-    pub fn expected_bytes(&self) -> usize {
+    pub fn checked_expected_bytes(&self) -> Result<usize> {
         let tr = (self.rows as usize) / EXL3_TILE_DIM;
         let tc = (self.cols as usize) / EXL3_TILE_DIM;
-        let tile_bytes = tr * tc * (self.tile_words as usize) * 4;
-        let scale_bytes = (self.rows as usize) * 4;
+        let tile_bytes = tr
+            .checked_mul(tc)
+            .and_then(|v| v.checked_mul(self.tile_words as usize))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("FTQ2 tile_bytes overflow"))?;
+        let scale_bytes = (self.rows as usize)
+            .checked_mul(4)
+            .ok_or_else(|| anyhow::anyhow!("FTQ2 scale_bytes overflow"))?;
         let suh_bytes = if self.has_suh_had128() {
             (self.cols as usize) / 8
         } else {
             0
         };
-        FITQ2_HEADER_BYTES + tile_bytes + scale_bytes + suh_bytes
+        FITQ2_HEADER_BYTES
+            .checked_add(tile_bytes)
+            .and_then(|v| v.checked_add(scale_bytes))
+            .and_then(|v| v.checked_add(suh_bytes))
+            .ok_or_else(|| anyhow::anyhow!("FTQ2 total expected_bytes overflow"))
+    }
+
+    pub fn expected_bytes(&self) -> usize {
+        self.checked_expected_bytes()
+            .expect("FTQ2 header byte size overflow")
     }
 
     pub fn encode(&self) -> [u8; FITQ2_HEADER_BYTES] {
@@ -242,7 +257,7 @@ impl Fitq2Header {
             unit_f32,
             centre_f32,
         };
-        let exp = hdr.expected_bytes();
+        let exp = hdr.checked_expected_bytes()?;
         if total_len != exp {
             bail!("FTQ2 payload byte length mismatch: got {total_len}, expected {exp}");
         }
@@ -592,6 +607,421 @@ pub fn dequantize_matrix_fitq2(bytes: &[u8]) -> Result<(usize, usize, Vec<f32>)>
     });
 
     Ok((rows, cols, w_out))
+}
+
+#[inline]
+fn fwht128_in_place_f64(v: &mut [f64]) {
+    debug_assert_eq!(v.len(), 128);
+    let mut len = 1usize;
+    while len < 128 {
+        let step = len * 2;
+        for i in (0..128).step_by(step) {
+            for j in 0..len {
+                let a = v[i + j];
+                let b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+        len = step;
+    }
+    const INV_SQRT_128: f64 = 0.088_388_347_648_318_45;
+    for x in v.iter_mut() {
+        *x *= INV_SQRT_128;
+    }
+}
+
+#[inline]
+fn suh_sign_f64(bits: &[u8], col: usize) -> f64 {
+    if ((bits[col >> 3] >> (col & 7)) & 1) != 0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn decode_fitq2_tile_u8(hdr: &Fitq2Header, tile_w: &[u32], out: &mut [u8; 256]) {
+    match hdr.code {
+        Fitq2Code::T2 | Fitq2Code::T2p5 | Fitq2Code::T3 => {
+            let k_s = hdr.k_s as usize;
+            let l_bits = hdr.l_bits as usize;
+            for t in 0..64usize {
+                let st = extract_msb_ring_state(tile_w, t, k_s, l_bits);
+                let packed = fitq2_syav_decode_u8x4(st, t);
+                let base = t * 4;
+                out[base] = (packed & 0xFF) as u8;
+                out[base + 1] = ((packed >> 8) & 0xFF) as u8;
+                out[base + 2] = ((packed >> 16) & 0xFF) as u8;
+                out[base + 3] = ((packed >> 24) & 0xFF) as u8;
+            }
+        }
+        Fitq2Code::T1p5 => {
+            let wc = &tile_w[0..12];
+            for t in 0..64usize {
+                let st = extract_msb_ring_state(wc, t, 6, 24);
+                let packed = fitq2_t1p5_decode_u8x4(st, t);
+                let base = t * 4;
+                out[base] = (packed & 0xFF) as u8;
+                out[base + 1] = ((packed >> 8) & 0xFF) as u8;
+                out[base + 2] = ((packed >> 16) & 0xFF) as u8;
+                out[base + 3] = ((packed >> 24) & 0xFF) as u8;
+            }
+        }
+        Fitq2Code::T3p5 => {
+            let wc = &tile_w[0..12];
+            let wf = &tile_w[12..28];
+            for t in 0..64usize {
+                let st = extract_msb_ring_state(wc, t, 6, 24);
+                let packed = fitq2_t3p5_decode_u8x4(st, wf[t >> 2], t);
+                let base = t * 4;
+                out[base] = (packed & 0xFF) as u8;
+                out[base + 1] = ((packed >> 8) & 0xFF) as u8;
+                out[base + 2] = ((packed >> 16) & 0xFF) as u8;
+                out[base + 3] = ((packed >> 24) & 0xFF) as u8;
+            }
+        }
+    }
+}
+
+/// Packed `"FTQ2"` matrix with optional logical unpadded dimensions `[logical_rows, logical_cols]`
+/// supporting exact forward `matmul_t` and adjoint backward `matmul_add_dx` in rotated `H_128` space.
+#[derive(Clone, Debug)]
+pub struct Fitq2Matrix {
+    pub hdr: Fitq2Header,
+    pub logical_rows: usize,
+    pub logical_cols: usize,
+    scales_off: usize,
+    suh_off: usize,
+    suh_bytes: usize,
+    data: Vec<u8>,
+}
+
+impl Fitq2Matrix {
+    pub fn from_blob(mut blob: Vec<u8>, logical_rows: usize, logical_cols: usize) -> Result<Self> {
+        let hdr = Fitq2Header::parse(&blob)?;
+        if logical_rows == 0 || logical_cols == 0 {
+            bail!("FTQ2 logical dims ({logical_rows}x{logical_cols}) must be non-zero");
+        }
+        if logical_rows > hdr.rows as usize || logical_cols > hdr.cols as usize {
+            bail!(
+                "FTQ2 logical dims ({logical_rows}x{logical_cols}) exceed padded dims ({}x{})",
+                hdr.rows,
+                hdr.cols
+            );
+        }
+        let tr = (hdr.rows as usize) / EXL3_TILE_DIM;
+        let tc = (hdr.cols as usize) / EXL3_TILE_DIM;
+        let tiles_bytes = tr * tc * (hdr.tile_words as usize) * 4;
+        let scales_off = FITQ2_HEADER_BYTES + tiles_bytes;
+        let suh_off = scales_off + (hdr.rows as usize) * 4;
+        let suh_bytes = if hdr.has_suh_had128() {
+            (hdr.cols as usize) / 8
+        } else {
+            0
+        };
+        blob.truncate(hdr.expected_bytes());
+        Ok(Self {
+            hdr,
+            logical_rows,
+            logical_cols,
+            scales_off,
+            suh_off,
+            suh_bytes,
+            data: blob,
+        })
+    }
+
+    #[inline]
+    pub fn read_scale(&self, row: usize) -> f32 {
+        let off = self.scales_off + row * 4;
+        f32::from_le_bytes(self.data[off..off + 4].try_into().unwrap())
+    }
+
+    #[inline]
+    pub fn suh_slice(&self) -> Option<&[u8]> {
+        (self.suh_bytes > 0).then(|| &self.data[self.suh_off..self.suh_off + self.suh_bytes])
+    }
+
+    #[inline]
+    fn read_tile_words(&self, tr: usize, tc: usize, out: &mut [u32; 28]) {
+        let n_tc = (self.hdr.cols >> 4) as usize;
+        let tw = self.hdr.tile_words as usize;
+        let base = FITQ2_HEADER_BYTES + (tr * n_tc + tc) * tw * 4;
+        for i in 0..tw {
+            let o = base + i * 4;
+            out[i] = u32::from_le_bytes(self.data[o..o + 4].try_into().unwrap());
+        }
+    }
+
+    fn rotate_input_f64(&self, x: &[f64], t: usize) -> Vec<f64> {
+        let k_pad = self.hdr.cols as usize;
+        let l_k = self.logical_cols;
+        let mut x_rot = vec![0.0f64; t * k_pad];
+        let suh = self.suh_slice();
+        for m in 0..t {
+            let src = &x[m * l_k..(m + 1) * l_k];
+            let dst = &mut x_rot[m * k_pad..(m + 1) * k_pad];
+            if let Some(bits) = suh {
+                for c in 0..l_k {
+                    dst[c] = src[c] * suh_sign_f64(bits, c);
+                }
+                for blk in 0..(k_pad >> 7) {
+                    fwht128_in_place_f64(&mut dst[blk * 128..(blk + 1) * 128]);
+                }
+            } else {
+                dst[0..l_k].copy_from_slice(src);
+            }
+        }
+        x_rot
+    }
+
+    /// Exact forward `y[t, logical_rows] = (x * diag(suh) * H_128) @ W_ftq2^T`.
+    pub fn matmul_t(&self, x: &[f64], t: usize) -> Vec<f64> {
+        assert_eq!(x.len(), t * self.logical_cols);
+        let l_n = self.logical_rows;
+        let k_pad = self.hdr.cols as usize;
+        let n_tr = (self.hdr.rows >> 4) as usize;
+        let n_tc = (self.hdr.cols >> 4) as usize;
+        let tw = self.hdr.tile_words as usize;
+        let centre = self.hdr.centre_f32 as f64;
+        let x_rot = self.rotate_input_f64(x, t);
+
+        let mut y = vec![0.0f64; t * l_n];
+        let work = t.saturating_mul(l_n).saturating_mul(k_pad);
+        let workers = parallel_workers(n_tr, work, 262_144).min(n_tr).max(1);
+        let y_addr = y.as_mut_ptr() as usize;
+        par_for(workers, |wi| {
+            let chunk = n_tr.div_ceil(workers);
+            let tr0 = wi * chunk;
+            let tr1 = (tr0 + chunk).min(n_tr);
+            let mut tile_w = [0u32; 28];
+            let mut qu8 = [0u8; 256];
+            let mut acc = vec![0.0f64; t * 16];
+            for tr in tr0..tr1 {
+                let row_base = tr * 16;
+                if row_base >= l_n {
+                    break;
+                }
+                let r_lim = (l_n - row_base).min(16);
+                acc.fill(0.0);
+                for tc in 0..n_tc {
+                    self.read_tile_words(tr, tc, &mut tile_w);
+                    decode_fitq2_tile_u8(&self.hdr, &tile_w[..tw], &mut qu8);
+                    let k0 = tc * 16;
+                    for m in 0..t {
+                        let xr = &x_rot[m * k_pad + k0..m * k_pad + k0 + 16];
+                        for r in 0..r_lim {
+                            let mut s = acc[m * 16 + r];
+                            let wr = &qu8[r * 16..(r + 1) * 16];
+                            for c in 0..16 {
+                                s += xr[c] * (wr[c] as f64 - centre);
+                            }
+                            acc[m * 16 + r] = s;
+                        }
+                    }
+                }
+                for r in 0..r_lim {
+                    let sr = self.read_scale(row_base + r) as f64;
+                    for m in 0..t {
+                        unsafe {
+                            *(y_addr as *mut f64).add(m * l_n + row_base + r) =
+                                acc[m * 16 + r] * sr;
+                        }
+                    }
+                }
+            }
+        });
+        y
+    }
+
+    /// Exact backward `dx += ((dy_pad @ W_ftq2) * H_128 * diag(suh))[..logical_cols]`.
+    pub fn matmul_add_dx(&self, dy: &[f64], t: usize, dx: &mut [f64]) {
+        assert_eq!(dy.len(), t * self.logical_rows);
+        assert_eq!(dx.len(), t * self.logical_cols);
+        let l_n = self.logical_rows;
+        let l_k = self.logical_cols;
+        let k_pad = self.hdr.cols as usize;
+        let n_tr = (self.hdr.rows >> 4) as usize;
+        let n_tc = (self.hdr.cols >> 4) as usize;
+        let tw = self.hdr.tile_words as usize;
+        let centre = self.hdr.centre_f32 as f64;
+
+        let mut dx_rot = vec![0.0f64; t * k_pad];
+        let work = t.saturating_mul(l_n).saturating_mul(k_pad);
+        let workers = parallel_workers(n_tc, work, 262_144).min(n_tc).max(1);
+        let dx_rot_addr = dx_rot.as_mut_ptr() as usize;
+        par_for(workers, |wi| {
+            let chunk = n_tc.div_ceil(workers);
+            let tc0 = wi * chunk;
+            let tc1 = (tc0 + chunk).min(n_tc);
+            let mut tile_w = [0u32; 28];
+            let mut qu8 = [0u8; 256];
+            let mut acc = vec![0.0f64; t * 16];
+            for tc in tc0..tc1 {
+                acc.fill(0.0);
+                for tr in 0..n_tr {
+                    let row_base = tr * 16;
+                    if row_base >= l_n {
+                        break;
+                    }
+                    let r_lim = (l_n - row_base).min(16);
+                    self.read_tile_words(tr, tc, &mut tile_w);
+                    decode_fitq2_tile_u8(&self.hdr, &tile_w[..tw], &mut qu8);
+                    for r in 0..r_lim {
+                        let sr = self.read_scale(row_base + r) as f64;
+                        let wr = &qu8[r * 16..(r + 1) * 16];
+                        for m in 0..t {
+                            let g = dy[m * l_n + row_base + r] * sr;
+                            if g == 0.0 {
+                                continue;
+                            }
+                            let row_acc = &mut acc[m * 16..(m + 1) * 16];
+                            for c in 0..16 {
+                                row_acc[c] += g * (wr[c] as f64 - centre);
+                            }
+                        }
+                    }
+                }
+                let k0 = tc * 16;
+                for m in 0..t {
+                    unsafe {
+                        let dst = (dx_rot_addr as *mut f64).add(m * k_pad + k0);
+                        std::ptr::copy_nonoverlapping(acc[m * 16..].as_ptr(), dst, 16);
+                    }
+                }
+            }
+        });
+
+        let suh = self.suh_slice();
+        for m in 0..t {
+            let row = &mut dx_rot[m * k_pad..(m + 1) * k_pad];
+            let dst = &mut dx[m * l_k..(m + 1) * l_k];
+            if let Some(bits) = suh {
+                for blk in 0..(k_pad >> 7) {
+                    fwht128_in_place_f64(&mut row[blk * 128..(blk + 1) * 128]);
+                }
+                for c in 0..l_k {
+                    dst[c] += row[c] * suh_sign_f64(bits, c);
+                }
+            } else {
+                for c in 0..l_k {
+                    dst[c] += row[c];
+                }
+            }
+        }
+    }
+
+    /// Exact unrotation and dequantization to a dense `Bf16Mat` (`[logical_rows, logical_cols]`).
+    pub fn dequant_to_bf16_mat(&self) -> Bf16Mat {
+        let l_n = self.logical_rows;
+        let l_k = self.logical_cols;
+        let k_pad = self.hdr.cols as usize;
+        let n_tr = (self.hdr.rows >> 4) as usize;
+        let n_tc = (self.hdr.cols >> 4) as usize;
+        let tw = self.hdr.tile_words as usize;
+        let centre = self.hdr.centre_f32 as f64;
+        let suh = self.suh_slice();
+
+        let mut out = vec![0u16; l_n * l_k];
+        let out_addr = out.as_mut_ptr() as usize;
+        let work = l_n.saturating_mul(k_pad);
+        let workers = parallel_workers(n_tr, work, 262_144).min(n_tr).max(1);
+        par_for(workers, |wi| {
+            let chunk = n_tr.div_ceil(workers);
+            let tr0 = wi * chunk;
+            let tr1 = (tr0 + chunk).min(n_tr);
+            let mut tile_w = [0u32; 28];
+            let mut qu8 = [0u8; 256];
+            let mut row_buf = vec![0.0f64; 16 * k_pad];
+            for tr in tr0..tr1 {
+                let row_base = tr * 16;
+                if row_base >= l_n {
+                    break;
+                }
+                let r_lim = (l_n - row_base).min(16);
+                for tc in 0..n_tc {
+                    self.read_tile_words(tr, tc, &mut tile_w);
+                    decode_fitq2_tile_u8(&self.hdr, &tile_w[..tw], &mut qu8);
+                    let k0 = tc * 16;
+                    for r in 0..r_lim {
+                        let sr = self.read_scale(row_base + r) as f64;
+                        let dst = &mut row_buf[r * k_pad + k0..r * k_pad + k0 + 16];
+                        let wr = &qu8[r * 16..(r + 1) * 16];
+                        for c in 0..16 {
+                            dst[c] = sr * (wr[c] as f64 - centre);
+                        }
+                    }
+                }
+                for r in 0..r_lim {
+                    let rbuf = &mut row_buf[r * k_pad..(r + 1) * k_pad];
+                    if let Some(bits) = suh {
+                        for blk in 0..(k_pad >> 7) {
+                            fwht128_in_place_f64(&mut rbuf[blk * 128..(blk + 1) * 128]);
+                        }
+                        for c in 0..l_k {
+                            let val = (rbuf[c] * suh_sign_f64(bits, c)) as f32;
+                            unsafe {
+                                *(out_addr as *mut u16).add((row_base + r) * l_k + c) =
+                                    bf16::from_f32(val).to_bits();
+                            }
+                        }
+                    } else {
+                        for c in 0..l_k {
+                            unsafe {
+                                *(out_addr as *mut u16).add((row_base + r) * l_k + c) =
+                                    bf16::from_f32(rbuf[c] as f32).to_bits();
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Bf16Mat::from_bf16(l_n, l_k, out)
+    }
+}
+
+/// Streaming row-sliced `Q8_0` (`32` elements -> `f16` scale + `32` `i8`) -> BF16 `[n_rows, n_cols]`.
+pub fn dequant_q8_0_to_bf16_rows(raw: &[u8], n_cols: usize, n_rows: usize) -> Result<Vec<u16>> {
+    if !n_cols.is_multiple_of(32) {
+        bail!("Q8_0 row width {n_cols} is not a multiple of 32");
+    }
+    let blocks_per_row = n_cols / 32;
+    let row_bytes = blocks_per_row
+        .checked_mul(34)
+        .context("Q8_0 row_bytes overflow")?;
+    let need = n_rows
+        .checked_mul(row_bytes)
+        .context("Q8_0 total bytes overflow")?;
+    if raw.len() < need {
+        bail!("Q8_0 buffer too short: {} < {need}", raw.len());
+    }
+    let mut out = vec![0u16; n_rows * n_cols];
+    let out_addr = out.as_mut_ptr() as usize;
+    let workers = parallel_workers(n_rows, n_rows.saturating_mul(n_cols), 262_144)
+        .min(n_rows)
+        .max(1);
+    par_for(workers, |wi| {
+        let chunk = n_rows.div_ceil(workers);
+        let r0 = wi * chunk;
+        let r1 = (r0 + chunk).min(n_rows);
+        for r in r0..r1 {
+            let row_src = &raw[r * row_bytes..(r + 1) * row_bytes];
+            let dst_base = r * n_cols;
+            for b in 0..blocks_per_row {
+                let blk = &row_src[b * 34..(b + 1) * 34];
+                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                let base = dst_base + b * 32;
+                for j in 0..32 {
+                    let q = blk[2 + j] as i8 as f32;
+                    unsafe {
+                        *(out_addr as *mut u16).add(base + j) = bf16::from_f32(d * q).to_bits();
+                    }
+                }
+            }
+        }
+    });
+    Ok(out)
 }
 
 /// Pack `q8_0_fitq2` (`q_i8 [rows, cols/32, 32]`, `d_f16 [rows, cols/32]`, `alpha_f32 [rows]`)
@@ -1298,6 +1728,43 @@ mod tests {
                     let idx = r * cols + b * 32 + k;
                     let exp = (q_i8[idx] as f32) * d_eff;
                     assert!((dq[idx] - exp).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitq2_matrix_adjoint_and_dequant_match() {
+        let (rows, cols, l_rows, l_cols) = (32usize, 128usize, 25usize, 100usize);
+        let tr = rows / 16;
+        let tc = cols / 16;
+        let s_row: Vec<f32> = (0..rows).map(|r| 0.04 + 0.002 * r as f32).collect();
+        let suh_bits: Vec<u8> = (0..cols / 8).map(|i| (0xA5u8).wrapping_add(i as u8 * 17)).collect();
+        for code in [Fitq2Code::T2, Fitq2Code::T3, Fitq2Code::T3p5] {
+            let tw = code.tile_words() as usize;
+            let words: Vec<u32> = (0..tr * tc * tw)
+                .map(|i| (i as u32).wrapping_mul(0x9E37_79B9).wrapping_add(code as u32 + 1))
+                .collect();
+            let blob = pack_fitq2_matrix(code, rows, cols, &words, &s_row, Some(&suh_bits)).unwrap();
+            let mat = Fitq2Matrix::from_blob(blob.clone(), l_rows, l_cols).unwrap();
+            let t = 3usize;
+            let x: Vec<f64> = (0..t * l_cols).map(|i| ((i as f64) * 0.13).sin()).collect();
+            let dy: Vec<f64> = (0..t * l_rows).map(|i| ((i as f64) * 0.19).cos()).collect();
+            let y = mat.matmul_t(&x, t);
+            let mut dx = vec![0.0f64; t * l_cols];
+            mat.matmul_add_dx(&dy, t, &mut dx);
+            let lhs: f64 = y.iter().zip(&dy).map(|(a, b)| a * b).sum();
+            let rhs: f64 = x.iter().zip(&dx).map(|(a, b)| a * b).sum();
+            let rel = (lhs - rhs).abs() / lhs.abs().max(rhs.abs()).max(1e-12);
+            assert!(rel < 1e-11, "adjoint failed for {}: rel={rel}", code.as_str());
+
+            let (_, _, w_dense) = dequantize_matrix_fitq2(&blob).unwrap();
+            let bf = mat.dequant_to_bf16_mat();
+            for r in 0..l_rows {
+                for c in 0..l_cols {
+                    let a = bf16::from_bits(bf.data[r * l_cols + c]).to_f32();
+                    let b = w_dense[r * cols + c];
+                    assert!((a - b).abs() < 2e-2 * b.abs().max(1.0), "dequant mismatch ({r},{c}): {a} vs {b}");
                 }
             }
         }

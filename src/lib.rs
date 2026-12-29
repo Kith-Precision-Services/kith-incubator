@@ -22,6 +22,7 @@ pub mod loss;
 pub mod metal;
 pub mod nano;
 pub mod nemochonk;
+pub mod nemochonk_mtp;
 pub mod round;
 pub mod rows;
 pub mod slide;

@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// RMSNorm with a weight, one row a workgroup. y = w * x * r, r = (mean(x^2) + eps)^-1/2.
+// BWD: dx = r * w*dy - r^3 / D * x * sum(x * w * dy). ACC adds into OUT.
+// SAVE_R: stores per-row inverse RMS `r` into RINV for weight-gradient accumulation (`df2_rms_dw`).
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : enable
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BWD = 0u;
+layout(constant_id = 1) const uint ACC = 0u;
+layout(constant_id = 2) const uint SAVE_R = 0u;
+layout(push_constant) uniform Push { uint rows, d; float eps; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) readonly buffer DY { float dy[]; };
+layout(binding = 3) buffer O { float o[]; };
+layout(binding = 4) writeonly buffer RINV { float rinv[]; };
+#include "df2_sum.glsl"
+void main() {
+    const uint row_idx = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row_idx >= p.rows) return;
+    const uint row = row_idx * p.d, tid = gl_LocalInvocationID.x;
+    float ss = 0.0, xg = 0.0;
+    for (uint c = tid; c < p.d; c += 256u) {
+        const float v = x[row + c];
+        ss += v * v;
+        if (BWD == 1u) xg += v * w[c] * dy[row + c];
+    }
+    const float r = inversesqrt(wg_sum(ss) / float(p.d) + p.eps);
+    if (SAVE_R == 1u && tid == 0u) rinv[row_idx] = r;
+    const float q = BWD == 1u ? wg_sum(xg) * r * r * r / float(p.d) : 0.0;
+    for (uint c = tid; c < p.d; c += 256u) {
+        const float v = BWD == 1u ? r * w[c] * dy[row + c] - q * x[row + c] : r * w[c] * x[row + c];
+        if (ACC == 1u) o[row + c] += v; else o[row + c] = v;
+    }
+}

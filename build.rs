@@ -99,6 +99,9 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
         "glimmer_adafactor_row_stats", "glimmer_adafactor_col_stats",
         "glimmer_adafactor_factors", "glimmer_adafactor_urms",
         "glimmer_adafactor_clip", "glimmer_adafactor_step_bf16",
+        "df2_mm", "df2_rms", "df2_rms_dw", "df2_conv", "df2_qk", "df2_soft", "df2_dsoft",
+        "df2_blk", "df2_swiglu", "df2_axpy", "df2_loss", "df2_topk", "df2_sel", "df2_adamw",
+        "df2_sumsq",
     ];
 
     let mut jobs: Vec<(String, String, bool)> = Vec::new();
@@ -108,12 +111,21 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
     for name in DP {
         jobs.push((name.to_string(), format!("{name}_dp"), true));
     }
+    for name in ["df2_mm_cm_f16"] {
+        let out = out_dir.join(format!("{name}.spv"));
+        if !coopmat {
+            std::fs::write(&out, []).unwrap();
+        } else {
+            jobs.push((name.to_string(), name.to_string(), false));
+        }
+    }
     for name in [
         "attn_cm",
         "attn_cm_bwd",
         "mm_cm_bf16",
         "glimmer_bf16_mm_t_cm",
         "glimmer_bf16_mm_dx_cm",
+        "df2_mm_cm",
     ] {
         let out = out_dir.join(format!("{name}.spv"));
         if !cm_bf16 {

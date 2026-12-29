@@ -344,6 +344,198 @@ pub fn encode_d2t_safetensors(out: &D2tBuildOutput, full_vocab: usize) -> Result
     Ok(buf)
 }
 
+/// Sentinel stored in `D2tMap::t2d` for target token IDs outside the hot draft vocabulary.
+pub const D2T_OOV: u32 = u32::MAX;
+
+/// Bidirectional mapping between a compact hot draft vocabulary `[0..K)` and the full target
+/// vocabulary `[0..full_vocab)`. Shared by both `nemochonk_mtp` and `glimmer::dflash2`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct D2tMap {
+    /// Draft ID (`0..K`) -> target token ID (`0..full_vocab`), strictly ascending.
+    pub d2t: Vec<u32>,
+    /// Target token ID (`0..full_vocab`) -> draft ID (`0..K`) or `D2T_OOV`.
+    pub t2d: Vec<u32>,
+    pub full_vocab: usize,
+}
+
+impl D2tMap {
+    /// Validate a strictly ascending `d2t` table and construct the reverse `t2d` lookup table.
+    pub fn from_table(d2t: Vec<u32>, full_vocab: usize) -> Result<Self> {
+        if full_vocab == 0 || full_vocab >= D2T_OOV as usize {
+            bail!("d2t full_vocab {full_vocab} must be in 1..{}", D2T_OOV);
+        }
+        if d2t.is_empty() || d2t.len() > full_vocab {
+            bail!(
+                "d2t length {} must be in 1..={full_vocab}",
+                d2t.len()
+            );
+        }
+        let mut t2d = vec![D2T_OOV; full_vocab];
+        for (draft_id, &target_id) in d2t.iter().enumerate() {
+            let tid = target_id as usize;
+            if tid >= full_vocab {
+                bail!("d2t[{draft_id}] = {target_id} exceeds full_vocab={full_vocab}");
+            }
+            if draft_id > 0 && d2t[draft_id - 1] >= target_id {
+                bail!(
+                    "d2t table must be strictly ascending: d2t[{}]={} >= d2t[{draft_id}]={target_id}",
+                    draft_id - 1,
+                    d2t[draft_id - 1]
+                );
+            }
+            t2d[tid] = draft_id as u32;
+        }
+        Ok(Self {
+            d2t,
+            t2d,
+            full_vocab,
+        })
+    }
+
+    /// Load a `d2t` table from either a `.safetensors` file (tensor `"d2t"`, `I32`/`U32`)
+    /// or a raw little-endian `i32` `.bin` file.
+    pub fn load(path: &Path, full_vocab: usize) -> Result<Self> {
+        let raw = fs::read(path).with_context(|| format!("read d2t {}", path.display()))?;
+        let is_st = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"));
+        let table: Vec<u32> = if is_st {
+            let st = safetensors::SafeTensors::deserialize(&raw)
+                .with_context(|| format!("parse d2t safetensors {}", path.display()))?;
+            let tv = st
+                .tensor("d2t")
+                .with_context(|| format!("missing tensor 'd2t' in {}", path.display()))?;
+            if tv.shape().len() != 1 {
+                bail!("d2t tensor in {} must be 1D, got shape {:?}", path.display(), tv.shape());
+            }
+            match tv.dtype() {
+                safetensors::Dtype::I32 => tv
+                    .data()
+                    .chunks_exact(4)
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        if v < 0 {
+                            bail!("negative d2t[{i}] = {v} in {}", path.display());
+                        }
+                        Ok(v as u32)
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                safetensors::Dtype::U32 => tv
+                    .data()
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+                other => bail!("unsupported d2t dtype {other:?} in {}", path.display()),
+            }
+        } else {
+            if raw.len() % 4 != 0 {
+                bail!(
+                    "raw d2t file {} length {} is not a multiple of 4 bytes",
+                    path.display(),
+                    raw.len()
+                );
+            }
+            raw.chunks_exact(4)
+                .enumerate()
+                .map(|(i, c)| {
+                    let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    if v < 0 {
+                        bail!("negative d2t[{i}] = {v} in {}", path.display());
+                    }
+                    Ok(v as u32)
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        Self::from_table(table, full_vocab)
+    }
+
+    #[inline]
+    pub fn draft_vocab(&self) -> usize {
+        self.d2t.len()
+    }
+
+    #[inline]
+    pub fn target_to_draft(&self, target_id: u32) -> Option<u32> {
+        let v = *self.t2d.get(target_id as usize)?;
+        (v != D2T_OOV).then_some(v)
+    }
+
+    #[inline]
+    pub fn draft_to_target(&self, draft_id: u32) -> Option<u32> {
+        self.d2t.get(draft_id as usize).copied()
+    }
+
+    /// Filter a full-vocab sparse probability row using full-vocab `min_p` threshold, drop OOV
+    /// tokens, remap surviving IDs into `[0..K)`, renormalize surviving in-vocab probabilities to
+    /// sum to `1.0`, and return `(renormalized_in_vocab, surviving_in_vocab_mass)` where
+    /// `surviving_in_vocab_mass` lies in `[0.0, 1.0]` relative to the `min_p`-filtered full-vocab
+    /// target distribution.
+    pub fn remap_sparse_f64_with_mass(&self, raw: &[(u32, f64)], min_p: f64) -> (Vec<(u32, f64)>, f64) {
+        let max_p = raw
+            .iter()
+            .filter_map(|&(_, p)| (p.is_finite() && p > 0.0).then_some(p))
+            .fold(0.0f64, f64::max);
+        if max_p <= 0.0 {
+            return (Vec::new(), 0.0);
+        }
+        let thresh = if min_p > 0.0 { max_p * min_p } else { 0.0 };
+        let mut full_kept_sum = 0.0f64;
+        let mut kept: Vec<(u32, f64)> = Vec::new();
+        let mut in_vocab_sum = 0.0f64;
+        for &(tid, p) in raw {
+            if !p.is_finite() || p <= 0.0 || p < thresh {
+                continue;
+            }
+            full_kept_sum += p;
+            if let Some(did) = self.target_to_draft(tid) {
+                kept.push((did, p));
+                in_vocab_sum += p;
+            }
+        }
+        if kept.is_empty() || in_vocab_sum <= 0.0 || full_kept_sum <= 0.0 {
+            return (Vec::new(), 0.0);
+        }
+        let inv = 1.0 / in_vocab_sum;
+        for (_, p) in &mut kept {
+            *p *= inv;
+        }
+        let surviving_mass = (in_vocab_sum / full_kept_sum).clamp(0.0, 1.0);
+        (kept, surviving_mass)
+    }
+
+    /// Filter a full-vocab sparse probability row using full-vocab `min_p` threshold, drop OOV
+    /// tokens, remap surviving IDs into `[0..K)`, and renormalize to sum to `1.0`.
+    /// Returns an empty vector if no in-vocab mass survives (cleanly masking OOV rows).
+    pub fn remap_sparse_f64(&self, raw: &[(u32, f64)], min_p: f64) -> Vec<(u32, f64)> {
+        self.remap_sparse_f64_with_mass(raw, min_p).0
+    }
+
+    /// Gather the `K` hot rows of a `[full_vocab, dim]` `Bf16Mat` into a `[K, dim]` `Bf16Mat`.
+    pub fn slice_bf16_mat(&self, mat: &crate::glimmer::body::Bf16Mat) -> Result<crate::glimmer::body::Bf16Mat> {
+        if mat.out_dim < self.full_vocab {
+            bail!(
+                "Bf16Mat rows {} < d2t full_vocab {}",
+                mat.out_dim,
+                self.full_vocab
+            );
+        }
+        let dim = mat.in_dim;
+        let k = self.d2t.len();
+        let total_elems = k.checked_mul(dim).ok_or_else(|| anyhow!("d2t slice_bf16_mat size overflow"))?;
+        let mut out = Vec::with_capacity(total_elems);
+        for &tid in &self.d2t {
+            let r = tid as usize;
+            let start = r.checked_mul(dim).ok_or_else(|| anyhow!("d2t row offset overflow"))?;
+            let end = start.checked_add(dim).ok_or_else(|| anyhow!("d2t row end overflow"))?;
+            let slice = mat.data.get(start..end).ok_or_else(|| anyhow!("d2t row {r} out of bounds"))?;
+            out.extend_from_slice(slice);
+        }
+        Ok(crate::glimmer::body::Bf16Mat::from_bf16(k, dim, out))
+    }
+}
+
 fn load_rows_for_d2t(cli: &NemoChonkD2tExportCli) -> Result<Vec<D2tTokenRow>> {
     if cli.meta.is_none() && cli.rollouts.is_none() {
         bail!("provide at least one of --meta <meta.json> or --rollouts <rollouts.jsonl>");
@@ -2191,6 +2383,21 @@ mod tests {
         let view = st.tensor("d2t").expect("d2t tensor");
         assert_eq!(view.shape(), &[384]);
         assert_eq!(view.dtype(), safetensors::Dtype::I32);
+
+        // Verify D2tMap::load roundtrips both .safetensors and .bin files and remaps targets cleanly.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let st_path = dir.path().join("d2t.safetensors");
+        let bin_path = dir.path().join("d2t.bin");
+        fs::write(&st_path, &st_bytes).expect("write st");
+        let bin_bytes: Vec<u8> = out.table.iter().flat_map(|v| v.to_le_bytes()).collect();
+        fs::write(&bin_path, &bin_bytes).expect("write bin");
+        let m_st = D2tMap::load(&st_path, 1024).expect("load st");
+        let m_bin = D2tMap::load(&bin_path, 1024).expect("load bin");
+        assert_eq!(m_st, m_bin);
+        assert_eq!(m_st.draft_vocab(), 384);
+        assert_eq!(m_st.target_to_draft(427), None);
+        let d900 = m_st.target_to_draft(900).expect("900 in d2t");
+        assert_eq!(m_st.draft_to_target(d900), Some(900));
     }
 
     #[test]

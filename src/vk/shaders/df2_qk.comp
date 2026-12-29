@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Heads out of and back into a row. Row form [t, nh * hd]; head form [g, t, h, hd] with nh = ng * hpg.
+// NORM: y = R(t) (w * x * r), the weighted RMSNorm of one head then RoPE from a (cos, sin) table [t, hd / 2, 2].
+// MODE 0: head form from row form. MODE 1: the gradient of that, back to row form. MODE 2 (no NORM): row form from head form.
+// Without NORM the values only move.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(constant_id = 1) const uint NORM = 0u;
+layout(constant_id = 2) const uint ACC = 0u;
+layout(push_constant) uniform Push { uint t, nh, hpg, hd; float eps; } p;
+layout(binding = 0) readonly buffer X { float x[]; };       // row form (MODE 0, 1); head form (MODE 2)
+layout(binding = 1) readonly buffer W { float w[]; };
+layout(binding = 2) readonly buffer CS { vec2 cs[]; };
+layout(binding = 3) readonly buffer DY { float dy[]; };     // head form (MODE 1)
+layout(binding = 4) buffer O { float o[]; };
+#include "df2_sum.glsl"
+void put(uint ix, float v) { if (ACC == 1u) o[ix] += v; else o[ix] = v; }
+void main() {
+    const uint h = gl_WorkGroupID.x, t = gl_WorkGroupID.y, j = gl_LocalInvocationID.x, half_ = p.hd / 2u;
+    const uint row = t * p.nh * p.hd + h * p.hd;
+    const uint head = ((h / p.hpg) * p.t + t) * p.hpg * p.hd + (h % p.hpg) * p.hd;
+    const bool on = j < half_;
+    if (NORM == 0u) {
+        if (!on) return;
+        const uint dst = MODE == 0u ? head : row;
+        const uint src = MODE == 0u ? row : head;
+        put(dst + j, MODE == 1u ? dy[src + j] : x[src + j]);
+        put(dst + j + half_, MODE == 1u ? dy[src + j + half_] : x[src + j + half_]);
+        return;
+    }
+    const float x0 = on ? x[row + j] : 0.0, x1 = on ? x[row + j + half_] : 0.0;
+    const float r = inversesqrt(wg_sum(x0 * x0 + x1 * x1) / float(p.hd) + p.eps);
+    const vec2 c = on ? cs[t * half_ + j] : vec2(0.0);
+    const float w0 = on ? w[j] : 0.0, w1 = on ? w[j + half_] : 0.0;
+    if (MODE == 0u) {
+        if (!on) return;
+        const float y0 = x0 * r * w0, y1 = x1 * r * w1;
+        put(head + j, y0 * c.x - y1 * c.y);
+        put(head + j + half_, y1 * c.x + y0 * c.y);
+        return;
+    }
+    const float g0 = on ? dy[head + j] : 0.0, g1 = on ? dy[head + j + half_] : 0.0;
+    const float u0 = w0 * (g0 * c.x + g1 * c.y), u1 = w1 * (g1 * c.x - g0 * c.y);
+    const float q = wg_sum(x0 * u0 + x1 * u1) * r * r * r / float(p.hd);
+    if (!on) return;
+    put(row + j, r * u0 - q * x0);
+    put(row + j + half_, r * u1 - q * x1);
+}

@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// DFlash-2's two-tap grouped dynamic causal conv inside a block of `b` rows (the first row has no previous one):
+//   y[t, c] = (base[side, 0, c] + dyn[t, side, 0, c / g]) * x[t, c] + (base[side, 1, c] + dyn[t, side, 1, c / g]) * x[t - 1, c]
+// MODE 0: y from X. MODE 1: dx from DY (in X). MODE 2: ddyn += from X and DY, one group an invocation.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(push_constant) uniform Push { uint t, d, g, side, b; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer BK { float base[]; };
+layout(binding = 2) readonly buffer DYN { float dyn[]; };   // MODE 2: DY
+layout(binding = 3) buffer O { float o[]; };
+float w(uint t, uint tap, uint c) {
+    const uint ng = p.d / p.g;
+    return base[(p.side * 2u + tap) * p.d + c] + dyn[t * 4u * ng + (p.side * 2u + tap) * ng + c / p.g];
+}
+void main() {
+    const uint c = gl_GlobalInvocationID.x, t = gl_GlobalInvocationID.y;
+    if (t >= p.t) return;
+    if (MODE == 2u) {
+        const uint ng = p.d / p.g;
+        if (c >= ng) return;
+        float a = 0.0, b = 0.0;
+        for (uint i = c * p.g; i < (c + 1u) * p.g; ++i) {
+            const float dy = dyn[t * p.d + i];
+            a += dy * x[t * p.d + i];
+            if (t % p.b != 0u) b += dy * x[(t - 1u) * p.d + i];
+        }
+        o[t * 4u * ng + (p.side * 2u) * ng + c] += a;
+        o[t * 4u * ng + (p.side * 2u + 1u) * ng + c] += b;
+        return;
+    }
+    if (c >= p.d) return;
+    float v = w(t, 0u, c) * x[t * p.d + c];
+    if (MODE == 0u && t % p.b != 0u) v += w(t, 1u, c) * x[(t - 1u) * p.d + c];
+    if (MODE == 1u && t % p.b != p.b - 1u) v += w(t + 1u, 1u, c) * x[(t + 1u) * p.d + c];
+    o[t * p.d + c] = v;
+}

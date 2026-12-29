@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Accumulates RMSNorm weight gradient: dw[c] += sum_r dy[r, c] * x[r, c] * rinv[r].
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint rows, d; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer DY { float dy[]; };
+layout(binding = 2) readonly buffer RINV { float rinv[]; };
+layout(binding = 3) buffer DW { float dw[]; };
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= p.d) return;
+    float acc = 0.0;
+    for (uint r = 0u; r < p.rows; ++r) {
+        acc += dy[r * p.d + c] * x[r * p.d + c] * rinv[r];
+    }
+    dw[c] += acc;
+}

@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// The k largest logits of each row in order, one row a workgroup: k passes, each the best below the last taken.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint v, k; } p;
+layout(binding = 0) readonly buffer Z { float z[]; };
+layout(binding = 1) writeonly buffer I { uint ids[]; };
+layout(binding = 2) writeonly buffer V { float vals[]; };
+shared float s_v[256];
+shared uint s_i[256];
+void main() {
+    const uint row = gl_WorkGroupID.x * p.v, tid = gl_LocalInvocationID.x;
+    float lv = 1e38;
+    uint li = 0u;
+    for (uint k = 0u; k < p.k; ++k) {
+        float bv = -1e38;
+        uint bi = 0xFFFFFFFFu;
+        for (uint c = tid; c < p.v; c += 256u) {
+            const float x = z[row + c];
+            const bool below = k == 0u || x < lv || (x == lv && c > li);
+            if (below && (x > bv || (x == bv && c < bi))) { bv = x; bi = c; }
+        }
+        const float mv = subgroupMax(bv);
+        const uint mi = subgroupMin(bv == mv ? bi : 0xFFFFFFFFu);
+        if (subgroupElect()) { s_v[gl_SubgroupID] = mv; s_i[gl_SubgroupID] = mi; }
+        barrier();
+        lv = s_v[0]; li = s_i[0];
+        for (uint i = 1u; i < gl_NumSubgroups; ++i)
+            if (s_v[i] > lv || (s_v[i] == lv && s_i[i] < li)) { lv = s_v[i]; li = s_i[i]; }
+        barrier();
+        if (tid == 0u) { ids[gl_WorkGroupID.x * p.k + k] = li; vals[gl_WorkGroupID.x * p.k + k] = lv; }
+    }
+}

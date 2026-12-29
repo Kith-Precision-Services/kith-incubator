@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Scores to weights, one query row a workgroup. S[g, r, L + b]: the first L columns hold Q K^T over the crop's context
+// already; the last b are the block's own keys, scored here. A query of block m, slot i, sees context p with
+// p < a_m and p + window > a_m + i, and all of its own block. Everything else becomes 0.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Push { uint t, hpg, hd, l, b, window; float scale; } p;
+layout(binding = 0) buffer S { float s[]; };
+layout(binding = 1) readonly buffer Q { float q[]; };       // [g, r, hd]
+layout(binding = 2) readonly buffer KB { float kb[]; };     // [g, t, hd]
+layout(binding = 3) readonly buffer AN { uint anc[]; };
+#include "df2_sum.glsl"
+shared float s_mx[128];
+void main() {
+    const uint r = gl_WorkGroupID.x, g = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    const uint t = r / p.hpg, m = t / p.b, i = t % p.b, R = p.t * p.hpg, N = p.l + p.b;
+    const uint row = (g * R + r) * N, a = anc[m];
+    const uint lo = a + i + 1u > p.window ? a + i + 1u - p.window : 0u;
+    float mx = -1e30;
+    for (uint c = tid; c < p.b; c += 128u) {
+        float d = 0.0;
+        for (uint k = 0u; k < p.hd; ++k) d += q[(g * R + r) * p.hd + k] * kb[(g * p.t + m * p.b + c) * p.hd + k];
+        d *= p.scale;
+        s[row + p.l + c] = d;
+        mx = max(mx, d);
+    }
+    for (uint c = lo + tid; c < a; c += 128u) mx = max(mx, s[row + c]);
+    mx = subgroupMax(mx);
+    if (subgroupElect()) s_mx[gl_SubgroupID] = mx;
+    memoryBarrierBuffer();
+    barrier();
+    for (uint k = 0u; k < gl_NumSubgroups; ++k) mx = max(mx, s_mx[k]);
+    float z = 0.0;
+    for (uint c = tid; c < N; c += 128u) {
+        const bool ok = c >= p.l || (c >= lo && c < a);
+        const float e = ok ? exp(s[row + c] - mx) : 0.0;
+        s[row + c] = e;
+        z += e;
+    }
+    const float inv = 1.0 / wg_sum(z);
+    for (uint c = tid; c < N; c += 128u) s[row + c] *= inv;
+}

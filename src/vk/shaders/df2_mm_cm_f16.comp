@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Clean-room F16 cooperative-matrix twin of df2_mm_cm with an F32 accumulator for RDNA 3 / 3.5
+// and other Vulkan devices with VK_KHR_cooperative_matrix (float16 x float16 -> float32) without
+// VK_KHR_shader_bfloat16:
+//   C[z][i, j] (+)= alpha * sum_k A[z](i, k) * B[z](j, k)
+//   A(i, k) = TA ? a[k * lda + i] : a[i * lda + k]       B(j, k) = TB ? b[k * ldb + j] : b[j * ldb + k]
+// Each operand is F32 (FA/FB == 0) or packed BF16 u16 (FA/FB == 1), decoded to F32 and clamped to
+// finite F16 [-65504, 65504] as it is staged into shared memory, then accumulated in F32.
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+layout(local_size_x_id = 5) in;
+layout(constant_id = 0) const uint FA = 0u;   // 0 F32, 1 BF16 (u16 bits)
+layout(constant_id = 1) const uint FB = 0u;
+layout(constant_id = 2) const uint TA = 0u;
+layout(constant_id = 3) const uint TB = 0u;
+layout(constant_id = 4) const uint ACC = 0u;
+
+layout(constant_id = 6) const uint GM = 2u;
+layout(constant_id = 7) const uint GN = 2u;
+layout(constant_id = 8) const uint WM = 2u;
+layout(constant_id = 9) const uint WN = 2u;
+
+const uint WG = GM * GN * 64u;
+const uint BM = 16u * GM * WM, BN = 16u * GN * WN, BK = 32u;
+const uint LDS_K = BK + 8u;
+
+layout(push_constant) uniform Push {
+    uint m, n, k;
+    uint lda, sa;
+    uint ldb, sb;
+    uint ldc, sc;
+    float alpha;
+} p;
+
+layout(binding = 0) readonly buffer A32 { float a32[]; };
+layout(binding = 0) readonly buffer A16 { uint16_t a16[]; };
+layout(binding = 1) readonly buffer B32 { float b32[]; };
+layout(binding = 1) readonly buffer B16 { uint16_t b16[]; };
+layout(binding = 2) buffer C32 { float c32[]; };
+
+#define CM_A coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CM_B coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CM_C coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+shared float16_t As[BM * LDS_K];
+shared float16_t Bs[BN * LDS_K];
+shared float Ctmp[GM * GN * 256u];
+
+float16_t to_f16(float x) { return isnan(x) ? float16_t(x) : float16_t(clamp(x, -65504.0, 65504.0)); }
+float16_t rdA(uint ix) { return to_f16(FA == 1u ? uintBitsToFloat(uint(a16[ix]) << 16u) : a32[ix]); }
+float16_t rdB(uint ix) { return to_f16(FB == 1u ? uintBitsToFloat(uint(b16[ix]) << 16u) : b32[ix]); }
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint g = gl_SubgroupID;
+    const uint sl = gl_SubgroupInvocationID;
+    const uint sg_m = g / GN, sg_n = g % GN;
+    const uint n0 = gl_WorkGroupID.x * BN, m0 = gl_WorkGroupID.y * BM, z = gl_WorkGroupID.z;
+    const uint a0 = z * p.sa, b0 = z * p.sb, c0 = z * p.sc;
+    const bool full_m = m0 + BM <= p.m, full_n = n0 + BN <= p.n;
+
+    CM_C acc[WM][WN];
+    [[unroll]] for (uint im = 0u; im < WM; ++im)
+        [[unroll]] for (uint jn = 0u; jn < WN; ++jn) acc[im][jn] = CM_C(0.0);
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        const bool full_k = k0 + BK <= p.k;
+        if (full_m && full_k) {
+            for (uint e = lid * 4u; e < BM * BK; e += WG * 4u) {
+                if (TA == 1u) {
+                    const uint kk = e / BM, i = e % BM, ix = a0 + (k0 + kk) * p.lda + m0 + i;
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) As[(i + j) * LDS_K + kk] = rdA(ix + j);
+                } else {
+                    const uint i = e / BK, kk = e % BK, ix = a0 + (m0 + i) * p.lda + k0 + kk;
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) As[i * LDS_K + kk + j] = rdA(ix + j);
+                }
+            }
+        } else {
+            for (uint e = lid; e < BM * BK; e += WG) {
+                const uint i = e / BK, kk = e % BK, gi = m0 + i, gk = k0 + kk;
+                As[i * LDS_K + kk] = (gi < p.m && gk < p.k)
+                    ? rdA(a0 + (TA == 1u ? gk * p.lda + gi : gi * p.lda + gk)) : float16_t(0.0);
+            }
+        }
+        if (full_n && full_k) {
+            for (uint e = lid * 4u; e < BN * BK; e += WG * 4u) {
+                if (TB == 1u) {
+                    const uint kk = e / BN, i = e % BN, ix = b0 + (k0 + kk) * p.ldb + n0 + i;
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) Bs[(i + j) * LDS_K + kk] = rdB(ix + j);
+                } else {
+                    const uint i = e / BK, kk = e % BK, ix = b0 + (n0 + i) * p.ldb + k0 + kk;
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) Bs[i * LDS_K + kk + j] = rdB(ix + j);
+                }
+            }
+        } else {
+            for (uint e = lid; e < BN * BK; e += WG) {
+                const uint i = e / BK, kk = e % BK, gi = n0 + i, gk = k0 + kk;
+                Bs[i * LDS_K + kk] = (gi < p.n && gk < p.k)
+                    ? rdB(b0 + (TB == 1u ? gk * p.ldb + gi : gi * p.ldb + gk)) : float16_t(0.0);
+            }
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < BK; kk += 16u) {
+            CM_A am[WM];
+            CM_B bm[WN];
+            [[unroll]] for (uint im = 0u; im < WM; ++im)
+                coopMatLoad(am[im], As, (sg_m * WM + im) * 16u * LDS_K + kk, LDS_K, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint jn = 0u; jn < WN; ++jn)
+                coopMatLoad(bm[jn], Bs, (sg_n * WN + jn) * 16u * LDS_K + kk, LDS_K, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint im = 0u; im < WM; ++im)
+                [[unroll]] for (uint jn = 0u; jn < WN; ++jn) acc[im][jn] = coopMatMulAdd(am[im], bm[jn], acc[im][jn]);
+        }
+        barrier();
+    }
+
+    const uint t0 = g * 256u;
+    [[unroll]] for (uint im = 0u; im < WM; ++im) {
+        const uint gm0 = m0 + (sg_m * WM + im) * 16u;
+        [[unroll]] for (uint jn = 0u; jn < WN; ++jn) {
+            const uint gn0 = n0 + (sg_n * WN + jn) * 16u;
+            coopMatStore(acc[im][jn], Ctmp, t0, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = sl; e < 256u; e += gl_SubgroupSize) {
+                const uint gm = gm0 + (e >> 4u), gn = gn0 + (e & 15u);
+                if (gm < p.m && gn < p.n) {
+                    const uint ix = c0 + gm * p.ldc + gn;
+                    const float v = p.alpha * Ctmp[t0 + e];
+                    if (ACC == 1u) c32[ix] += v; else c32[ix] = v;
+                }
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+    }
+}

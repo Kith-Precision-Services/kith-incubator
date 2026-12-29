@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// AdamW over one flat parameter buffer; the gradient is scaled (clip, accumulation) on the way in.
+// Decoupled weight decay applies only to 2D matrix / LoRA parameters (`i < p.n_wd`), never 1D RMSNorm gains.
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint n, n_wd; float gs, lr, b1, b2, c1, c2, eps, wd; } p;
+layout(binding = 0) buffer P { float w[]; };
+layout(binding = 1) readonly buffer G { float g[]; };
+layout(binding = 2) buffer M { float m[]; };
+layout(binding = 3) buffer V { float v[]; };
+void main() {
+    const uint i = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 256u + gl_LocalInvocationID.x;
+    if (i >= p.n) return;
+    const float d = g[i] * p.gs;
+    const float a = p.b1 * m[i] + (1.0 - p.b1) * d, b = p.b2 * v[i] + (1.0 - p.b2) * d * d;
+    m[i] = a;
+    v[i] = b;
+    const float wd = (i < p.n_wd) ? p.wd : 0.0;
+    w[i] -= p.lr * (a * p.c1 / (sqrt(b * p.c2) + p.eps) + wd * w[i]);
+}

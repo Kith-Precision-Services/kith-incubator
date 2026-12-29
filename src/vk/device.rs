@@ -209,6 +209,8 @@ pub struct Gpu {
     pub coopmat: bool,
     /// VK_KHR_shader_bfloat16 with bf16 cooperative matrices enabled (under the same lift, where the device has them; else false)
     pub coopmat_bf16: bool,
+    /// True when `VK_KHR_cooperative_matrix` reports a 16x16x16 `FLOAT16 x FLOAT16 + FLOAT32 -> FLOAT32` subgroup matrix.
+    pub coopmat_f16_f32: bool,
     /// VK_EXT_external_memory_host enabled (only when opened via `open_index_with_host_import`).
     pub ext_memory_host: bool,
     /// Minimum host pointer alignment reported by VK_EXT_external_memory_host (0 when unavailable).
@@ -313,6 +315,7 @@ impl Gpu {
             shader_bfloat16_cooperative_matrix: vk::FALSE,
         };
         let mut coopmat_bf16 = false;
+        let mut coopmat_f16_f32 = false;
         if coopmat {
             if !has_ext("VK_KHR_cooperative_matrix") {
                 return Err("INCUBATOR_LIFT_F16_COOPMAT refused: the device has no VK_KHR_cooperative_matrix".into());
@@ -326,6 +329,19 @@ impl Gpu {
                     "INCUBATOR_LIFT_F16_COOPMAT refused: cooperativeMatrix {} vulkanMemoryModel {}",
                     cm.cooperative_matrix, vmm.vulkan_memory_model
                 ));
+            }
+            let ci_ext = ash::khr::cooperative_matrix::Instance::new(&inst.entry, i);
+            if let Ok(props_list) = unsafe { ci_ext.get_physical_device_cooperative_matrix_properties(physical) } {
+                coopmat_f16_f32 = props_list.iter().any(|p| {
+                    p.m_size == 16
+                        && p.n_size == 16
+                        && p.k_size == 16
+                        && p.a_type == vk::ComponentTypeKHR::FLOAT16
+                        && p.b_type == vk::ComponentTypeKHR::FLOAT16
+                        && p.c_type == vk::ComponentTypeKHR::FLOAT32
+                        && p.result_type == vk::ComponentTypeKHR::FLOAT32
+                        && p.scope == vk::ScopeKHR::SUBGROUP
+                });
             }
             names.push(c"VK_KHR_cooperative_matrix".as_ptr());
             want_cm = want_cm.cooperative_matrix(true);
@@ -395,6 +411,7 @@ impl Gpu {
             timestamp_valid_bits: families[queue_family as usize].timestamp_valid_bits,
             coopmat,
             coopmat_bf16,
+            coopmat_f16_f32,
             ext_memory_host,
             min_imported_host_ptr_alignment: if ext_memory_host { host_mem_props.min_imported_host_pointer_alignment } else { 0 },
             pool,

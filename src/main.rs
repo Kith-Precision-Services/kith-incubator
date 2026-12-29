@@ -162,6 +162,18 @@ enum Verb {
     GlimmerSolospecCompress(incubator::glimmer::GlimmerSolospecCompressCli),
     /// Train a clean-room SoloSpec LiteTree 2-gram candidate rescoring head and export safetensors
     GlimmerLitetreeTrain(incubator::glimmer::GlimmerLitetreeTrainCli),
+    /// Train a DFlash-2 drafter (LoRA or `--train-full` with `--init-config` and optional `--d2t-path`) on captured walks
+    GlimmerDflash2Sit(incubator::glimmer::Dflash2SitCli),
+    /// Evaluate tokens landed per step of a DFlash-2 drafter on captured walks with Annul's tree
+    GlimmerDflash2Eval(incubator::glimmer::Dflash2EvalCli),
+    /// Merge a DFlash-2 LoRA adapter into a BF16 drafter directory Annul loads
+    GlimmerDflash2Merge(incubator::glimmer::Dflash2MergeCli),
+    /// Smoke-test Mistral 5 NemoChonk-Nano native 1-layer MTP (`blk.40`) FITQ2 loader and unrolled BPTT
+    NemochonkMtpSmoke(incubator::nemochonk_mtp::NemochonkMtpSmokeCli),
+    /// Train on-policy LoRA/norm/router/full-dense alignment for NemoChonk-Nano native 1-layer MTP (`blk.40`)
+    NemochonkMtpSit(incubator::nemochonk_mtp::NemochonkMtpSitCli),
+    /// Train LiteTree 2-gram candidate rescorer on unrolled NemoChonk-Nano MTP hidden states
+    NemochonkMtpLitetree(incubator::nemochonk_mtp::NemochonkMtpLitetreeCli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -4964,6 +4976,30 @@ fn main() -> ExitCode {
         Verb::GlimmerLitetreeTrain(a) => match incubator::glimmer::run_litetree_train_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
             Err(e) => { eprintln!("glimmer-litetree-train: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerDflash2Sit(a) => match incubator::glimmer::run_dflash2_sit_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-dflash2-sit: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerDflash2Eval(a) => match incubator::glimmer::run_dflash2_eval_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-dflash2-eval: FAILED: {e:#}"); 1 }
+        },
+        Verb::GlimmerDflash2Merge(a) => match incubator::glimmer::run_dflash2_merge_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("glimmer-dflash2-merge: FAILED: {e:#}"); 1 }
+        },
+        Verb::NemochonkMtpSmoke(a) => match incubator::nemochonk_mtp::run_smoke_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("nemochonk-mtp-smoke: FAILED: {e:#}"); 1 }
+        },
+        Verb::NemochonkMtpSit(a) => match incubator::nemochonk_mtp::run_sit_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("nemochonk-mtp-sit: FAILED: {e:#}"); 1 }
+        },
+        Verb::NemochonkMtpLitetree(a) => match incubator::nemochonk_mtp::run_litetree_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("nemochonk-mtp-litetree: FAILED: {e:#}"); 1 }
         },
     };
     ExitCode::from(code)

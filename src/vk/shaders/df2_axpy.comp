@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// y = a x + b y
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Push { uint n; float a, b; } p;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) buffer Y { float y[]; };
+void main() {
+    const uint i = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 256u + gl_LocalInvocationID.x;
+    if (i < p.n) y[i] = p.a * x[i] + (p.b == 0.0 ? 0.0 : p.b * y[i]);
+}

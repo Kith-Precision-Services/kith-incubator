@@ -21,6 +21,7 @@ pub mod cache;
 pub mod care_gate;
 pub mod cli;
 pub mod config;
+pub mod dflash2;
 pub mod exl3;
 pub mod fitq2;
 pub mod fitq2_bank;
@@ -58,6 +59,10 @@ pub use cli::{
     GlimmerTranslateCli,
 };
 pub use config::{GlimmerConfig, LayerKind};
+pub use dflash2::{
+    run_dflash2_eval_cli, run_dflash2_merge_cli, run_dflash2_sit_cli, Dflash2EvalCli,
+    Dflash2MergeCli, Dflash2SitCli,
+};
 pub use exl3::{
     dequant_q6_k, dequantize_matrix_exl3, dequantize_matrix_exl3_i8, evaluate_mixa_kld_witness,
     exl3_i8_pair_decode, exl3_i8_suh_tag, plan_muse_glimmer_mixa, plan_muse_glimmer_mixa_with,
@@ -68,10 +73,11 @@ pub use exl3::{
     EXL3_I8_L_BITS, EXL3_I8_MAGIC, HARD_SUB3_BPW_CEILING,
 };
 pub use fitq2::{
-    dequantize_matrix_fitq2, extract_msb_ring_state, fitq2_syav_decode_u8x4,
-    fitq2_t3p5_decode_u8x4, fitq2_t3p5_u8x4_to_i8x4, pack_fine_words_f2_tile, pack_fitq2_matrix,
-    pack_q8_0_with_alpha, repack_lsb_syms_to_msb_ring_words, run_fitq2_pack_cli,
-    symbols_to_msb_ring_words_tile, Fitq2Code, Fitq2Header, GlimmerFitq2PackCli, FITQ2_MAGIC,
+    dequant_q8_0_to_bf16_rows, dequantize_matrix_fitq2, extract_msb_ring_state,
+    fitq2_syav_decode_u8x4, fitq2_t3p5_decode_u8x4, fitq2_t3p5_u8x4_to_i8x4,
+    pack_fine_words_f2_tile, pack_fitq2_matrix, pack_q8_0_with_alpha,
+    repack_lsb_syms_to_msb_ring_words, run_fitq2_pack_cli, symbols_to_msb_ring_words_tile,
+    Fitq2Code, Fitq2Header, Fitq2Matrix, GlimmerFitq2PackCli, FITQ2_MAGIC,
 };
 #[cfg(target_os = "macos")]
 pub use fitq2_bank::run_glimmer_fitq2_bank_cli;

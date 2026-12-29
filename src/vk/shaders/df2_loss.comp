@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// The draft logits against the target sampled distribution (top-k, nucleus-cut and renormalised), one row a workgroup.
+//   ce = -sum_k p_k log q_k        tv = 1/2 (sum_k |p_k - q_k| + 1 - sum_k q_k)
+// STATS row: ce, tv, accept = sum_k min(p_k, q_k), log-sum-exp. GRAD: the logits become the gradient, times the row's weight.
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint GRAD = 0u;
+layout(push_constant) uniform Push { uint v, k; float ce_w, tv_w; } p;
+layout(binding = 0) buffer Z { float z[]; };
+layout(binding = 1) readonly buffer TI { uint ti[]; };
+layout(binding = 2) readonly buffer TP { float tp[]; };
+layout(binding = 3) readonly buffer WT { float wt[]; };
+layout(binding = 4) writeonly buffer ST { float st[]; };
+#include "df2_sum.glsl"
+shared float s_mx[256], s_q[256];
+void main() {
+    const uint r = gl_WorkGroupID.x, row = r * p.v, tid = gl_LocalInvocationID.x;
+    float mx = -1e38;
+    for (uint c = tid; c < p.v; c += 256u) mx = max(mx, z[row + c]);
+    mx = subgroupMax(mx);
+    if (subgroupElect()) s_mx[gl_SubgroupID] = mx;
+    barrier();
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) mx = max(mx, s_mx[i]);
+    float e = 0.0;
+    for (uint c = tid; c < p.v; c += 256u) e += exp(z[row + c] - mx);
+    const float se = wg_sum(e), lse = mx + log(se), inv = 1.0 / se;
+    float ce = 0.0, ad = 0.0, sq = 0.0, ac = 0.0, sg = 0.0;
+    for (uint k = tid; k < p.k; k += 256u) {
+        const float pk = tp[r * p.k + k];
+        if (pk <= 0.0) continue;
+        const float zk = z[row + ti[r * p.k + k]], qk = exp(zk - lse);
+        s_q[k] = qk;
+        ce -= pk * (zk - lse);
+        ad += abs(pk - qk);
+        sq += qk;
+        ac += min(pk, qk);
+        sg += qk * (qk < pk ? -1.0 : 0.0);     // sum q s, counted from s = +1/2 everywhere
+    }
+    barrier();
+    ce = wg_sum(ce); ad = wg_sum(ad); sq = wg_sum(sq); ac = wg_sum(ac); sg = wg_sum(sg);
+    if (tid == 0u) {
+        st[r * 4u] = ce; st[r * 4u + 1u] = 0.5 * (ad + 1.0 - sq); st[r * 4u + 2u] = ac; st[r * 4u + 3u] = lse;
+    }
+    if (GRAD == 0u) return;
+    const float w = wt[r];
+    // s - s_bar for the rest of the vocabulary, where s = +1/2 and s_bar = 1/2 + sg
+    const float rest = p.ce_w - p.tv_w * sg;
+    for (uint c = tid; c < p.v; c += 256u) z[row + c] = w == 0.0 ? 0.0 : w * rest * exp(z[row + c] - mx) * inv;
+    memoryBarrierBuffer();
+    barrier();
+    if (w == 0.0) return;
+    for (uint k = tid; k < p.k; k += 256u) {
+        const float pk = tp[r * p.k + k];
+        if (pk <= 0.0) continue;
+        z[row + ti[r * p.k + k]] += w * ((s_q[k] < pk ? -p.tv_w * s_q[k] : 0.0) - p.ce_w * pk);
+    }
+}
