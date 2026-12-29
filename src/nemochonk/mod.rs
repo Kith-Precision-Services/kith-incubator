@@ -6,6 +6,7 @@
 //! - Canonical `"FM2E"` (512-expert `"FTQ2"` MoE container) GGUF packer & verifier
 
 pub mod config;
+pub mod factory;
 pub mod fitq2_metal;
 pub mod forward;
 pub mod gguf_pack;
@@ -14,6 +15,13 @@ pub mod metal_ops;
 pub mod prune;
 
 pub use config::{BlockMap, NemoChonkParams};
+pub use factory::{
+    build_d2t_table, compute_aggregate_prefill_metrics, encode_d2t_safetensors,
+    evaluate_writer_floor, generate_stratified_prompts, render_mistral5_completion_text,
+    render_mistral5_prompt_text, run_nemochonk_collect_rollouts_cli, run_nemochonk_d2t_export_cli,
+    run_nemochonk_prefill_probe_cli, AggregatePrefillMetrics, D2tBuildOutput, D2tTokenRow,
+    NemoChonkCollectRolloutsCli, NemoChonkD2tExportCli, NemoChonkPrefillProbeCli,
+};
 #[cfg(target_os = "macos")]
 pub use fitq2_metal::{
     quantize_experts_batch_fitq2_metal, quantize_matrix_fitq2_block_ldlq, Fitq2QuantResult,

@@ -144,6 +144,12 @@ enum Verb {
     NemochonkWitness(incubator::nemochonk::NemoChonkWitnessCli),
     /// Streaming GGUF v3 packer for NemoChonk-Nano FITQ2 (`FM2E` MoE + pinned BF16/F32/Q8_0 layout)
     NemochonkPackGguf(incubator::nemochonk::NemoChonkPackGgufCli),
+    /// Export 3x completion-weighted 128-aligned `d2t` (`262,144 -> 32,768`) MTP vocabulary LUT
+    NemochonkD2tExport(incubator::nemochonk::NemoChonkD2tExportCli),
+    /// Collect or export 2,600 stratified NemoChonk-Nano rollouts with polite `/health` + `/slots` gating
+    NemochonkCollectRollouts(incubator::nemochonk::NemoChonkCollectRolloutsCli),
+    /// Measure true wall-clock aggregate prefill tok/s and mixed reader+writer decode floor over SSE
+    NemochonkPrefillProbe(incubator::nemochonk::NemoChonkPrefillProbeCli),
     /// Stream frozen Muse Glimmer 1.5 prefix layers `0..split_layer` into a BF16 hidden cache for fast tail sits
     GlimmerCache(incubator::glimmer::GlimmerCacheCli),
     /// Stream Muse Glimmer 1.5 layers once to cache draft-layer KV and teacher top-K probabilities for SoloSpec
@@ -4922,6 +4928,18 @@ fn main() -> ExitCode {
         Verb::NemochonkPackGguf(a) => match incubator::nemochonk::run_nemochonk_pack_gguf_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
             Err(e) => { eprintln!("nemochonk-pack-gguf: FAILED: {e:#}"); 1 }
+        },
+        Verb::NemochonkD2tExport(a) => match incubator::nemochonk::run_nemochonk_d2t_export_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("nemochonk-d2t-export: FAILED: {e:#}"); 1 }
+        },
+        Verb::NemochonkCollectRollouts(a) => match incubator::nemochonk::run_nemochonk_collect_rollouts_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("nemochonk-collect-rollouts: FAILED: {e:#}"); 1 }
+        },
+        Verb::NemochonkPrefillProbe(a) => match incubator::nemochonk::run_nemochonk_prefill_probe_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("nemochonk-prefill-probe: FAILED: {e:#}"); 1 }
         },
         Verb::GlimmerCache(a) => match incubator::glimmer::run_cache_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
