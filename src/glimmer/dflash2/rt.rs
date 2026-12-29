@@ -30,13 +30,13 @@ shaders! {
     MmCm => "df2_mm_cm", MmCmF16 => "df2_mm_cm_f16", Mm => "df2_mm", Rms => "df2_rms", RmsDw => "df2_rms_dw",
     Conv => "df2_conv", Qk => "df2_qk", Soft => "df2_soft", DSoft => "df2_dsoft",
     Blk => "df2_blk", Swiglu => "df2_swiglu", Axpy => "df2_axpy", Loss => "df2_loss",
-    TopK => "df2_topk", Sel => "df2_sel", AdamW => "df2_adamw", SumSq => "df2_sumsq",
+    TopK => "df2_topk", Sel => "df2_sel", SelCbBwd => "df2_sel_cb_bwd", AdamW => "df2_adamw", SumSq => "df2_sumsq",
 }
 
 /// Subgroup size the cooperative-matrix kernel is written for (four whole subgroups a workgroup).
 const CM_SUBGROUP: u32 = 64;
 const SETS_PER_POOL: u32 = 512;
-const BINDS_PER_SET: u32 = 12;
+const BINDS_PER_SET: u32 = 16;
 /// Dispatches per submission: short enough that no submission comes near the driver's ring timeout.
 const DISPATCHES_PER_SUBMIT: u32 = 48;
 const MAX_QUERIES: u32 = 8192;

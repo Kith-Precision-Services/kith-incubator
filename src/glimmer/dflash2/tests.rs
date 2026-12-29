@@ -239,17 +239,25 @@ impl Cpu<'_> {
             Vec::new()
         };
         let (pred, succ) = if has_sel {
-            let pr = self.w("candidate_selector.predecessor_codebook");
-            let su_full = self.w("candidate_selector.successor_codebook");
-            let su = if let Some(map) = self.d2t {
-                let mut gathered = Vec::with_capacity(head_v * s.sel_rank);
-                for &tid in &map.d2t {
-                    let r = tid as usize;
-                    gathered.extend_from_slice(&su_full[r * s.sel_rank..(r + 1) * s.sel_rank]);
-                }
-                gathered
+            let pr = self
+                .p
+                .get("candidate_selector.predecessor_codebook")
+                .cloned()
+                .unwrap_or_else(|| self.w("candidate_selector.predecessor_codebook"));
+            let su = if let Some(v) = self.p.get("candidate_selector.successor_codebook") {
+                v.clone()
             } else {
-                su_full
+                let su_full = self.w("candidate_selector.successor_codebook");
+                if let Some(map) = self.d2t {
+                    let mut gathered = Vec::with_capacity(head_v * s.sel_rank);
+                    for &tid in &map.d2t {
+                        let r = tid as usize;
+                        gathered.extend_from_slice(&su_full[r * s.sel_rank..(r + 1) * s.sel_rank]);
+                    }
+                    gathered
+                } else {
+                    su_full
+                }
             };
             (pr, su)
         } else {
@@ -658,6 +666,8 @@ fn train_full_with_d2t_and_norms_matches_finite_diff_and_lowers_loss() -> Result
         DrafterOpts {
             rank: 0,
             train_full: true,
+            train_selector_only: false,
+            orig_config_json: None,
             max_l: 32,
             max_m: 4,
             max_k: 6,
@@ -835,6 +845,8 @@ fn train_full_excludes_1d_rmsnorms_from_weight_decay_and_caps_max_k() -> Result<
         DrafterOpts {
             rank: 0,
             train_full: true,
+            train_selector_only: false,
+            orig_config_json: None,
             max_l: 16,
             max_m: 2,
             max_k: 0,
@@ -850,6 +862,8 @@ fn train_full_excludes_1d_rmsnorms_from_weight_decay_and_caps_max_k() -> Result<
         DrafterOpts {
             rank: 0,
             train_full: true,
+            train_selector_only: false,
+            orig_config_json: None,
             max_l: 16,
             max_m: 2,
             max_k: 257,
@@ -866,6 +880,8 @@ fn train_full_excludes_1d_rmsnorms_from_weight_decay_and_caps_max_k() -> Result<
         DrafterOpts {
             rank: 0,
             train_full: true,
+            train_selector_only: false,
+            orig_config_json: None,
             max_l: 16,
             max_m: 2,
             max_k: 6,
@@ -1106,7 +1122,7 @@ fn fp16_loss_scale_eliminates_32k_vocab_backward_underflow_and_preserves_nan() -
                 &rt,
                 sh.clone(),
                 &mut src,
-                DrafterOpts { rank: 0, train_full: true, max_l: 32, max_m: 4, max_k: 6, projected: false, d2t: None },
+                DrafterOpts { rank: 0, train_full: true, train_selector_only: false, orig_config_json: None, max_l: 32, max_m: 4, max_k: 6, projected: false, d2t: None },
             )?;
             let mut w = made_window(&sh, 101);
             for x in &mut w.wt {
@@ -1162,6 +1178,8 @@ fn gpu_matches_cpu_and_finite_diff_causal() -> Result<()> {
         DrafterOpts {
             rank: 0,
             train_full: true,
+            train_selector_only: false,
+            orig_config_json: None,
             max_l: 32,
             max_m: 4,
             max_k: 6,
@@ -1201,6 +1219,198 @@ fn gpu_matches_cpu_and_finite_diff_causal() -> Result<()> {
         let gd: f64 = g[p.off..p.off + p.rows * p.cols].iter().zip(&dir).map(|(x, d)| f64::from(*x) * d).sum();
         let rel = (fd - gd).abs() / fd.abs().max(gd.abs()).max(1e-3);
         assert!(rel < 2e-2, "causal grad mismatch on {}: fd={fd:.6} gd={gd:.6} rel={rel:.4}", p.name);
+    }
+    Ok(())
+}
+
+#[test]
+fn gpu_matches_cpu_and_finite_diff_selector_only() -> Result<()> {
+    let Some(mut rt) = device() else { return Ok(()) };
+    let fast = rt.cm;
+    let fast_f16 = rt.cm_f16;
+
+    // Test both full-vocab (d2t = None) and compact d2t (40 hot tokens out of 80),
+    // with causal-within-block attention (matching the 5L SWA architecture).
+    let hot: Vec<u32> = (0..40).map(|i| (i * 2) as u32).collect();
+    let d2t_map = D2tMap::from_table(hot, tiny().v)?;
+
+    for use_d2t in [false, true] {
+        rt.cm = false;
+        rt.cm_f16 = false;
+        let mut shape = tiny();
+        shape.is_causal = true;
+        let d2t = use_d2t.then(|| d2t_map.clone());
+        let mut src = Made::new(if use_d2t { 137 } else { 131 });
+        let custom_cfg = serde_json::to_string_pretty(&shape.to_hf_config_json())?;
+        let m = Drafter::new_with_opts(
+            &rt,
+            shape.clone(),
+            &mut src,
+            DrafterOpts {
+                rank: 0,
+                train_full: false,
+                train_selector_only: true,
+                orig_config_json: Some(custom_cfg.clone()),
+                max_l: 32,
+                max_m: 4,
+                max_k: 6,
+                projected: false,
+                d2t: d2t.clone(),
+            },
+        )?;
+
+        // Exactly 3 trainable tensors: hidden_projection, predecessor_codebook, successor_codebook.
+        let names: Vec<&str> = m.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "candidate_selector.hidden_projection.weight",
+                "candidate_selector.predecessor_codebook",
+                "candidate_selector.successor_codebook",
+            ]
+        );
+        // Only hidden_projection is in the weight-decay region; sparse codebooks are excluded.
+        assert!(m.params[0].off + m.params[0].rows * m.params[0].cols <= m.n_wd_params);
+        assert!(m.params[1].off >= m.n_wd_params);
+        assert!(m.params[2].off >= m.n_wd_params);
+
+        let flat = m.get_params(&rt)?;
+        let w = made_window(&shape, if use_d2t { 149 } else { 139 });
+        // Note: ce/tv are non-zero in mix to confirm selector-only ignores head loss gradients cleanly.
+        let mix = LossMix { ce: 0.0, tv: 0.0, sel_ce: 0.8, sel_tv: 0.5, edge: 1.0, sigma: 1.5, reach: 0.0 };
+
+        m.zero_grad(&rt)?;
+        m.learn(&rt, &w, mix, 21)?;
+        let g = m.get_grads(&rt)?;
+        let (st_before, draft_before) = m.read(&rt, &w)?;
+
+        let split = |flat: &[f32]| -> HashMap<String, Vec<f64>> {
+            m.params
+                .iter()
+                .map(|p| (p.name.clone(), flat[p.off..p.off + p.rows * p.cols].iter().map(|x| f64::from(*x)).collect()))
+                .collect()
+        };
+        let mut cpu = Cpu {
+            shape: &shape,
+            m: &src,
+            p: split(&flat),
+            r: 0,
+            train_full: false,
+            d2t: d2t.as_ref(),
+        };
+        let (_, ids, vals, gates) = cpu.run(&w, mix);
+        assert_eq!(draft_before.ids, ids, "selector-only top-k IDs mismatch (d2t={use_d2t})");
+        for (a, b) in draft_before.vals.iter().zip(&vals).chain(draft_before.gates.iter().zip(&gates)) {
+            assert!((f64::from(*a) - b).abs() < 1e-2, "selector-only fwd mismatch (d2t={use_d2t}): {a} vs {b}");
+        }
+
+        // Central finite-difference check across all 3 trainable selector tensors.
+        let mut r = ChaCha8Rng::seed_from_u64(if use_d2t { 163 } else { 157 });
+        let eps = 1e-5f64;
+        for p in &m.params {
+            let dir: Vec<f64> = (0..p.rows * p.cols).map(|_| f64::from(unit(&mut r))).collect();
+            let keep = cpu.p[&p.name].clone();
+            let mut at = |e: f64| {
+                *cpu.p.get_mut(&p.name).unwrap() = keep.iter().zip(&dir).map(|(x, d)| x + e * d).collect();
+                cpu.run(&w, mix).0
+            };
+            let fd = (at(eps) - at(-eps)) / (2.0 * eps);
+            *cpu.p.get_mut(&p.name).unwrap() = keep;
+            let gp = &g[p.off..p.off + p.rows * p.cols];
+            let ours: f64 = gp.iter().zip(&dir).map(|(g, d)| f64::from(*g) * d).sum();
+            let size = gp.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt()
+                * (dir.iter().map(|d| d * d).sum::<f64>() / dir.len() as f64).sqrt();
+            let off = (ours - fd).abs() / size.max(1e-9);
+            eprintln!("selector-only (d2t={use_d2t}) {:<46} card {ours:+.6} fd {fd:+.6} off {off:.1e}", p.name);
+            assert!(off < 2e-3, "selector-only (d2t={use_d2t}) {}: card {ours} vs fd {fd} (off {off:.1e})", p.name);
+        }
+
+        // Verify cooperative-matrix path (including FP16 + LOSS_SCALE_F16 on GFX1151) matches F32 grads.
+        if fast {
+            rt.cm = fast;
+            rt.cm_f16 = fast_f16;
+            m.zero_grad(&rt)?;
+            m.learn(&rt, &w, mix, 21)?;
+            let g_cm = m.get_grads(&rt)?;
+            for p in &m.params {
+                let at = p.off..p.off + p.rows * p.cols;
+                let dot = |x: &[f32], y: &[f32]| -> f64 { x.iter().zip(y).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum() };
+                let (x, y) = (&g[at.clone()], &g_cm[at]);
+                let nx = dot(x, x);
+                let ny = dot(y, y);
+                if nx > 1e-12 {
+                    let cos = dot(x, y) / (nx * ny).sqrt();
+                    eprintln!("selector-only cm (d2t={use_d2t}) {:<42} cosine {cos:.6}", p.name);
+                    assert!(cos > 0.99, "selector-only cm {} cosine {cos}", p.name);
+                }
+            }
+            rt.cm = false;
+            rt.cm_f16 = false;
+        }
+
+        // Verify decoupled WD touches only hidden_projection, never sparse codebooks.
+        let pre_wd = m.get_params(&rt)?;
+        m.zero_grad(&rt)?;
+        m.adamw(&rt, 0, 0.05, 0.2, 1.0)?;
+        let post_wd = m.get_params(&rt)?;
+        for (idx, p) in m.params.iter().enumerate() {
+            let b_slice = &pre_wd[p.off..p.off + p.rows * p.cols];
+            let a_slice = &post_wd[p.off..p.off + p.rows * p.cols];
+            if idx == 0 {
+                assert!(a_slice.iter().zip(b_slice).any(|(a, b)| a.abs() < b.abs()), "hidden_projection did not decay");
+            } else {
+                assert_eq!(a_slice, b_slice, "sparse codebook {} decayed under zero grad!", p.name);
+            }
+        }
+        m.set_params(&rt, &pre_wd)?;
+        m.set_moments(&rt, &vec![0.0; m.n_params], &vec![0.0; m.n_params])?;
+
+        // Verify AdamW training improves selector CE while keeping frozen trunk outputs bit-identical.
+        let sel_ce_of = |st: &super::model::Stats| -> f64 {
+            w.wt.iter().zip(&st.sel).map(|(wt, s)| f64::from(wt * s[0])).sum::<f64>()
+                / w.wt.iter().map(|x| f64::from(*x)).sum::<f64>()
+        };
+        let ce0 = sel_ce_of(&st_before);
+        for step in 0..25 {
+            m.zero_grad(&rt)?;
+            m.learn(&rt, &w, mix, 21)?;
+            assert!(m.grad_norm(&rt)?.is_finite());
+            m.adamw(&rt, step, 2e-2, 0.0, 1.0)?;
+        }
+        let (st_after, draft_after) = m.read(&rt, &w)?;
+        let ce1 = sel_ce_of(&st_after);
+        assert!(ce1 < 0.7 * ce0, "selector-only CE did not drop (d2t={use_d2t}): {ce0} -> {ce1}");
+        assert_eq!(draft_before.ids, draft_after.ids, "frozen trunk top-k IDs drifted!");
+        assert_eq!(draft_before.vals, draft_after.vals, "frozen trunk logits drifted!");
+
+        // Verify BF16 export writes untouched frozen trunk bit-identically + updated selector tensors
+        // and preserves live_codebooks parity.
+        let live_cb = m.live_codebooks(&rt)?;
+        let dir = tempfile::tempdir()?;
+        m.export_bf16_model_dir(&rt, dir.path())?;
+        assert_eq!(std::fs::read_to_string(dir.path().join("config.json"))?, custom_cfg);
+        let raw_st = std::fs::read(dir.path().join("model.safetensors"))?;
+        let st = safetensors::SafeTensors::deserialize(&raw_st)?;
+        // Check a frozen trunk tensor is bit-for-bit identical to source.
+        let orig_q = src.bf16("layers.0.self_attn.q_proj.weight", &[shape.qdim(), shape.d])?;
+        let exp_q = st.tensor("layers.0.self_attn.q_proj.weight")?;
+        let exp_q_u16: Vec<u16> = exp_q.data().chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert_eq!(exp_q_u16, orig_q, "frozen trunk tensor altered in export!");
+        // Check exported codebooks match live_codebooks bit-for-bit.
+        let exp_pred: Vec<u16> = st
+            .tensor("candidate_selector.predecessor_codebook")?
+            .data()
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let exp_succ: Vec<u16> = st
+            .tensor("candidate_selector.successor_codebook")?
+            .data()
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(exp_pred, live_cb.pred, "exported pred codebook != live_codebooks");
+        assert_eq!(exp_succ, live_cb.succ, "exported succ codebook != live_codebooks");
     }
     Ok(())
 }

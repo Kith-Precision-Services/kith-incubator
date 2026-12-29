@@ -10,11 +10,12 @@
 #extension GL_KHR_shader_subgroup_basic : require
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint GRAD = 0u;
+layout(constant_id = 1) const uint CODEBOOK_F32 = 0u;
 layout(push_constant) uniform Push { uint v, c, r, k; float ce_w, tv_w, edge_w, sigma; uint seed, draws; } p;
 layout(binding = 0) readonly buffer CI { uint ci[]; };
 layout(binding = 1) readonly buffer CV { float cv[]; };
 layout(binding = 2) readonly buffer HP { float hp[]; };
-layout(binding = 3) readonly buffer PR { uint pred[]; };    // BF16 pairs
+layout(binding = 3) readonly buffer PR { uint pred[]; };    // BF16 pairs (CODEBOOK_F32=0) or F32 bits (CODEBOOK_F32=1)
 layout(binding = 4) readonly buffer SU { uint succ[]; };
 layout(binding = 5) readonly buffer PA { uint par[]; };     // [row, 2]: parent, true token
 layout(binding = 6) readonly buffer TI { uint ti[]; };
@@ -23,8 +24,13 @@ layout(binding = 8) readonly buffer WT { float wt[]; };
 layout(binding = 9) buffer DZ { float dz[]; };
 layout(binding = 10) buffer DH { float dh[]; };             // eval: the scores [row, c] go here
 layout(binding = 11) writeonly buffer ST { float st[]; };
-shared float s_g[256], s_s[32], s_p[32], s_d[32];
+layout(binding = 12) writeonly buffer SD { float sd_out[]; };
+layout(binding = 13) writeonly buffer DP { float dpred_row[]; };
+layout(binding = 14) writeonly buffer GT { float gate_row[]; };
+shared float s_g[256], s_hp[256], s_s[32], s_p[32], s_d[32];
 float half16(uint w, uint ix) { return uintBitsToFloat(((ix & 1u) == 1u ? (w >> 16) : (w & 0xFFFFu)) << 16); }
+float read_pred(uint ix) { return CODEBOOK_F32 != 0u ? uintBitsToFloat(pred[ix]) : half16(pred[ix >> 1], ix); }
+float read_succ(uint ix) { return CODEBOOK_F32 != 0u ? uintBitsToFloat(succ[ix]) : half16(succ[ix >> 1], ix); }
 uint mix_(uint x) {
     x = x * 747796405u + 2891336453u;
     x = ((x >> ((x >> 28) + 4u)) ^ x) * 277803737u;
@@ -37,12 +43,15 @@ float gumbel(uint row, uint draw, uint tok) {
 void main() {
     const uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
     const uint pa = par[row * 2u] * p.r;
-    if (tid < p.r) s_g[tid] = half16(pred[(pa + tid) >> 1], pa + tid);
+    if (tid < p.r) {
+        s_g[tid] = read_pred(pa + tid);
+        s_hp[tid] = hp[row * p.r + tid];
+    }
     barrier();
     if (tid < p.c) {
         const uint id = ci[row * p.c + tid], b = id * p.r;
         float s = cv[row * p.c + tid], q = 0.0;
-        for (uint i = 0u; i < p.r; ++i) s += hp[row * p.r + i] * s_g[i] * half16(succ[(b + i) >> 1], b + i);
+        for (uint i = 0u; i < p.r; ++i) s += s_hp[i] * s_g[i] * read_succ(b + i);
         for (uint k = 0u; k < p.k; ++k) if (ti[row * p.k + k] == id) q += tp[row * p.k + k];
         s_s[tid] = s;
         s_p[tid] = q;
@@ -92,13 +101,21 @@ void main() {
     }
     if (GRAD == 0u) return;
     barrier();
-    if (tid < p.c) dz[row * p.v + ci[row * p.c + tid]] += s_d[tid];
+    if (CODEBOOK_F32 == 0u) {
+        if (tid < p.c) dz[row * p.v + ci[row * p.c + tid]] += s_d[tid];
+    } else {
+        if (tid < p.c) sd_out[row * p.c + tid] = s_d[tid];
+    }
     if (tid < p.r) {
         float g = 0.0;
         for (uint j = 0u; j < p.c; ++j) {
             const uint b = ci[row * p.c + j] * p.r + tid;
-            g += s_d[j] * half16(succ[b >> 1], b);
+            g += s_d[j] * read_succ(b);
         }
         dh[row * p.r + tid] = g * s_g[tid];
+        if (CODEBOOK_F32 != 0u) {
+            dpred_row[row * p.r + tid] = g * s_hp[tid];
+            gate_row[row * p.r + tid] = s_hp[tid] * s_g[tid];
+        }
     }
 }

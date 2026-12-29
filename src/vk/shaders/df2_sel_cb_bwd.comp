@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// Race-free deterministic scatter-add backward for CandidateSelector codebooks:
+//   MODE == 0: d_pred[par[row * 2], i] += dpred_row[row, i]
+//   MODE == 1: d_succ[ci[row * c + j], i] += sd_out[row * c + j] * gate_row[row, i]
+// Disjoint token-ID bucketing ((tok & (buckets - 1)) == wg_y) guarantees at most one
+// invocation touches any (tok, i) element without requiring float atomics.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(push_constant) uniform Push { uint t, c, r, buckets; } p;
+layout(binding = 0) readonly buffer IDX { uint idx[]; };
+layout(binding = 1) readonly buffer DPR { float dpr[]; };
+layout(binding = 2) readonly buffer SD  { float sd[]; };
+layout(binding = 3) readonly buffer GT  { float gt[]; };
+layout(binding = 4) buffer OUT { float out_g[]; };
+void main() {
+    const uint i = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    const uint bucket = gl_WorkGroupID.y;
+    if (i >= p.r) return;
+    const uint mask = p.buckets - 1u;
+    if (MODE == 0u) {
+        for (uint row = 0u; row < p.t; ++row) {
+            const uint tok = idx[row * 2u];
+            if ((tok & mask) != bucket) continue;
+            const float v = dpr[row * p.r + i];
+            if (v != 0.0) out_g[tok * p.r + i] += v;
+        }
+    } else {
+        for (uint row = 0u; row < p.t; ++row) {
+            const float g = gt[row * p.r + i];
+            if (g == 0.0) continue;
+            const uint base = row * p.c;
+            for (uint j = 0u; j < p.c; ++j) {
+                const uint tok = idx[base + j];
+                if ((tok & mask) != bucket) continue;
+                const float s = sd[base + j];
+                if (s != 0.0) out_g[tok * p.r + i] += s * g;
+            }
+        }
+    }
+}

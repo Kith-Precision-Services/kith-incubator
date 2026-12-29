@@ -82,6 +82,9 @@ pub struct Dflash2EvalCli {
     /// Write the first anchors' candidates, logits and gates here, to hold against the engine's
     #[arg(long)]
     pub dump: Option<PathBuf>,
+    /// Optional directory to export a loaded `--train-full` or `--train-selector-only` checkpoint as BF16 `model.safetensors` + `config.json`
+    #[arg(long)]
+    pub export_out: Option<PathBuf>,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -95,6 +98,9 @@ pub struct Dflash2SitCli {
     /// Train all drafter linear matrices and RMSNorms directly in the F32 AdamW buffer (no frozen base + LoRA)
     #[arg(long, default_value_t = false)]
     pub train_full: bool,
+    /// Freeze the entire transformer trunk bit-identically and train only CandidateSelector (hidden_projection + pred/succ codebooks)
+    #[arg(long, default_value_t = false)]
+    pub train_selector_only: bool,
     /// The rows to learn from
     #[arg(long, default_value = "train")]
     pub train_split: String,
@@ -244,14 +250,45 @@ fn is_train_full_checkpoint(path: &Path) -> Result<bool> {
     Ok(!has_lora && has_full)
 }
 
-fn open(c: &Common, rank: usize, train_full: bool, seed: u64, span: usize, blocks: usize) -> Result<Bench> {
-    let shape = match (&c.assistant, &c.init_config) {
-        (Some(dir), None) => Shape::read(dir)?,
+fn is_selector_only_checkpoint(path: &Path) -> Result<bool> {
+    let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let (_, md) = SafeTensors::read_metadata(&raw)?;
+    if let Some(meta) = md.metadata() {
+        if let Some(v) = meta.get("train_selector_only") {
+            return Ok(v == "true");
+        }
+    }
+    let st = SafeTensors::deserialize(&raw)?;
+    let has_lora = st.names().iter().any(|n| n.ends_with(".lora_A"));
+    let has_full = st.names().iter().any(|n| n.ends_with(".self_attn.q_proj.weight"));
+    let has_cb = st.names().iter().any(|n| *n == "candidate_selector.predecessor_codebook");
+    Ok(!has_lora && !has_full && has_cb)
+}
+
+fn open(
+    c: &Common,
+    rank: usize,
+    train_full: bool,
+    train_selector_only: bool,
+    seed: u64,
+    span: usize,
+    blocks: usize,
+) -> Result<Bench> {
+    if train_full && train_selector_only {
+        bail!("--train-full and --train-selector-only are mutually exclusive");
+    }
+    let (shape, orig_config_json) = match (&c.assistant, &c.init_config) {
+        (Some(dir), None) => {
+            let cfg_path = dir.join("config.json");
+            let raw = std::fs::read_to_string(&cfg_path)
+                .with_context(|| format!("read {}", cfg_path.display()))?;
+            (Shape::from_json_str(&raw).with_context(|| format!("parse {}", cfg_path.display()))?, Some(raw))
+        }
         (None, Some(cfg_path)) => {
             if !train_full {
                 bail!("--init-config requires --train-full (from-scratch initialization has no frozen base)");
             }
-            Shape::from_json_file(cfg_path)?
+            (Shape::from_json_file(cfg_path)?, None)
         }
         (Some(_), Some(_)) => bail!("pass either --assistant <dir> or --init-config <json>, not both"),
         (None, None) => bail!("pass --assistant <dir> or --init-config <json> (with --train-full)"),
@@ -269,8 +306,10 @@ fn open(c: &Common, rank: usize, train_full: bool, seed: u64, span: usize, block
     let t0 = Instant::now();
     let max_l = (shape.window + span.max(EVAL_BLOCKS)).next_multiple_of(64);
     let opts = DrafterOpts {
-        rank: if train_full { 0 } else { rank },
+        rank: if train_full || train_selector_only { 0 } else { rank },
         train_full,
+        train_selector_only,
+        orig_config_json,
         max_l,
         max_m: blocks.max(EVAL_BLOCKS),
         max_k: cache.k,
@@ -307,7 +346,13 @@ fn open(c: &Common, rank: usize, train_full: bool, seed: u64, span: usize, block
     eprintln!(
         "dflash2: {} | mode {} | head_vocab {}/{} | cooperative matrices {} | {:.1} GiB held | loaded in {:.0}s | {} rows",
         rt.device_name(),
-        if train_full { "train-full" } else { "lora" },
+        if train_selector_only {
+            "train-selector-only"
+        } else if train_full {
+            "train-full"
+        } else {
+            "lora"
+        },
         model.head_vocab,
         shape.v,
         if rt.cm_f16 { "on (f16->f32)" } else if rt.cm { "on (bf16->f32)" } else { "OFF (numerics only)" },
@@ -383,7 +428,12 @@ fn replay(b: &Bench, o: &EvalOpts, trees: &[(String, TreeOpts)], dump: Option<&P
 
 /// Draft from every position of the split's turns, then walk each turn as decode does: anchor, land, move on.
 fn replay_one(b: &Bench, o: &EvalOpts, trees: &[(String, TreeOpts)], dump: Option<&Path>, every: Option<&Path>) -> Result<Value> {
-    let (shape, books, k, r) = (&b.shape, &b.books, b.shape.sel_k, b.shape.sel_rank);
+    let live_books = if b.model.train_selector_only {
+        Some(b.model.live_codebooks(&b.rt)?)
+    } else {
+        None
+    };
+    let (shape, books, k, r) = (&b.shape, live_books.as_ref().unwrap_or(&b.books), b.shape.sel_k, b.shape.sel_rank);
     let mut turns = Vec::new();
     for (i, row) in b.cache.rows.iter().enumerate().filter(|(_, r)| picks(&o.split)(r)) {
         for t in &row.turns {
@@ -408,7 +458,7 @@ fn replay_one(b: &Bench, o: &EvalOpts, trees: &[(String, TreeOpts)], dump: Optio
     let mut blocks: Vec<usize> = trees.iter().map(|t| t.1.block_of(shape.b)).collect();
     blocks.sort_unstable_by(|a, b| b.cmp(a));
     blocks.dedup();
-    let mut slots = vec![[0.0f64; 7]; blocks[0]];
+    let mut slots = vec![[0.0f64; 8]; blocks[0]];
     let mut out = vec![Replay::default(); trees.len()];
     let (mut dumped, mut places) = (Vec::new(), Vec::new());
     for (ti, &(ri, start, end, seed)) in turns.iter().enumerate() {
@@ -476,7 +526,7 @@ fn replay_one(b: &Bench, o: &EvalOpts, trees: &[(String, TreeOpts)], dump: Optio
     }
     let depth: Vec<Value> = slots[1..]
         .iter()
-        .map(|s| json!({"ce": s[1] / s[0], "accept": s[3] / s[0], "sel_accept": s[4] / s[0], "sel_mass": s[5] / s[0], "edge": s[6] / s[0]}))
+        .map(|s| json!({"ce": s[1] / s[0], "accept": s[3] / s[0], "sel_ce": s[7] / s[0], "sel_accept": s[4] / s[0], "sel_mass": s[5] / s[0], "edge": s[6] / s[0]}))
         .collect();
     let by_tree: Vec<Value> = trees
         .iter()
@@ -489,25 +539,33 @@ fn replay_one(b: &Bench, o: &EvalOpts, trees: &[(String, TreeOpts)], dump: Optio
     Ok(json!({"split": o.split, "turns": turns.len(), "nodes": o.nodes, "replay": by_tree, "depth": depth}))
 }
 
-/// Adds a window's rows to per-slot sums: `[weight, ce, tv, accept, selector accept, selector mass, edge odds]`.
-fn tally(w: &Window, st: &Stats, slots: &mut [[f64; 7]]) {
+/// Adds a window's rows to per-slot sums: `[weight, ce, tv, accept, selector accept, selector mass, edge odds, selector ce]`.
+fn tally(w: &Window, st: &Stats, slots: &mut [[f64; 8]]) {
     for r in (0..w.wt.len()).filter(|r| w.wt[*r] > 0.0) {
         let s = &mut slots[r % w.b];
-        let v = [1.0, st.head[r][0], st.head[r][1], st.head[r][2], st.sel[r][1], st.sel[r][2], st.sel[r][3]];
+        let v = [1.0, st.head[r][0], st.head[r][1], st.head[r][2], st.sel[r][1], st.sel[r][2], st.sel[r][3], st.sel[r][0]];
         s.iter_mut().zip(v).for_each(|(a, x)| *a += f64::from(x));
     }
 }
 
 pub fn run_dflash2_eval_cli(a: Dflash2EvalCli) -> Result<Value> {
     let train_full = a.common.adapter.as_deref().map(is_train_full_checkpoint).transpose()?.unwrap_or(false);
-    let rank = if train_full {
+    let train_selector_only = if train_full {
+        false
+    } else {
+        a.common.adapter.as_deref().map(is_selector_only_checkpoint).transpose()?.unwrap_or(false)
+    };
+    let rank = if train_full || train_selector_only {
         0
     } else {
         a.common.adapter.as_deref().map(rank_of).transpose()?.unwrap_or(0)
     };
-    let b = open(&a.common, rank, train_full, 1, EVAL_BLOCKS, EVAL_BLOCKS)?;
+    let b = open(&a.common, rank, train_full, train_selector_only, 1, EVAL_BLOCKS, EVAL_BLOCKS)?;
     if let Some(p) = &a.common.adapter {
         b.model.set_params(&b.rt, &flat_from(&b.model, p)?.0)?;
+    }
+    if let Some(out_dir) = &a.export_out {
+        b.model.export_bf16_model_dir(&b.rt, out_dir)?;
     }
     let trees = a.trees.iter().map(|t| Ok((t.clone(), tree_of(t, a.eval.nodes)?))).collect::<Result<Vec<_>>>()?;
     let t0 = Instant::now();
@@ -526,7 +584,7 @@ fn show_profile(rt: &Rt) {
 }
 
 fn start_params(m: &Drafter, rt: &Rt, seed: u64) -> Result<()> {
-    if m.train_full {
+    if m.train_full || m.train_selector_only {
         return Ok(());
     }
     let mut flat = m.get_params(rt)?;
@@ -553,13 +611,20 @@ fn save(b: &Bench, dir: &Path, step: usize) -> Result<PathBuf> {
         ("step".to_string(), step.to_string()),
         ("rank".to_string(), b.model.rank.to_string()),
         ("train_full".to_string(), b.model.train_full.to_string()),
+        ("train_selector_only".to_string(), b.model.train_selector_only.to_string()),
     ]);
-    let prefix = if b.model.train_full { "checkpoint" } else { "adapter" };
+    let prefix = if b.model.train_selector_only {
+        "selector"
+    } else if b.model.train_full {
+        "checkpoint"
+    } else {
+        "adapter"
+    };
     let p = dir.join(format!("{prefix}-{step:06}.safetensors"));
     write_tensors(&dir.join("raw.safetensors"), &tensors(&b.model, &b.model.get_params(&b.rt)?), meta.clone())?;
     b.model.swap_average(&b.rt)?;
     write_tensors(&p, &tensors(&b.model, &b.model.get_params(&b.rt)?), meta.clone())?;
-    if b.model.train_full {
+    if b.model.train_full || b.model.train_selector_only {
         b.model.export_bf16_model_dir(&b.rt, &dir.join("export"))?;
     }
     b.model.swap_average(&b.rt)?;
@@ -568,7 +633,13 @@ fn save(b: &Bench, dir: &Path, step: usize) -> Result<PathBuf> {
     write_tensors(&dir.join("moment2.safetensors"), &tensors(&b.model, &v), meta)?;
     std::fs::write(
         dir.join("last.json"),
-        json!({"step": step, "adapter": p.file_name().unwrap().to_string_lossy(), "train_full": b.model.train_full}).to_string(),
+        json!({
+            "step": step,
+            "adapter": p.file_name().unwrap().to_string_lossy(),
+            "train_full": b.model.train_full,
+            "train_selector_only": b.model.train_selector_only,
+        })
+        .to_string(),
     )?;
     Ok(p)
 }
@@ -577,9 +648,15 @@ pub fn run_dflash2_sit_cli(a: Dflash2SitCli) -> Result<Value> {
     if a.accum == 0 || a.anchors == 0 || a.span == 0 {
         bail!("--accum, --anchors, and --span must all be >= 1");
     }
+    if a.train_full && a.train_selector_only {
+        bail!("--train-full and --train-selector-only are mutually exclusive");
+    }
+    if a.train_selector_only && a.sel_ce == 0.0 && a.sel_tv == 0.0 && a.edge == 0.0 {
+        bail!("--train-selector-only requires at least one of --sel-ce, --sel-tv, or --edge > 0");
+    }
     std::fs::create_dir_all(&a.out)?;
-    let eff_rank = if a.train_full { 0 } else { a.rank };
-    let b = open(&a.common, eff_rank, a.train_full, a.seed, a.span, a.anchors)?;
+    let eff_rank = if a.train_full || a.train_selector_only { 0 } else { a.rank };
+    let b = open(&a.common, eff_rank, a.train_full, a.train_selector_only, a.seed, a.span, a.anchors)?;
     let mut first = 0;
     if a.resume {
         let last: Value = serde_json::from_str(&std::fs::read_to_string(a.out.join("last.json"))?)?;
@@ -628,6 +705,7 @@ pub fn run_dflash2_sit_cli(a: Dflash2SitCli) -> Result<Value> {
         "event": "start",
         "step": first,
         "train_full": a.train_full,
+        "train_selector_only": a.train_selector_only,
         "head_vocab": b.model.head_vocab,
         "train_rows": sampler.rows.len(),
         "train_tokens": sampler.len(),
@@ -676,7 +754,7 @@ pub fn run_dflash2_sit_cli(a: Dflash2SitCli) -> Result<Value> {
                 }
             }
         });
-        let mut slots = vec![[0.0f64; 7]; b.shape.b];
+        let mut slots = vec![[0.0f64; 8]; b.shape.b];
         let acc_col = if b.model.has_selector() { 4 } else { 3 };
         let (mut t0, mut waited, mut gn_sum, mut logged_steps) = (Instant::now(), 0.0, 0.0, 0usize);
         for step in first..a.steps {
@@ -700,7 +778,7 @@ pub fn run_dflash2_sit_cli(a: Dflash2SitCli) -> Result<Value> {
             b.model.average(&b.rt, a.average.min((n - first) as f32 / ((n - first) as f32 + 10.0)))?;
             if (a.log_every > 0 && n % a.log_every == 0) || n == a.steps {
                 b.rt.wait()?;
-                let s = slots.iter().fold([0.0; 7], |mut m, s| {
+                let s = slots.iter().fold([0.0; 8], |mut m, s| {
                     m.iter_mut().zip(s).for_each(|(a, x)| *a += x);
                     m
                 });
@@ -709,9 +787,9 @@ pub fn run_dflash2_sit_cli(a: Dflash2SitCli) -> Result<Value> {
                     slots.get(idx).map_or(0.0, |row| if row[0] > 0.0 { row[acc_col] / row[0] } else { 0.0 })
                 };
                 note(json!({"event": "step", "step": n, "lr": lr_at(&a, step), "ce": s[1] / s[0], "tv": s[2] / s[0], "accept": s[3] / s[0],
-                    "sel_accept": s[4] / s[0], "edge": s[6] / s[0], "slot1": slot_acc(1), "slot4": slot_acc(4), "slot8": slot_acc(8),
+                    "sel_ce": s[7] / s[0], "sel_accept": s[4] / s[0], "edge": s[6] / s[0], "slot1": slot_acc(1), "slot4": slot_acc(4), "slot8": slot_acc(8),
                     "grad_norm": gn_sum / e, "s_a_step": t0.elapsed().as_secs_f64() / e, "waiting_for_data": waited / e}))?;
-                slots.iter_mut().for_each(|s| *s = [0.0; 7]);
+                slots.iter_mut().for_each(|s| *s = [0.0; 8]);
                 (waited, gn_sum, logged_steps, t0) = (0.0, 0.0, 0, Instant::now());
                 show_profile(&b.rt);
             }
@@ -733,7 +811,7 @@ pub fn run_dflash2_sit_cli(a: Dflash2SitCli) -> Result<Value> {
         }
         Ok(())
     })?;
-    Ok(json!({"out": a.out, "train_full": a.train_full, "steps": a.steps, "before": before["replay"], "after": last_eval["replay"]}))
+    Ok(json!({"out": a.out, "train_full": a.train_full, "train_selector_only": a.train_selector_only, "steps": a.steps, "before": before["replay"], "after": last_eval["replay"]}))
 }
 
 /// `W + B A` in BF16, one matrix at a time, into a drafter directory Annul loads.

@@ -414,6 +414,8 @@ impl Source for InitSource<'_> {
 pub struct DrafterOpts {
     pub rank: usize,
     pub train_full: bool,
+    pub train_selector_only: bool,
+    pub orig_config_json: Option<String>,
     pub max_l: usize,
     pub max_m: usize,
     pub max_k: usize,
@@ -512,6 +514,9 @@ struct Scratch {
     st: T,
     st2: T,
     dhp: T,
+    sd_out: T,
+    dpred_row: T,
+    gate_row: T,
     rinv: T,
     // gradients
     gx: T,
@@ -628,6 +633,7 @@ pub struct Drafter {
     pub shape: Shape,
     pub rank: usize,
     pub train_full: bool,
+    pub train_selector_only: bool,
     pub d2t: Option<D2tMap>,
     pub head_vocab: usize,
     pub params: Vec<Param>,
@@ -646,6 +652,10 @@ pub struct Drafter {
     hproj: Option<(T, T)>,
     pred: T,
     succ: T,
+    d_pred: Option<T>,
+    d_succ: Option<T>,
+    succ_base_bf16: Option<Vec<u16>>,
+    orig_config_json: Option<String>,
     tapes: Vec<Tape>,
     s: Scratch,
     max_l: usize,
@@ -653,7 +663,7 @@ pub struct Drafter {
     max_k: usize,
     projected: bool,
     b: std::cell::Cell<usize>,
-    /// Retained frozen non-trainable tensors for clean `--train-full` BF16 export (`q_norm`, `k_norm`, `base_kernel`, codebooks).
+    /// Retained frozen non-trainable tensors for clean BF16 export (`--train-full` / `--train-selector-only`).
     export_extras: Vec<(String, Vec<usize>, Vec<u16>)>,
 }
 
@@ -727,6 +737,8 @@ impl Drafter {
             DrafterOpts {
                 rank,
                 train_full: false,
+                train_selector_only: false,
+                orig_config_json: None,
                 max_l,
                 max_m,
                 max_k,
@@ -736,15 +748,22 @@ impl Drafter {
         )
     }
 
-    /// Construct a DFlash-2 drafter in either LoRA mode (`train_full = false`) or full-weight
-    /// direct AdamW mode (`train_full = true`), with optional compact `d2t` LM head projection.
+    /// Construct a DFlash-2 drafter in LoRA mode, full-weight direct AdamW mode (`train_full = true`),
+    /// or frozen-trunk trainable-selector mode (`train_selector_only = true`), with optional compact `d2t` LM head projection.
     pub fn new_with_opts(rt: &Rt, shape: Shape, src: &mut dyn Source, opts: DrafterOpts) -> Result<Drafter> {
         shape.validate()?;
-        if opts.train_full && opts.rank > 0 {
-            bail!("train_full and LoRA rank > 0 are mutually exclusive (set rank=0 for --train-full)");
+        if opts.train_full && opts.train_selector_only {
+            bail!("train_full and train_selector_only are mutually exclusive");
         }
-        let rank = if opts.train_full { 0 } else { opts.rank };
+        if (opts.train_full || opts.train_selector_only) && opts.rank > 0 {
+            bail!("train_full / train_selector_only and LoRA rank > 0 are mutually exclusive (set rank=0)");
+        }
+        if opts.train_selector_only && shape.sel_rank == 0 {
+            bail!("train_selector_only requires selector_rank > 0 in model config");
+        }
         let train_full = opts.train_full;
+        let train_selector_only = opts.train_selector_only;
+        let rank = if train_full || train_selector_only { 0 } else { opts.rank };
         let (max_l, max_m, max_k, projected) = (opts.max_l, opts.max_m, opts.max_k, opts.projected);
         if max_k == 0 || max_k > 256 {
             bail!("max_k={max_k} must be in 1..=256 (df2_loss.comp shared float s_q[256] cap)");
@@ -763,8 +782,9 @@ impl Drafter {
         let has_sel = shape.sel_rank > 0;
 
         // Build the flat F32 parameter buffer layout (each tensor 64-float = 256-byte aligned).
-        // Place all 2D matrix / LoRA weights first `[0 .. n_wd_params)` and 1D RMSNorm gain vectors
-        // in `[n_wd_params .. n_params)` so decoupled weight decay never shrinks RMSNorm gains toward 0.
+        // Place all dense 2D matrix / LoRA weights first `[0 .. n_wd_params)` and 1D RMSNorm gains
+        // or sparse token codebooks in `[n_wd_params .. n_params)` so decoupled weight decay never
+        // shrinks RMSNorm gains or unseen vocabulary codebook rows toward 0.
         let mut params = Vec::new();
         let mut off = 0usize;
         fn push_param(params: &mut Vec<Param>, off: &mut usize, name: String, rows: usize, cols: usize) {
@@ -775,7 +795,7 @@ impl Drafter {
             for (n, o, i) in shape.matrices().into_iter().skip(projected as usize) {
                 push_param(&mut params, &mut off, format!("{n}.weight"), o, i);
             }
-        } else if rank > 0 {
+        } else if !train_selector_only && rank > 0 {
             for (n, o, i) in shape.matrices().into_iter().skip(projected as usize) {
                 push_param(&mut params, &mut off, format!("{n}.lora_A"), rank, i);
                 push_param(&mut params, &mut off, format!("{n}.lora_B"), o, rank);
@@ -785,6 +805,10 @@ impl Drafter {
             push_param(&mut params, &mut off, "candidate_selector.hidden_projection.weight".into(), shape.sel_rank, d);
         }
         let n_wd_params = off;
+        if train_selector_only {
+            push_param(&mut params, &mut off, "candidate_selector.predecessor_codebook".into(), shape.v, shape.sel_rank);
+            push_param(&mut params, &mut off, "candidate_selector.successor_codebook".into(), head_vocab, shape.sel_rank);
+        }
         if train_full {
             if !projected {
                 push_param(&mut params, &mut off, "hidden_norm.weight".into(), 1, d);
@@ -807,7 +831,7 @@ impl Drafter {
         let dummy = rt.zeros(1)?;
         let mut export_extras: Vec<(String, Vec<usize>, Vec<u16>)> = Vec::new();
 
-        let lin = |src: &mut dyn Source, name: &str, o: usize, i: usize| -> Result<Lin> {
+        let lin = |src: &mut dyn Source, extras: &mut Vec<(String, Vec<usize>, Vec<u16>)>, name: &str, o: usize, i: usize| -> Result<Lin> {
             if train_full {
                 let vals = if let Some(stem) = name.strip_suffix("mlp.gate_up_proj") {
                     let mut v = src.f32(&format!("{stem}mlp.gate_proj.weight"), &[o / 2, i])?;
@@ -822,11 +846,23 @@ impl Drafter {
                 Ok(Lin { w: dummy.clone(), o, i, full: Some((wf, dwf)), lora: None })
             } else {
                 let w = if let Some(stem) = name.strip_suffix("mlp.gate_up_proj") {
-                    let mut w = src.bf16(&format!("{stem}mlp.gate_proj.weight"), &[o / 2, i])?;
-                    w.extend(src.bf16(&format!("{stem}mlp.up_proj.weight"), &[o / 2, i])?);
+                    let g_name = format!("{stem}mlp.gate_proj.weight");
+                    let u_name = format!("{stem}mlp.up_proj.weight");
+                    let mut w = src.bf16(&g_name, &[o / 2, i])?;
+                    let u = src.bf16(&u_name, &[o / 2, i])?;
+                    if train_selector_only {
+                        extras.push((g_name, vec![o / 2, i], w.clone()));
+                        extras.push((u_name, vec![o / 2, i], u.clone()));
+                    }
+                    w.extend(u);
                     w
                 } else {
-                    src.bf16(&format!("{name}.weight"), &[o, i])?
+                    let w_name = format!("{name}.weight");
+                    let w = src.bf16(&w_name, &[o, i])?;
+                    if train_selector_only {
+                        extras.push((w_name, vec![o, i], w.clone()));
+                    }
+                    w
                 };
                 let lora = (rank > 0).then(|| {
                     let (a, b) = (find(&format!("{name}.lora_A")), find(&format!("{name}.lora_B")));
@@ -836,7 +872,7 @@ impl Drafter {
             }
         };
 
-        let norm_param = |src: &mut dyn Source, name: &str, trainable: bool| -> Result<NormParam> {
+        let norm_param = |src: &mut dyn Source, extras: &mut Vec<(String, Vec<usize>, Vec<u16>)>, name: &str, trainable: bool| -> Result<NormParam> {
             let vals = src.f32(name, &[d])?;
             if trainable {
                 let q = find(name);
@@ -844,15 +880,22 @@ impl Drafter {
                 rt.upload(&wf, &vals)?;
                 Ok(NormParam { w: wf, dw: Some(dwf) })
             } else {
+                if train_selector_only {
+                    extras.push((name.to_string(), vec![d], src.bf16(name, &[d])?));
+                }
                 Ok(NormParam { w: rt.from_slice(&vals)?, dw: None })
             }
         };
 
-        let mut vecf_extra = |src: &mut dyn Source, name: &str, dims: &[usize]| -> Result<T> {
+        let vecf_extra = |src: &mut dyn Source, extras: &mut Vec<(String, Vec<usize>, Vec<u16>)>, name: &str, dims: &[usize]| -> Result<T> {
             let vals = src.f32(name, dims)?;
-            if train_full {
-                let bf: Vec<u16> = vals.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
-                export_extras.push((name.to_string(), dims.to_vec(), bf));
+            if train_full || train_selector_only {
+                let bf = if train_selector_only {
+                    src.bf16(name, dims)?
+                } else {
+                    vals.iter().map(|&x| bf16::from_f32(x).to_bits()).collect()
+                };
+                extras.push((name.to_string(), dims.to_vec(), bf));
             }
             rt.from_slice(&vals)
         };
@@ -861,27 +904,32 @@ impl Drafter {
         let fc = if projected {
             None
         } else {
-            Some(lin(src, "fc", mats[0].1, mats[0].2)?)
+            Some(lin(src, &mut export_extras, "fc", mats[0].1, mats[0].2)?)
         };
         let mut layers = Vec::new();
         for i in 0..shape.layers {
             let m = &mats[1 + i * 8..1 + (i + 1) * 8];
             let pre = format!("layers.{i}.");
             let mut next = m.iter();
-            let mut take = |src: &mut dyn Source| -> Result<Lin> {
+            let mut take = |src: &mut dyn Source, extras: &mut Vec<(String, Vec<usize>, Vec<u16>)>| -> Result<Lin> {
                 let (n, o, i) = next.next().unwrap();
-                lin(src, n, *o, *i)
+                lin(src, extras, n, *o, *i)
             };
-            let (conv1, conv2) = (take(src)?, take(src)?);
-            let (q, k, v, o) = (take(src)?, take(src)?, take(src)?, take(src)?);
-            let (gu, dn) = (take(src)?, take(src)?);
+            let (conv1, conv2) = (take(src, &mut export_extras)?, take(src, &mut export_extras)?);
+            let (q, k, v, o) = (
+                take(src, &mut export_extras)?,
+                take(src, &mut export_extras)?,
+                take(src, &mut export_extras)?,
+                take(src, &mut export_extras)?,
+            );
+            let (gu, dn) = (take(src, &mut export_extras)?, take(src, &mut export_extras)?);
             layers.push(Layer {
-                ln1: norm_param(src, &format!("{pre}input_layernorm.weight"), train_full)?,
-                ln2: norm_param(src, &format!("{pre}post_attention_layernorm.weight"), train_full)?,
-                qn: vecf_extra(src, &format!("{pre}self_attn.q_norm.weight"), &[shape.hd])?,
-                kn: vecf_extra(src, &format!("{pre}self_attn.k_norm.weight"), &[shape.hd])?,
-                base1: vecf_extra(src, &format!("{pre}attention_conv.base_kernel"), &[2, 2, d])?,
-                base2: vecf_extra(src, &format!("{pre}mlp_conv.base_kernel"), &[2, 2, d])?,
+                ln1: norm_param(src, &mut export_extras, &format!("{pre}input_layernorm.weight"), train_full)?,
+                ln2: norm_param(src, &mut export_extras, &format!("{pre}post_attention_layernorm.weight"), train_full)?,
+                qn: vecf_extra(src, &mut export_extras, &format!("{pre}self_attn.q_norm.weight"), &[shape.hd])?,
+                kn: vecf_extra(src, &mut export_extras, &format!("{pre}self_attn.k_norm.weight"), &[shape.hd])?,
+                base1: vecf_extra(src, &mut export_extras, &format!("{pre}attention_conv.base_kernel"), &[2, 2, d])?,
+                base2: vecf_extra(src, &mut export_extras, &format!("{pre}mlp_conv.base_kernel"), &[2, 2, d])?,
                 conv1,
                 conv2,
                 q,
@@ -900,34 +948,60 @@ impl Drafter {
         } else {
             None
         };
-        let hnorm = norm_param(src, "hidden_norm.weight", train_full && !projected)?;
-        if train_full && projected {
+        let hnorm = norm_param(src, &mut export_extras, "hidden_norm.weight", train_full && !projected)?;
+        if (train_full || train_selector_only) && projected {
             let fc_bf16 = src.bf16("fc.weight", &[mats[0].1, mats[0].2])?;
             export_extras.push(("fc.weight".into(), vec![mats[0].1, mats[0].2], fc_bf16));
-            let hn_bf16 = src.bf16("hidden_norm.weight", &[d])?;
-            export_extras.push(("hidden_norm.weight".into(), vec![d], hn_bf16));
-        }
-        let fnorm = norm_param(src, "norm.weight", train_full)?;
-        let (pred, succ) = if has_sel {
-            let pred_raw = src.bf16("candidate_selector.predecessor_codebook", &[shape.v, shape.sel_rank])?;
-            let succ_full = src.bf16("candidate_selector.successor_codebook", &[shape.v, shape.sel_rank])?;
             if train_full {
-                export_extras.push(("candidate_selector.predecessor_codebook".into(), vec![shape.v, shape.sel_rank], pred_raw.clone()));
-                export_extras.push(("candidate_selector.successor_codebook".into(), vec![shape.v, shape.sel_rank], succ_full.clone()));
+                let hn_bf16 = src.bf16("hidden_norm.weight", &[d])?;
+                export_extras.push(("hidden_norm.weight".into(), vec![d], hn_bf16));
             }
-            let succ_dev = if let Some(ref map) = d2t {
-                let mut gathered = Vec::with_capacity(head_vocab * shape.sel_rank);
-                for &tid in &map.d2t {
-                    let r = tid as usize;
-                    gathered.extend_from_slice(&succ_full[r * shape.sel_rank..(r + 1) * shape.sel_rank]);
+        }
+        let fnorm = norm_param(src, &mut export_extras, "norm.weight", train_full)?;
+        let mut succ_base_bf16: Option<Vec<u16>> = None;
+        let (pred, succ, d_pred, d_succ) = if has_sel {
+            if train_selector_only {
+                let pred_f32 = src.f32("candidate_selector.predecessor_codebook", &[shape.v, shape.sel_rank])?;
+                let pq = find("candidate_selector.predecessor_codebook");
+                let (pw, pg) = (view(&p, pq), view(&g, pq));
+                rt.upload(&pw, &pred_f32)?;
+
+                let succ_f32_full = src.f32("candidate_selector.successor_codebook", &[shape.v, shape.sel_rank])?;
+                let sq = find("candidate_selector.successor_codebook");
+                let (sw, sg) = (view(&p, sq), view(&g, sq));
+                if let Some(ref map) = d2t {
+                    succ_base_bf16 = Some(src.bf16("candidate_selector.successor_codebook", &[shape.v, shape.sel_rank])?);
+                    let mut gathered = Vec::with_capacity(head_vocab * shape.sel_rank);
+                    for &tid in &map.d2t {
+                        let r = tid as usize;
+                        gathered.extend_from_slice(&succ_f32_full[r * shape.sel_rank..(r + 1) * shape.sel_rank]);
+                    }
+                    rt.upload(&sw, &gathered)?;
+                } else {
+                    rt.upload(&sw, &succ_f32_full)?;
                 }
-                rt.from_slice(&gathered)?
+                (pw, sw, Some(pg), Some(sg))
             } else {
-                rt.from_slice(&succ_full)?
-            };
-            (rt.from_slice(&pred_raw)?, succ_dev)
+                let pred_raw = src.bf16("candidate_selector.predecessor_codebook", &[shape.v, shape.sel_rank])?;
+                let succ_full = src.bf16("candidate_selector.successor_codebook", &[shape.v, shape.sel_rank])?;
+                if train_full {
+                    export_extras.push(("candidate_selector.predecessor_codebook".into(), vec![shape.v, shape.sel_rank], pred_raw.clone()));
+                    export_extras.push(("candidate_selector.successor_codebook".into(), vec![shape.v, shape.sel_rank], succ_full.clone()));
+                }
+                let succ_dev = if let Some(ref map) = d2t {
+                    let mut gathered = Vec::with_capacity(head_vocab * shape.sel_rank);
+                    for &tid in &map.d2t {
+                        let r = tid as usize;
+                        gathered.extend_from_slice(&succ_full[r * shape.sel_rank..(r + 1) * shape.sel_rank]);
+                    }
+                    rt.from_slice(&gathered)?
+                } else {
+                    rt.from_slice(&succ_full)?
+                };
+                (rt.from_slice(&pred_raw)?, succ_dev, None, None)
+            }
         } else {
-            (dummy.clone(), dummy.clone())
+            (dummy.clone(), dummy.clone(), None, None)
         };
 
         // Load LM head: full `[shape.v, d]` or compact `[head_vocab, d]` via `d2t`.
@@ -1003,6 +1077,9 @@ impl Drafter {
             st: rt.f32s(t * 4)?,
             st2: rt.f32s(t * 4)?,
             dhp: rt.f32s(t * sel_r.max(shape.sel_k))?,
+            sd_out: rt.f32s(if train_selector_only { t * shape.sel_k } else { 1 })?,
+            dpred_row: rt.f32s(if train_selector_only { t * sel_r } else { 1 })?,
+            gate_row: rt.f32s(if train_selector_only { t * sel_r } else { 1 })?,
             rinv: rt.f32s(lt)?,
             gx: rt.f32s(t * d)?,
             dhf: rt.f32s(t * d)?,
@@ -1031,6 +1108,7 @@ impl Drafter {
             shape,
             rank,
             train_full,
+            train_selector_only,
             d2t,
             head_vocab,
             params,
@@ -1049,6 +1127,10 @@ impl Drafter {
             hproj,
             pred,
             succ,
+            d_pred,
+            d_succ,
+            succ_base_bf16,
+            orig_config_json: opts.orig_config_json,
             tapes,
             s,
             max_l,
@@ -1339,12 +1421,13 @@ impl Drafter {
     fn losses(&self, rt: &Rt, t: usize, k: usize, mix: LossMix, seed: u32, grad: bool) -> Result<()> {
         let (h, s) = (&self.shape, &self.s);
         rt.label.set("loss");
-        rt.run(Sh::Loss, &[grad as u32], &[&s.z, &s.ti, &s.tp, &s.wt, &s.st], &[self.head_vocab as u32, k as u32, f(mix.ce), f(mix.tv)], [t as u32, 1, 1])?;
+        let head_grad = grad && !self.train_selector_only;
+        rt.run(Sh::Loss, &[head_grad as u32], &[&s.z, &s.ti, &s.tp, &s.wt, &s.st], &[self.head_vocab as u32, k as u32, f(mix.ce), f(mix.tv)], [t as u32, 1, 1])?;
         if self.has_selector() {
             rt.run(
                 Sh::Sel,
-                &[grad as u32],
-                &[&s.ci, &s.cv, &s.hp, &self.pred, &self.succ, &s.par, &s.ti, &s.tp, &s.wt, &s.z, &s.dhp, &s.st2],
+                &[grad as u32, self.train_selector_only as u32],
+                &[&s.ci, &s.cv, &s.hp, &self.pred, &self.succ, &s.par, &s.ti, &s.tp, &s.wt, &s.z, &s.dhp, &s.st2, &s.sd_out, &s.dpred_row, &s.gate_row],
                 &[self.head_vocab as u32, h.sel_k as u32, h.sel_rank as u32, k as u32, f(mix.sel_ce), f(mix.sel_tv), f(mix.edge), f(mix.sigma), seed, EDGE_DRAWS],
                 [t as u32, 1, 1],
             )
@@ -1356,6 +1439,51 @@ impl Drafter {
     fn backward(&self, rt: &Rt, l: usize, t: usize) -> Result<()> {
         let (h, s) = (&self.shape, &self.s);
         let one = (1, 0, 0, 0);
+        if self.train_selector_only {
+            rt.label.set("sel bwd");
+            if let Some((_, hp_g)) = &self.hproj {
+                self.mm(
+                    rt,
+                    Mm {
+                        a: (&s.dhp, false),
+                        b: (&s.hf, false),
+                        c: hp_g,
+                        ta: true,
+                        tb: true,
+                        acc: true,
+                        m: h.sel_rank,
+                        n: h.d,
+                        k: t,
+                        lda: h.sel_rank,
+                        ldb: h.d,
+                        ldc: h.d,
+                        alpha: 1.0,
+                        batch: one,
+                    },
+                )?;
+            }
+            let buckets = 32u32;
+            let wg_r = h.sel_rank.div_ceil(64) as u32;
+            if let Some(d_pred) = &self.d_pred {
+                rt.run(
+                    Sh::SelCbBwd,
+                    &[0],
+                    &[&s.par, &s.dpred_row, &s.sd_out, &s.gate_row, d_pred],
+                    &[t as u32, h.sel_k as u32, h.sel_rank as u32, buckets],
+                    [wg_r, buckets, 1],
+                )?;
+            }
+            if let Some(d_succ) = &self.d_succ {
+                rt.run(
+                    Sh::SelCbBwd,
+                    &[1],
+                    &[&s.ci, &s.dpred_row, &s.sd_out, &s.gate_row, d_succ],
+                    &[t as u32, h.sel_k as u32, h.sel_rank as u32, buckets],
+                    [wg_r, buckets, 1],
+                )?;
+            }
+            return Ok(());
+        }
         rt.label.set("head bwd");
         self.mm(rt, Mm { a: (&s.z, false), b: (&self.head, true), c: &s.dhf, ta: false, tb: true, acc: false, m: t, n: h.d, k: self.head_vocab, lda: self.head_vocab, ldb: h.d, ldc: h.d, alpha: 1.0, batch: one })?;
         if let Some((hp_w, hp_g)) = &self.hproj {
@@ -1543,10 +1671,40 @@ impl Drafter {
         rt.upload(&self.avg, &p)
     }
 
-    /// Export a complete BF16 `model.safetensors` + `config.json` directory from a `--train-full` drafter.
+    /// Download the live selector codebooks in BF16 (scattering compact `d2t` successor rows back
+    /// into full target vocabulary so tree evaluation matches exported serving weights bit-for-bit).
+    pub fn live_codebooks(&self, rt: &Rt) -> Result<super::tree::Codebooks> {
+        let r = self.shape.sel_rank;
+        if r == 0 {
+            return Ok(super::tree::Codebooks { pred: Vec::new(), succ: Vec::new(), rank: 0 });
+        }
+        if !self.train_selector_only {
+            bail!("live_codebooks requires train_selector_only mode");
+        }
+        let pred_f32: Vec<f32> = rt.download(&self.pred, self.shape.v * r)?;
+        let pred: Vec<u16> = pred_f32.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
+        let succ_f32: Vec<f32> = rt.download(&self.succ, self.head_vocab * r)?;
+        let succ = if let (Some(ref map), Some(ref base)) = (&self.d2t, &self.succ_base_bf16) {
+            let mut full = base.clone();
+            for (did, &tid) in map.d2t.iter().enumerate() {
+                let dst = tid as usize * r;
+                let src = did * r;
+                for j in 0..r {
+                    full[dst + j] = bf16::from_f32(succ_f32[src + j]).to_bits();
+                }
+            }
+            full
+        } else {
+            succ_f32.iter().map(|&x| bf16::from_f32(x).to_bits()).collect()
+        };
+        Ok(super::tree::Codebooks { pred, succ, rank: r })
+    }
+
+    /// Export a complete BF16 `model.safetensors` + `config.json` directory from a `--train-full`
+    /// or `--train-selector-only` drafter.
     pub fn export_bf16_model_dir(&self, rt: &Rt, out_dir: &Path) -> Result<()> {
-        if !self.train_full {
-            bail!("export_bf16_model_dir requires a --train-full drafter");
+        if !self.train_full && !self.train_selector_only {
+            bail!("export_bf16_model_dir requires a --train-full or --train-selector-only drafter");
         }
         std::fs::create_dir_all(out_dir)?;
         let flat = self.get_params(rt)?;
@@ -1556,6 +1714,22 @@ impl Drafter {
         };
         for q in &self.params {
             let slice = &flat[q.off..q.off + q.rows * q.cols];
+            if q.name == "candidate_selector.successor_codebook" {
+                if let (Some(ref map), Some(ref base)) = (&self.d2t, &self.succ_base_bf16) {
+                    let r = self.shape.sel_rank;
+                    let mut full = base.clone();
+                    for (did, &tid) in map.d2t.iter().enumerate() {
+                        let dst = tid as usize * r;
+                        let src = did * r;
+                        for j in 0..r {
+                            full[dst + j] = bf16::from_f32(slice[src + j]).to_bits();
+                        }
+                    }
+                    let bytes: Vec<u8> = full.iter().flat_map(|b| b.to_le_bytes()).collect();
+                    entries.insert(q.name.clone(), (vec![self.shape.v, r], bytes));
+                    continue;
+                }
+            }
             if let Some(stem) = q.name.strip_suffix("mlp.gate_up_proj.weight") {
                 let half = (q.rows / 2) * q.cols;
                 entries.insert(
@@ -1599,10 +1773,11 @@ impl Drafter {
         }
         f.into_inner().map_err(|e| anyhow!("{e}"))?.sync_all()?;
         std::fs::rename(&tmp, out_dir.join("model.safetensors"))?;
-        std::fs::write(
-            out_dir.join("config.json"),
-            serde_json::to_string_pretty(&self.shape.to_hf_config_json())?,
-        )?;
+        let cfg_text = match &self.orig_config_json {
+            Some(raw) => raw.clone(),
+            None => serde_json::to_string_pretty(&self.shape.to_hf_config_json())?,
+        };
+        std::fs::write(out_dir.join("config.json"), cfg_text)?;
         Ok(())
     }
 

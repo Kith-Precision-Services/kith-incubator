@@ -100,8 +100,8 @@ fn compile_vk_shaders(glslc: &str, root: &Path) {
         "glimmer_adafactor_factors", "glimmer_adafactor_urms",
         "glimmer_adafactor_clip", "glimmer_adafactor_step_bf16",
         "df2_mm", "df2_rms", "df2_rms_dw", "df2_conv", "df2_qk", "df2_soft", "df2_dsoft",
-        "df2_blk", "df2_swiglu", "df2_axpy", "df2_loss", "df2_topk", "df2_sel", "df2_adamw",
-        "df2_sumsq",
+        "df2_blk", "df2_swiglu", "df2_axpy", "df2_loss", "df2_topk", "df2_sel", "df2_sel_cb_bwd",
+        "df2_adamw", "df2_sumsq",
     ];
 
     let mut jobs: Vec<(String, String, bool)> = Vec::new();
