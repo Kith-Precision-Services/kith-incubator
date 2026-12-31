@@ -11,6 +11,9 @@
 //!   opd ......... the on-policy door, CLAMPED AT ZERO: adv_t =
 //!                 max(log pT - log pS, 0), detached; it lifts its token only where the teacher believes it more than it
 //!                 does and never pushes one down. There is no option to unclamp it.
+//!   navier_torus  self-similar Navier-Onsager selector loss, Lagrange exterior 2-form bivector loop vorticity,
+//!                 Alpöge-Buckmaster shifted cell weights (|m| + 1/2)^2, and 5-irrational Weyl-Klein / Williams-DNA
+//!                 torus schedules; returns w in [0, 1] for SuccessRow and sparse option-only dh over LmHead.
 //!   reference ... the whole-vocabulary f64 witnesses the tests read against (the Python door's hand references).
 //! ```
 //!
@@ -24,6 +27,7 @@
 //! one segment at a time, and frees that segment's graph before the next ("one backward per segment").
 
 pub mod head;
+pub mod navier_torus;
 pub mod opd;
 pub mod reference;
 pub mod solospec;
@@ -42,6 +46,17 @@ mod success_ce_tests;
 mod witness;
 
 pub use head::{head_backward, head_terms, HeadTerms, LmHead, DEFAULT_CHUNK};
+pub use navier_torus::{
+    align_permuted_to_canonical, alpoge_buckmaster_shifted_cell_weights, bivector_loop_vorticity,
+    bivector_loop_vorticity_and_grad, cole_hopf_vorticity_damping, embed_selector_grad_into_vocab,
+    invert_option_permutation, kronecker_torus_point, loop_trajectory_vorticity_loss_and_grad,
+    navier_self_similar_backward, navier_self_similar_normalize, navier_torus_hidden_pair_step,
+    navier_torus_pair_step, tropical_min_plus_envelope, weyl_klein_option_permutation,
+    LoopTrajectoryVorticityOut, NavierHiddenStepOut, NavierTorusConfig, NavierTorusPairOut,
+    TropicalEnvelopeOut, B_DNA_GROOVE, DEFAULT_FLIP_MARGIN_TARGET, DEFAULT_NAVIER_EPS0,
+    DEFAULT_ONSAGER_GAMMA, DEFAULT_VORTICITY_EPS, FRAC_E, FRAC_PI, FRAC_SQRT2, FRAC_SQRT3,
+    OMEGA_KPS, PHI_INV2, WILLIAMS_DNA_4X4,
+};
 pub use opd::{clamped_advantage, opd_sampled_step, segment_advantage, OpdStats, OpdTurn, Teacher};
 pub use solospec::{
     accepted_prefix_len, active_positions_from_accepted, softmax_and_log_softmax,
