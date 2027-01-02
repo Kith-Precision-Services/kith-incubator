@@ -31,6 +31,13 @@ success-only RL, and multi-head encoder adaptation without PyTorch, CUDA, or ROC
   and mechanical admission, witness non-contamination, resume immutability, and gradient-mass gates.
 - **Layer-streaming MoE cache (`src/slide/`)** — Out-of-core expert streaming and front-layer
   boundary caching for fitting large sparse models into workstation memory.
+- **Biweave Voice (`src/voice/`, `biweave_voice`)** — Pure-Rust text-to-speech engine and voice
+  maker on Qwen3-TTS-12Hz-1.7B (Apache-2.0), with six included voices (`anna`, `grace`, `henry`,
+  `leo`, `lucy`, `sam`), custom voice creation and tuning from a few 10-second WAV clips, and an
+  OpenAI-compatible `POST /v1/audio/speech` server. See [`docs/VOICE.md`](docs/VOICE.md).
+- **Biweave Multimodal Connectors (`src/biweave/`, `biweave_train`)** — Pure-Rust vision and audio
+  projector training (`init`, `pairs`, `train`, `inspect`) with cosine + MSE alignment, AdamW +
+  cosine schedule, RMS radial scaling, and BF16 `safetensors` export.
 
 ## v0.1 Model Scope
 
@@ -117,7 +124,37 @@ cargo build --release --bin incubator
 
 The Metal backend compiles automatically under `#[cfg(target_os = "macos")]` with zero extra flags.
 
+### 6. Biweave Voice (`biweave_voice`)
+
+Six voices (`anna`, `grace`, `henry`, `leo`, `lucy`, `sam`) come built in, or make your own from a
+few 10-second WAV clips (use your own voice, or one whose owner has said yes). Full guide:
+[`docs/VOICE.md`](docs/VOICE.md).
+
+```sh
+cargo install --path . --bin biweave_voice
+hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base --local-dir qwen3-tts
+biweave_voice speak --model qwen3-tts --voice grace --out grace.wav \
+  --text "Good morning. The kettle is on."
+```
+
+### 7. Biweave Multimodal Connector Trainer (`biweave_train`)
+
+Train a lightweight BF16 vision or audio projector (`safetensors`) onto any frozen model without
+PyTorch:
+
+```sh
+cargo build --release --bin biweave_train
+./target/release/biweave_train init --target dory2 --modality vision --out projector_init.safetensors
+./target/release/biweave_train pairs --demo --in-dim 16 --out-dim 12 --out-dir biweave_pairs
+./target/release/biweave_train train --in-dim 16 --out-dim 12 \
+  --train-data biweave_pairs/train_pairs.safetensors \
+  --val-data biweave_pairs/val_pairs.safetensors \
+  --steps 200 --out projector.safetensors
+./target/release/biweave_train inspect projector.safetensors
+```
+
 ## License
 
-Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) and
-[`NOTICE`](NOTICE) for full terms.
+Incubator code is licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) and
+[`NOTICE`](NOTICE) for full terms. Published KPS open model weights are released under
+**OpenMDW-1.1** (with upstream licenses preserved unchanged).
