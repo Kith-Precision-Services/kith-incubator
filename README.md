@@ -131,7 +131,7 @@ few 10-second WAV clips (use your own voice, or one whose owner has said yes). F
 [`docs/VOICE.md`](docs/VOICE.md).
 
 ```sh
-cargo install --path . --bin biweave_voice
+cargo install --locked --path . --bin biweave_voice
 hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base --local-dir qwen3-tts
 biweave_voice speak --model qwen3-tts --voice grace --out grace.wav \
   --text "Good morning. The kettle is on."

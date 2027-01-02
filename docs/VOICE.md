@@ -11,7 +11,7 @@ the CPU.
 ## Get ready
 
 ```bash
-cargo install --path . --bin biweave_voice                           # the command used below
+cargo install --locked --path . --bin biweave_voice                           # the command used below
 hf download Qwen/Qwen3-TTS-12Hz-1.7B-Base --local-dir qwen3-tts      # 4.5 GB, Apache-2.0
 ```
 
